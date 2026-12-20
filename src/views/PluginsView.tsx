@@ -1,7 +1,16 @@
-import { FolderGit2, Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Code2, FolderGit2, Plus, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { formatRelativeTime } from "../lib/format";
+import {
+  getProvidersConfigJson,
+  getProvidersConfigPath,
+  listProviders,
+  notifyProvidersUpdated,
+  reloadProviders,
+  saveProvidersConfig,
+  type ProviderInfo,
+} from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 
 export function PluginsView() {
@@ -12,10 +21,73 @@ export function PluginsView() {
     refreshRepository,
     removeRepository,
     restoreDemo,
+    pushToast,
   } = useAppStore();
 
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [nativeProviders, setNativeProviders] = useState<ProviderInfo[]>([]);
+  const [configPath, setConfigPath] = useState("");
+  const [reloadingProviders, setReloadingProviders] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorJson, setEditorJson] = useState("");
+  const [editorError, setEditorError] = useState<string | null>(null);
+  const [savingConfig, setSavingConfig] = useState(false);
   const hasDemo = repositories.some((r) => r.id === "winstream-demo");
+
+  const loadNativeProviders = useCallback(async () => {
+    try {
+      const [list, path] = await Promise.all([listProviders(), getProvidersConfigPath()]);
+      setNativeProviders(list);
+      setConfigPath(path);
+    } catch {
+      // Ignore if backend unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadNativeProviders();
+  }, [loadNativeProviders]);
+
+  const handleReloadProviders = async () => {
+    setReloadingProviders(true);
+    try {
+      const list = await reloadProviders();
+      setNativeProviders(list);
+      notifyProvidersUpdated();
+      pushToast("success", `Reloaded ${list.length} native provider(s)`);
+    } catch (err: unknown) {
+      pushToast("error", "Failed to reload providers.json", err instanceof Error ? err.message : String(err));
+    } finally {
+      setReloadingProviders(false);
+    }
+  };
+
+  const handleOpenEditor = async () => {
+    setEditorError(null);
+    try {
+      const raw = await getProvidersConfigJson();
+      setEditorJson(raw);
+      setEditorOpen(true);
+    } catch (err: unknown) {
+      pushToast("error", "Failed to read providers.json", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveEditor = async () => {
+    setSavingConfig(true);
+    setEditorError(null);
+    try {
+      const updated = await saveProvidersConfig(editorJson);
+      setNativeProviders(updated);
+      notifyProvidersUpdated();
+      setEditorOpen(false);
+      pushToast("success", `Saved providers.json (${updated.length} active)`);
+    } catch (err: unknown) {
+      setEditorError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingConfig(false);
+    }
+  };
 
   const handleRefresh = async (repoId: string) => {
     setRefreshingId(repoId);
@@ -57,6 +129,58 @@ export function PluginsView() {
             <Plus className="h-4 w-4" />
             <span>Add Repository</span>
           </button>
+        </div>
+      </div>
+
+      {/* Native Rust Providers (providers.json) */}
+      <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-[14px] font-semibold text-[#fafafa]">
+              Native Rust Providers (providers.json)
+            </h2>
+            {configPath && (
+              <p className="mt-0.5 truncate font-mono text-[11px] text-[#71717a]" title={configPath}>
+                {configPath}
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleOpenEditor()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+            >
+              <Code2 className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Edit JSON</span>
+            </button>
+            <button
+              type="button"
+              disabled={reloadingProviders}
+              onClick={() => void handleReloadProviders()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${reloadingProviders ? "animate-spin text-indigo-400" : ""}`}
+              />
+              <span>Reload</span>
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {nativeProviders.length === 0 ? (
+            <span className="text-[12px] text-[#71717a]">No enabled native providers.</span>
+          ) : (
+            nativeProviders.map((p) => (
+              <span
+                key={p.id}
+                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-200"
+              >
+                <span>{p.name}</span>
+                <span className="font-mono text-[10px] text-indigo-300/75">{p.kind}</span>
+              </span>
+            ))
+          )}
         </div>
       </div>
 
@@ -161,6 +285,63 @@ export function PluginsView() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {editorOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit providers.json"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#09090b]/80 p-4"
+          onClick={() => setEditorOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#27272a] px-5 py-3.5">
+              <h2 className="text-[15px] font-semibold text-[#fafafa]">Edit providers.json</h2>
+              <button
+                type="button"
+                onClick={() => setEditorOpen(false)}
+                aria-label="Close editor"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex flex-1 flex-col gap-3 overflow-hidden p-4">
+              <textarea
+                value={editorJson}
+                onChange={(e) => setEditorJson(e.target.value)}
+                spellCheck={false}
+                className="min-h-[300px] flex-1 resize-none rounded-lg border border-[#27272a] bg-[#09090b] p-3 font-mono text-[12px] leading-relaxed text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              />
+              {editorError && (
+                <div className="break-words [overflow-wrap:anywhere] rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[12px] text-red-300">
+                  {editorError}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditorOpen(false)}
+                  className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#a1a1aa] hover:text-[#fafafa]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={savingConfig}
+                  onClick={() => void handleSaveEditor()}
+                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
+                >
+                  {savingConfig ? "Saving..." : "Validate & Save"}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </section>

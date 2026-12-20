@@ -1,5 +1,6 @@
 pub mod embedded;
 pub mod mpv;
+pub mod stream_dispatch;
 
 use crate::error::AppError;
 use crate::models::{LaunchResult, MpvStatus, PlayRequest};

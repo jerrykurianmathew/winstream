@@ -8,7 +8,12 @@ use crate::models::{
     SimklAuthPollResult, SimklPinChallenge, SimklStatus, SimklSyncSummary, WatchHistoryEntry,
 };
 use crate::player::embedded::EmbeddedMpvManager;
+use crate::player::stream_dispatch::dispatch_play_stream;
 use crate::player::PlayerBackend;
+use crate::providers::{
+    PlayStreamResult, ProviderInfo, ProviderMediaDetails, ProviderMediaItem, ProviderRegistry,
+    ProviderStreamSource,
+};
 use crate::proxy::StreamProxy;
 use crate::repo::{fetch_remote_repo_json, validate_http_url};
 use crate::stremio::{
@@ -96,6 +101,7 @@ pub struct AppState {
     pub embedded: Arc<EmbeddedMpvManager>,
     pub simkl: Arc<SimklProvider>,
     pub proxy: Arc<StreamProxy>,
+    pub providers: Arc<ProviderRegistry>,
     pub detail_cache: Arc<TtlCache<(String, String), MediaDetail>>,
     pub stream_cache: Arc<TtlCache<(String, String, String), ResolvedStreamsResult>>,
 }
@@ -896,6 +902,79 @@ pub async fn enrich_catalog_languages(
         enriched,
         remaining_untagged,
     })
+}
+
+#[tauri::command]
+pub fn list_providers(state: State<'_, AppState>) -> Vec<ProviderInfo> {
+    state.providers.list()
+}
+
+#[tauri::command]
+pub fn get_providers_config_path(state: State<'_, AppState>) -> String {
+    state.providers.config_path_string()
+}
+
+#[tauri::command]
+pub fn get_providers_config_json(state: State<'_, AppState>) -> Result<String, String> {
+    state.providers.read_config_json()
+}
+
+#[tauri::command]
+pub fn save_providers_config(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<Vec<ProviderInfo>, String> {
+    state.providers.save_config_json(&raw_json)
+}
+
+#[tauri::command]
+pub fn reload_providers(state: State<'_, AppState>) -> Result<Vec<ProviderInfo>, String> {
+    state.providers.reload()
+}
+
+#[tauri::command]
+pub async fn search_media(
+    state: State<'_, AppState>,
+    provider_id: String,
+    query: String,
+) -> Result<Vec<ProviderMediaItem>, String> {
+    let provider = state.providers.get(&provider_id)?;
+    provider.search(&query).await
+}
+
+#[tauri::command]
+pub async fn get_media_details(
+    state: State<'_, AppState>,
+    provider_id: String,
+    media_id: String,
+) -> Result<ProviderMediaDetails, String> {
+    let provider = state.providers.get(&provider_id)?;
+    provider.get_details(&media_id).await
+}
+
+#[tauri::command]
+pub async fn get_streams(
+    state: State<'_, AppState>,
+    provider_id: String,
+    media_id: String,
+    episode_id: Option<String>,
+) -> Result<Vec<ProviderStreamSource>, String> {
+    let provider = state.providers.get(&provider_id)?;
+    provider.get_streams(&media_id, episode_id.as_deref()).await
+}
+
+#[tauri::command]
+pub fn play_stream(
+    state: State<'_, AppState>,
+    source: ProviderStreamSource,
+) -> Result<PlayStreamResult, String> {
+    let custom_path = state
+        .db
+        .get_settings()
+        .ok()
+        .map(|s| s.custom_mpv_path)
+        .filter(|s| !s.trim().is_empty());
+    dispatch_play_stream(source, custom_path.as_deref())
 }
 
 #[cfg(test)]

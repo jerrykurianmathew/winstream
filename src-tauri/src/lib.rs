@@ -4,6 +4,7 @@ mod error;
 mod m3u;
 mod models;
 mod player;
+mod providers;
 mod proxy;
 mod repo;
 mod secrets;
@@ -14,6 +15,7 @@ mod tracker;
 use commands::{AppState, TtlCache};
 use player::embedded::EmbeddedMpvManager;
 use player::mpv::WindowsMpvPlayer;
+use providers::ProviderRegistry;
 use proxy::StreamProxy;
 use secrets::{create_secret_store, SecretStore};
 use std::sync::Arc;
@@ -42,6 +44,10 @@ pub fn run() {
                 Some(app.handle().clone()),
             ));
             let proxy = Arc::new(StreamProxy::new());
+            let providers = Arc::new(
+                ProviderRegistry::load_or_init(&app_data_dir)
+                    .map_err(|e| format!("Failed to initialize WinStream providers: {e}"))?,
+            );
 
             let auto_sync = db.get_settings().map(|s| s.auto_sync_simkl).unwrap_or(true);
             if auto_sync {
@@ -80,6 +86,7 @@ pub fn run() {
                 embedded,
                 simkl,
                 proxy,
+                providers,
                 detail_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(600), 128)),
                 stream_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(300), 128)),
             });
@@ -119,6 +126,15 @@ pub fn run() {
             commands::embedded_mpv_stop,
             commands::embedded_mpv_handoff_external,
             commands::enrich_catalog_languages,
+            commands::list_providers,
+            commands::get_providers_config_path,
+            commands::get_providers_config_json,
+            commands::save_providers_config,
+            commands::reload_providers,
+            commands::search_media,
+            commands::get_media_details,
+            commands::get_streams,
+            commands::play_stream,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WinStream");

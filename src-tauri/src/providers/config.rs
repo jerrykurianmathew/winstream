@@ -1,0 +1,388 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_kind() -> String {
+    "json_rest".to_string()
+}
+
+fn default_encoding() -> String {
+    "hex".to_string()
+}
+
+fn default_items_path() -> String {
+    "items".to_string()
+}
+
+fn default_id_path() -> String {
+    "id".to_string()
+}
+
+fn default_title_path() -> String {
+    "title".to_string()
+}
+
+fn default_poster_path() -> String {
+    "poster".to_string()
+}
+
+fn default_media_type_path() -> String {
+    "type".to_string()
+}
+
+fn default_year_path() -> String {
+    "year".to_string()
+}
+
+fn default_description_path() -> String {
+    "description".to_string()
+}
+
+fn default_episodes_path() -> String {
+    "episodes".to_string()
+}
+
+fn default_episode_id_path() -> String {
+    "id".to_string()
+}
+
+fn default_season_path() -> String {
+    "season".to_string()
+}
+
+fn default_episode_num_path() -> String {
+    "episode".to_string()
+}
+
+fn default_episode_title_path() -> String {
+    "title".to_string()
+}
+
+fn default_streams_path() -> String {
+    "streams".to_string()
+}
+
+fn default_stream_url_path() -> String {
+    "url".to_string()
+}
+
+fn default_quality_path() -> String {
+    "quality".to_string()
+}
+
+fn default_referer_path() -> String {
+    "referer".to_string()
+}
+
+fn default_user_agent_path() -> String {
+    "userAgent".to_string()
+}
+
+fn default_subtitles_path() -> String {
+    "subtitles".to_string()
+}
+
+fn default_subtitle_url_path() -> String {
+    "url".to_string()
+}
+
+fn default_subtitle_lang_path() -> String {
+    "lang".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvidersConfigFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub endpoints: ProviderEndpoints,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub field_mappings: FieldMappings,
+    #[serde(default)]
+    pub signing: Option<SigningConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EndpointSpec {
+    Path(String),
+    Detailed {
+        path: String,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        body_template: Option<String>,
+    },
+}
+
+impl Default for EndpointSpec {
+    fn default() -> Self {
+        Self::Path(String::new())
+    }
+}
+
+impl EndpointSpec {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Path(p) => p.as_str(),
+            Self::Detailed { path, .. } => path.as_str(),
+        }
+    }
+
+    pub fn method(&self) -> &str {
+        match self {
+            Self::Path(_) => "GET",
+            Self::Detailed { method, .. } => match method.as_deref() {
+                Some(m) if m.eq_ignore_ascii_case("POST") => "POST",
+                _ => "GET",
+            },
+        }
+    }
+
+    pub fn body_template(&self) -> Option<&str> {
+        match self {
+            Self::Path(_) => None,
+            Self::Detailed { body_template, .. } => body_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderEndpoints {
+    #[serde(default)]
+    pub search: EndpointSpec,
+    #[serde(default)]
+    pub details: EndpointSpec,
+    #[serde(default)]
+    pub streams: EndpointSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SigningConfig {
+    /// Supported: "hmac-md5" | "hmac-sha256"
+    pub algorithm: String,
+    /// Supported: "hex" (default) | "base64"
+    #[serde(default = "default_encoding")]
+    pub encoding: String,
+    pub header_name: String,
+    #[serde(default)]
+    pub timestamp_header: Option<String>,
+    pub secret_key: String,
+    /// Template tokens: {timestamp}, {path}, {query}, {method}, {body}
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldMappings {
+    #[serde(default = "default_items_path")]
+    pub search_items: String,
+    #[serde(default = "default_id_path")]
+    pub id: String,
+    #[serde(default = "default_title_path")]
+    pub title: String,
+    #[serde(default = "default_poster_path")]
+    pub poster: String,
+    #[serde(default = "default_media_type_path")]
+    pub media_type: String,
+    #[serde(default = "default_year_path")]
+    pub year: String,
+    #[serde(default = "default_description_path")]
+    pub description: String,
+    #[serde(default = "default_episodes_path")]
+    pub episodes: String,
+    #[serde(default = "default_episode_id_path")]
+    pub episode_id: String,
+    #[serde(default = "default_season_path")]
+    pub season: String,
+    #[serde(default = "default_episode_num_path")]
+    pub episode: String,
+    #[serde(default = "default_episode_title_path")]
+    pub episode_title: String,
+    #[serde(default = "default_streams_path")]
+    pub streams: String,
+    #[serde(default = "default_stream_url_path")]
+    pub stream_url: String,
+    #[serde(default = "default_quality_path")]
+    pub quality: String,
+    #[serde(default = "default_referer_path")]
+    pub referer: String,
+    #[serde(default = "default_user_agent_path")]
+    pub user_agent: String,
+    #[serde(default = "default_subtitles_path")]
+    pub subtitles: String,
+    #[serde(default = "default_subtitle_url_path")]
+    pub subtitle_url: String,
+    #[serde(default = "default_subtitle_lang_path")]
+    pub subtitle_lang: String,
+}
+
+impl Default for FieldMappings {
+    fn default() -> Self {
+        Self {
+            search_items: default_items_path(),
+            id: default_id_path(),
+            title: default_title_path(),
+            poster: default_poster_path(),
+            media_type: default_media_type_path(),
+            year: default_year_path(),
+            description: default_description_path(),
+            episodes: default_episodes_path(),
+            episode_id: default_episode_id_path(),
+            season: default_season_path(),
+            episode: default_episode_num_path(),
+            episode_title: default_episode_title_path(),
+            streams: default_streams_path(),
+            stream_url: default_stream_url_path(),
+            quality: default_quality_path(),
+            referer: default_referer_path(),
+            user_agent: default_user_agent_path(),
+            subtitles: default_subtitles_path(),
+            subtitle_url: default_subtitle_url_path(),
+            subtitle_lang: default_subtitle_lang_path(),
+        }
+    }
+}
+
+pub fn default_providers_config() -> ProvidersConfigFile {
+    let mut template_headers = HashMap::new();
+    template_headers.insert(
+        "User-Agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
+    );
+    template_headers.insert("Accept".to_string(), "application/json".to_string());
+
+    ProvidersConfigFile {
+        version: 1,
+        providers: vec![
+            ProviderConfig {
+                id: "public-demo".to_string(),
+                name: "Public Demo HLS".to_string(),
+                enabled: true,
+                kind: "demo".to_string(),
+                hosts: Vec::new(),
+                endpoints: ProviderEndpoints::default(),
+                headers: HashMap::new(),
+                field_mappings: FieldMappings::default(),
+                signing: None,
+            },
+            ProviderConfig {
+                id: "custom-json-template".to_string(),
+                name: "Custom REST API (Template)".to_string(),
+                enabled: false,
+                kind: "json_rest".to_string(),
+                hosts: vec![
+                    "https://api-primary.example.com".to_string(),
+                    "https://api-backup.example.com".to_string(),
+                ],
+                endpoints: ProviderEndpoints {
+                    search: EndpointSpec::Detailed {
+                        path: "/api/search".to_string(),
+                        method: Some("POST".to_string()),
+                        body_template: Some(r#"{"keyword":"{query}","page":1}"#.to_string()),
+                    },
+                    details: EndpointSpec::Path("/api/detail?id={id}".to_string()),
+                    streams: EndpointSpec::Path(
+                        "/api/play?id={id}&episode={episode_id}".to_string(),
+                    ),
+                },
+                headers: template_headers,
+                field_mappings: FieldMappings {
+                    search_items: "data.items".to_string(),
+                    streams: "data.streams".to_string(),
+                    ..FieldMappings::default()
+                },
+                signing: Some(SigningConfig {
+                    algorithm: "hmac-sha256".to_string(),
+                    encoding: "hex".to_string(),
+                    header_name: "X-Signature".to_string(),
+                    timestamp_header: Some("X-Timestamp".to_string()),
+                    secret_key: "replace-with-your-api-secret".to_string(),
+                    format: "{method}:{path}:{timestamp}:{body}".to_string(),
+                }),
+            },
+        ],
+    }
+}
+
+pub fn validate_providers_config(config: &ProvidersConfigFile) -> Result<(), String> {
+    let mut seen_ids = std::collections::HashSet::new();
+    for p in &config.providers {
+        let id = p.id.trim();
+        if id.is_empty() {
+            return Err("Every provider must have a non-empty 'id'.".to_string());
+        }
+        if !seen_ids.insert(id.to_ascii_lowercase()) {
+            return Err(format!("Duplicate provider id '{id}'."));
+        }
+        if p.name.trim().is_empty() {
+            return Err(format!("Provider '{id}' must have a non-empty 'name'."));
+        }
+        if p.enabled && p.kind.eq_ignore_ascii_case("json_rest") {
+            if p.hosts.is_empty() {
+                return Err(format!(
+                    "Enabled json_rest provider '{id}' must define at least one host in 'hosts'."
+                ));
+            }
+            for host in &p.hosts {
+                if !host.starts_with("http://") && !host.starts_with("https://") {
+                    return Err(format!(
+                        "Provider '{id}' has invalid host '{host}' (must start with http:// or https://)."
+                    ));
+                }
+            }
+            if p.endpoints.search.path().trim().is_empty() {
+                return Err(format!(
+                    "Enabled json_rest provider '{id}' must define 'endpoints.search'."
+                ));
+            }
+        }
+        if let Some(sig) = &p.signing {
+            let alg = sig.algorithm.trim().to_ascii_lowercase();
+            if alg != "hmac-md5" && alg != "hmac-sha256" {
+                return Err(format!(
+                    "Provider '{id}' uses unsupported signing algorithm '{}' (use 'hmac-md5' or 'hmac-sha256').",
+                    sig.algorithm
+                ));
+            }
+            let enc = sig.encoding.trim().to_ascii_lowercase();
+            if enc != "hex" && enc != "base64" {
+                return Err(format!(
+                    "Provider '{id}' uses unsupported signing encoding '{}' (use 'hex' or 'base64').",
+                    sig.encoding
+                ));
+            }
+            if sig.header_name.trim().is_empty() {
+                return Err(format!(
+                    "Provider '{id}' signing config requires a non-empty 'header_name'."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
