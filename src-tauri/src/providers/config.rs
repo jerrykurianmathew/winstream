@@ -127,6 +127,9 @@ pub struct AuthConfig {
     /// Cache duration in seconds (default 1800)
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+    /// Skip request signature generation on the pre-flight auth call
+    #[serde(default)]
+    pub skip_signing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

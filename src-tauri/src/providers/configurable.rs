@@ -173,7 +173,7 @@ impl ConfigurableJsonProvider {
             ),
             body_template: auth.body_template.clone(),
             headers: None,
-            skip_signing: None,
+            skip_signing: auth.skip_signing,
         };
 
         let (_, json) = self
@@ -213,12 +213,9 @@ impl ConfigurableJsonProvider {
         endpoint: &EndpointSpec,
         vars: &[(&str, &str)],
     ) -> Result<(u16, Value), String> {
-        if endpoint.skip_signing() {
-            return self
-                .dispatch_json_with_fallback(endpoint, vars, None, None)
-                .await
-                .map_err(DispatchError::into_message);
-        }
+        // `skip_signing` controls only request-signature generation. It must not
+        // disable provider authentication: dispatch_json_with_fallback already
+        // checks the endpoint flag before applying a configured signature.
         if let Some(auth) = &self.config.auth {
             let token = self.ensure_auth_token(auth, false).await?;
             let prefix = auth.token_prefix.as_deref().unwrap_or("");
@@ -309,17 +306,15 @@ impl ConfigurableJsonProvider {
         if let Some(extra) = extra_headers {
             Self::insert_dynamic_headers(&mut headers, extra, ts_secs, ts_ms);
         }
-        if !endpoint.skip_signing() {
-            if let Some((auth_hdr, auth_val)) = injected_auth {
-                if !auth_hdr.chars().any(char::is_control)
-                    && !auth_val.chars().any(char::is_control)
-                {
-                    if let (Ok(name), Ok(val)) = (
-                        HeaderName::from_bytes(auth_hdr.trim().as_bytes()),
-                        HeaderValue::from_str(auth_val.trim()),
-                    ) {
-                        headers.insert(name, val);
-                    }
+        if let Some((auth_hdr, auth_val)) = injected_auth {
+            if !auth_hdr.chars().any(char::is_control)
+                && !auth_val.chars().any(char::is_control)
+            {
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(auth_hdr.trim().as_bytes()),
+                    HeaderValue::from_str(auth_val.trim()),
+                ) {
+                    headers.insert(name, val);
                 }
             }
         }
@@ -1754,14 +1749,17 @@ mod tests {
             "GET",
             None,
             None,
-            Some(("Authorization", "Bearer should-be-skipped")),
+            Some(("Authorization", "Bearer should-be-preserved")),
             "1734740000",
             "1734740000123",
         );
         assert_eq!(headers.get("user-agent").unwrap().to_str().unwrap(), "CustomUA/1.0");
         assert_eq!(headers.get("accept").unwrap().to_str().unwrap(), "application/json");
         assert_eq!(headers.get("x-extra").unwrap().to_str().unwrap(), "yes");
-        assert!(headers.get("authorization").is_none());
+        assert_eq!(
+            headers.get("authorization").unwrap().to_str().unwrap(),
+            "Bearer should-be-preserved"
+        );
         assert!(headers.get("x-tr-signature").is_none());
     }
 
