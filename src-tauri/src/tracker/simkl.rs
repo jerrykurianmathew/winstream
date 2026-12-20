@@ -289,11 +289,26 @@ impl SimklProvider {
                 .await;
 
             match res {
-                Ok(r) if r.status().is_success() => {
-                    let _ = self.db.delete_sync_queue_item(action.id);
-                    flushed += 1;
-                }
-                _ => {
+                Ok(r) => match classify_simkl_http_status(r.status().as_u16()) {
+                    SimklHttpOutcome::Success => {
+                        let _ = self.db.delete_sync_queue_item(action.id);
+                        flushed += 1;
+                    }
+                    SimklHttpOutcome::PermanentReject => {
+                        // Drop permanently invalid/duplicate/unmatched entries (400/404/409/422)
+                        // so they do not head-of-line block valid queued updates.
+                        let _ = self.db.delete_sync_queue_item(action.id);
+                        continue;
+                    }
+                    SimklHttpOutcome::Unauthorized => {
+                        break;
+                    }
+                    SimklHttpOutcome::TransientRetry => {
+                        let _ = self.db.bump_sync_queue_attempt(action.id);
+                        break;
+                    }
+                },
+                Err(_) => {
                     let _ = self.db.bump_sync_queue_attempt(action.id);
                     break;
                 }
@@ -326,25 +341,30 @@ impl SimklProvider {
             .await;
 
         match res {
-            Ok(resp) if resp.status().is_success() => Ok(true),
-            Ok(resp) if resp.status().as_u16() == 401 => Err(AppError::TrackerAuthFailed {
-                provider: "simkl".to_string(),
-                message: "Simkl session expired. Please reconnect your Simkl account.".to_string(),
-            }),
-            Ok(resp) => {
-                let msg = format!("HTTP {}", resp.status());
-                if let Some(action_type) = queue_action_type {
-                    let payload_str = serde_json::to_string(payload)?;
-                    self.db.enqueue_sync_action("simkl", action_type, &payload_str)?;
-                    self.emit_status("offline", Some(format!("Queued for sync ({msg})")));
-                    return Ok(false);
-                }
-                Err(AppError::TrackerNetworkError {
+            Ok(resp) => match classify_simkl_http_status(resp.status().as_u16()) {
+                SimklHttpOutcome::Success => Ok(true),
+                SimklHttpOutcome::Unauthorized => Err(AppError::TrackerAuthFailed {
                     provider: "simkl".to_string(),
-                    message: msg,
-                    queued: false,
-                })
-            }
+                    message: "Simkl session expired. Please reconnect your Simkl account."
+                        .to_string(),
+                }),
+                SimklHttpOutcome::PermanentReject => Ok(false),
+                SimklHttpOutcome::TransientRetry => {
+                    let msg = format!("HTTP {}", resp.status());
+                    if let Some(action_type) = queue_action_type {
+                        let payload_str = serde_json::to_string(payload)?;
+                        self.db
+                            .enqueue_sync_action("simkl", action_type, &payload_str)?;
+                        self.emit_status("offline", Some(format!("Queued for sync ({msg})")));
+                        return Ok(false);
+                    }
+                    Err(AppError::TrackerNetworkError {
+                        provider: "simkl".to_string(),
+                        message: msg,
+                        queued: false,
+                    })
+                }
+            },
             Err(err) => {
                 if let Some(action_type) = queue_action_type {
                     let payload_str = serde_json::to_string(payload)?;
@@ -513,6 +533,9 @@ impl TrackerProvider for SimklProvider {
 
         let ids_json = build_simkl_ids_json(ids);
         let progress = event.progress_pct.clamp(0.0, 100.0);
+        if event.action == ScrobbleAction::Stop && !event.completed && progress < 1.0 {
+            return Ok(());
+        }
         let payload = match event.category {
             MediaCategory::Series | MediaCategory::Anime => json!({
                 "show": {
@@ -749,5 +772,43 @@ fn parse_simkl_all_items(
             updated_at,
             matched_item: None,
         });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimklHttpOutcome {
+    Success,
+    Unauthorized,
+    PermanentReject,
+    TransientRetry,
+}
+
+fn classify_simkl_http_status(status: u16) -> SimklHttpOutcome {
+    match status {
+        200..=299 => SimklHttpOutcome::Success,
+        401 => SimklHttpOutcome::Unauthorized,
+        408 | 429 | 500..=599 => SimklHttpOutcome::TransientRetry,
+        400..=499 => SimklHttpOutcome::PermanentReject,
+        _ => SimklHttpOutcome::TransientRetry,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_simkl_http_status_for_queue_handling() {
+        assert_eq!(classify_simkl_http_status(200), SimklHttpOutcome::Success);
+        assert_eq!(classify_simkl_http_status(204), SimklHttpOutcome::Success);
+        assert_eq!(classify_simkl_http_status(401), SimklHttpOutcome::Unauthorized);
+        assert_eq!(classify_simkl_http_status(400), SimklHttpOutcome::PermanentReject);
+        assert_eq!(classify_simkl_http_status(404), SimklHttpOutcome::PermanentReject);
+        assert_eq!(classify_simkl_http_status(409), SimklHttpOutcome::PermanentReject);
+        assert_eq!(classify_simkl_http_status(422), SimklHttpOutcome::PermanentReject);
+        assert_eq!(classify_simkl_http_status(408), SimklHttpOutcome::TransientRetry);
+        assert_eq!(classify_simkl_http_status(429), SimklHttpOutcome::TransientRetry);
+        assert_eq!(classify_simkl_http_status(500), SimklHttpOutcome::TransientRetry);
+        assert_eq!(classify_simkl_http_status(503), SimklHttpOutcome::TransientRetry);
     }
 }
