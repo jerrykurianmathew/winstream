@@ -547,6 +547,7 @@ pub struct LaunchResult {
     pub started_from_secs: f64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MpvProgressEvent {
@@ -560,6 +561,7 @@ pub struct MpvProgressEvent {
     pub completed: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MpvEndedEvent {

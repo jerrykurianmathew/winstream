@@ -730,15 +730,17 @@ pub async fn resolve_stremio_meta(
     stremio_type: &str,
     item_id: &str,
 ) -> Option<StremioMetaResolved> {
-    let http = build_http_client(10);
+    let http = build_http_client(6);
 
-    // Prioritize the addon that owns this catalog item before falling back to other meta addons
+    // Prioritize the addon that owns this catalog item before racing fallbacks in parallel
     let mut ordered: Vec<&(String, String, String)> = addons.iter().collect();
     ordered.sort_by_key(|(repo_id, _, _)| if repo_id == owner_plugin_id { 0 } else { 1 });
 
     let mut fallback_meta: Option<StremioMetaResolved> = None;
+    let mut rest_urls: Vec<(String, String)> = Vec::new();
+    let mut primary_url: Option<(String, String)> = None;
 
-    for (_repo_id, source_url, raw_manifest) in ordered {
+    for (idx, (_repo_id, source_url, raw_manifest)) in ordered.iter().enumerate() {
         let Ok(manifest) = serde_json::from_str::<Value>(raw_manifest) else {
             continue;
         };
@@ -751,30 +753,62 @@ pub async fn resolve_stremio_meta(
                 encode_path_segment(&cand_type),
                 encode_path_segment(item_id)
             );
-            let Ok(resp) = http
+            if idx == 0 && primary_url.is_none() && cand_type.eq_ignore_ascii_case(stremio_type) {
+                primary_url = Some((cand_type, url));
+            } else {
+                rest_urls.push((cand_type, url));
+            }
+        }
+    }
+
+    if let Some((cand_type, url)) = primary_url {
+        if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(6)).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(meta) = body
+                        .get("meta")
+                        .filter(|m| m.as_object().is_some_and(|obj| !obj.is_empty()))
+                    {
+                        let mut resolved = parse_stremio_meta_value(meta);
+                        resolved.resolved_type = Some(cand_type);
+                        if is_meaningful_stremio_meta(meta) {
+                            return Some(resolved);
+                        }
+                        fallback_meta = Some(resolved);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut join = JoinSet::new();
+    for (cand_type, url) in rest_urls.into_iter().take(6) {
+        let client = http.clone();
+        join.spawn(async move {
+            let resp = client
                 .get(&url)
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(6))
                 .send()
                 .await
-            else {
-                continue;
-            };
+                .ok()?;
             if !resp.status().is_success() {
-                continue;
+                return None;
             }
-            let Ok(body) = resp.json::<Value>().await else {
-                continue;
-            };
-            let Some(meta) = body
+            let body = resp.json::<Value>().await.ok()?;
+            let meta = body
                 .get("meta")
-                .filter(|m| m.as_object().is_some_and(|obj| !obj.is_empty()))
-            else {
-                continue;
-            };
-
+                .filter(|m| m.as_object().is_some_and(|obj| !obj.is_empty()))?;
+            let meaningful = is_meaningful_stremio_meta(meta);
             let mut resolved = parse_stremio_meta_value(meta);
             resolved.resolved_type = Some(cand_type);
-            if is_meaningful_stremio_meta(meta) {
+            Some((meaningful, resolved))
+        });
+    }
+
+    while let Some(res) = join.join_next().await {
+        if let Ok(Some((meaningful, resolved))) = res {
+            if meaningful {
+                join.abort_all();
                 return Some(resolved);
             }
             if fallback_meta.is_none() {
@@ -782,6 +816,7 @@ pub async fn resolve_stremio_meta(
             }
         }
     }
+
     fallback_meta
 }
 
@@ -897,7 +932,7 @@ pub async fn resolve_stremio_streams_and_subs(
     stremio_type: &str,
     video_id: &str,
 ) -> (Vec<StreamSource>, usize) {
-    resolve_stremio_streams_and_subs_with_timeout(addons, stremio_type, video_id, 10).await
+    resolve_stremio_streams_and_subs_with_timeout(addons, stremio_type, video_id, 8).await
 }
 
 fn any_addon_supports_stream(
@@ -919,8 +954,6 @@ pub async fn resolve_stremio_streams_with_fallback(
     primary_type: &str,
     video_id: &str,
 ) -> (Vec<StreamSource>, usize) {
-    let started = std::time::Instant::now();
-
     let (sources, skipped) = resolve_stremio_streams_and_subs(addons, primary_type, video_id).await;
     if !sources.is_empty() || skipped > 0 {
         return (sources, skipped);
@@ -950,28 +983,27 @@ pub async fn resolve_stremio_streams_with_fallback(
     for std_type in ["series", "movie", "other", "anime"] {
         push_fallback(std_type);
     }
-    fallback_types.truncate(4);
+    fallback_types.truncate(2);
 
-    for alt_type in &fallback_types {
-        let (alt_sources, alt_skipped) =
-            resolve_stremio_streams_and_subs_with_timeout(addons, alt_type, video_id, 7).await;
-        if !alt_sources.is_empty() || alt_skipped > 0 {
-            return (alt_sources, alt_skipped);
-        }
+    if fallback_types.is_empty() {
+        return (Vec::new(), 0);
     }
 
-    // Retry once for cold-cache or warming Stremio bridge addons
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let (retry_sources, retry_skipped) =
-        resolve_stremio_streams_and_subs_with_timeout(addons, primary_type, video_id, 8).await;
-    if !retry_sources.is_empty() || retry_skipped > 0 {
-        return (retry_sources, retry_skipped);
+    let mut join = JoinSet::new();
+    for alt_type in fallback_types {
+        let addons_owned = addons.to_vec();
+        let vid = video_id.to_string();
+        join.spawn(async move {
+            resolve_stremio_streams_and_subs_with_timeout(&addons_owned, &alt_type, &vid, 6).await
+        });
     }
 
-    if let Some(first_alt) = fallback_types.first() {
-        if started.elapsed() < Duration::from_secs(9) {
-            return resolve_stremio_streams_and_subs_with_timeout(addons, first_alt, video_id, 7)
-                .await;
+    while let Some(res) = join.join_next().await {
+        if let Ok((alt_sources, alt_skipped)) = res {
+            if !alt_sources.is_empty() || alt_skipped > 0 {
+                join.abort_all();
+                return (alt_sources, alt_skipped);
+            }
         }
     }
 

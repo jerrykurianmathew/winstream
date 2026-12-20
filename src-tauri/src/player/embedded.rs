@@ -1,3 +1,5 @@
+#![cfg_attr(not(desktop), allow(dead_code, unused_imports))]
+
 use crate::error::AppError;
 use crate::models::{
     AppSettings, AudioPreference, EmbeddedMpvCommand, EmbeddedMpvSnapshot, EmbeddedMpvStartPayload,

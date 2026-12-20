@@ -16,7 +16,7 @@ use crate::stremio::{
     extract_audio_languages_from_title_or_label, fetch_stremio_addon,
     fetch_stremio_addon_with_stats, is_cloudstream_repo, is_stremio_manifest,
     map_category_to_stremio_type, normalize_stremio_url, resolve_stremio_meta,
-    resolve_stremio_streams_with_fallback,
+    resolve_stremio_streams_and_subs_with_timeout, resolve_stremio_streams_with_fallback,
 };
 use crate::storage::Database;
 use crate::tracker::simkl::SimklProvider;
@@ -192,9 +192,35 @@ pub async fn get_media_detail(
         let mut effective_type = initial_type.clone();
         let mut single_video_id: Option<String> = None;
 
-        if let Some(meta) =
-            resolve_stremio_meta(&stremio_addons, &plugin_id, &initial_type, &item_id).await
-        {
+        let should_prefetch_streams = detail.seasons.is_empty()
+            && detail.sources.is_empty()
+            && !initial_type.eq_ignore_ascii_case("series");
+
+        let fetch_result = tokio::time::timeout(Duration::from_secs(12), async {
+            if should_prefetch_streams {
+                let (meta_opt, stream_res) = tokio::join!(
+                    resolve_stremio_meta(&stremio_addons, &plugin_id, &initial_type, &item_id),
+                    resolve_stremio_streams_and_subs_with_timeout(
+                        &stremio_addons,
+                        &initial_type,
+                        &item_id,
+                        8
+                    )
+                );
+                (meta_opt, Some(stream_res))
+            } else {
+                let meta_opt =
+                    resolve_stremio_meta(&stremio_addons, &plugin_id, &initial_type, &item_id)
+                        .await;
+                (meta_opt, None)
+            }
+        })
+        .await;
+
+        let (meta_opt, prefetched_streams) = fetch_result.unwrap_or((None, None));
+        let mut initial_sources = prefetched_streams.map(|(s, _)| s).unwrap_or_default();
+
+        if let Some(meta) = meta_opt {
             effective_type = meta
                 .resolved_type
                 .filter(|s| !s.trim().is_empty())
@@ -245,32 +271,41 @@ pub async fn get_media_detail(
         detail.stremio_type = Some(effective_type.clone());
 
         if detail.seasons.is_empty() && detail.sources.is_empty() {
-            let target_id = single_video_id.as_deref().unwrap_or(&item_id);
-            let (mut sources, _) =
-                resolve_stremio_streams_with_fallback(&stremio_addons, &effective_type, target_id)
+            if initial_sources.is_empty() {
+                let target_id = single_video_id.as_deref().unwrap_or(&item_id);
+                let primary_changed =
+                    target_id != item_id || !effective_type.eq_ignore_ascii_case(&initial_type);
+                if !should_prefetch_streams || primary_changed {
+                    let (found, _) = resolve_stremio_streams_and_subs_with_timeout(
+                        &stremio_addons,
+                        &effective_type,
+                        target_id,
+                        6,
+                    )
                     .await;
-            if sources.is_empty() && target_id != item_id {
-                let (fallback_sources, _) =
-                    resolve_stremio_streams_with_fallback(&stremio_addons, &effective_type, &item_id)
+                    initial_sources = found;
+                }
+                if initial_sources.is_empty() {
+                    if let Some(tt_id) = detail
+                        .item
+                        .external_ids
+                        .imdb_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("tt") && *s != target_id && *s != item_id)
+                    {
+                        let (imdb_sources, _) = resolve_stremio_streams_and_subs_with_timeout(
+                            &stremio_addons,
+                            &effective_type,
+                            tt_id,
+                            6,
+                        )
                         .await;
-                sources = fallback_sources;
-            }
-            if sources.is_empty() {
-                if let Some(tt_id) = detail
-                    .item
-                    .external_ids
-                    .imdb_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("tt") && *s != target_id && *s != item_id)
-                {
-                    let (imdb_sources, _) =
-                        resolve_stremio_streams_with_fallback(&stremio_addons, &effective_type, tt_id)
-                            .await;
-                    sources = imdb_sources;
+                        initial_sources = imdb_sources;
+                    }
                 }
             }
-            detail.sources = sources;
+            detail.sources = initial_sources;
         }
     }
 

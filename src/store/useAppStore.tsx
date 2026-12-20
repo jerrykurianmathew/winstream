@@ -20,6 +20,7 @@ import {
   clearWatchHistory,
   enrichCatalogLanguages,
   getBootstrapState,
+  getLibrarySnapshot,
   getMediaDetail,
   launchMpv,
   onEmbeddedMpvClosed,
@@ -140,6 +141,7 @@ interface AppStoreValue {
   dismissToast: (id: string) => void;
 
   refreshAll: () => Promise<void>;
+  patchCatalogItemAudio: (pluginId: string, itemId: string, audioLanguages: string[]) => void;
   playCatalogItem: (item: CatalogItem, forceExternal?: boolean) => Promise<void>;
   playStreamRequest: (request: PlayRequest, options?: PlayOptions) => Promise<void>;
   resumeHistoryItem: (entry: WatchHistoryEntry) => Promise<void>;
@@ -287,9 +289,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
       if (queryRef.current || categoryRef.current !== "all") {
         const page = await queryCatalog(queryRef.current, categoryRef.current, 3000, 0);
-        setRawCatalog(page.items);
+        startTransition(() => {
+          setRawCatalog(page.items);
+        });
       } else {
-        setRawCatalog(state.catalog);
+        startTransition(() => {
+          setRawCatalog(state.catalog);
+        });
       }
     } catch (err) {
       const parsed = parseIpcError(err);
@@ -1039,14 +1045,37 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [pushToast, refreshAll]);
 
+  const patchCatalogItemAudio = useCallback(
+    (pluginId: string, itemId: string, audioLanguages: string[]) => {
+      if (audioLanguages.length === 0) return;
+      startTransition(() => {
+        setRawCatalog((prev) =>
+          prev.map((c) =>
+            c.pluginId === pluginId && c.itemId === itemId ? { ...c, audioLanguages } : c
+          )
+        );
+      });
+    },
+    []
+  );
+
   const toggleItemFavorite = useCallback(
     async (pluginId: string, itemId: string) => {
       const nowFav = await toggleFavorite(pluginId, itemId);
-      await refreshAll();
+      startTransition(() => {
+        setRawCatalog((prev) =>
+          prev.map((c) =>
+            c.pluginId === pluginId && c.itemId === itemId ? { ...c, isFavorite: nowFav } : c
+          )
+        );
+      });
+      void getLibrarySnapshot()
+        .then((snap) => setLibrary(snap))
+        .catch(() => {});
       pushToast("info", nowFav ? "Added to Favorites" : "Removed from Favorites");
       return nowFav;
     },
-    [pushToast, refreshAll]
+    [pushToast]
   );
 
   const addRepositoryByUrl = useCallback(
@@ -1244,6 +1273,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       dismissToast,
 
       refreshAll,
+      patchCatalogItemAudio,
       playCatalogItem,
       playStreamRequest,
       resumeHistoryItem,
@@ -1308,6 +1338,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       pushToast,
       dismissToast,
       refreshAll,
+      patchCatalogItemAudio,
       playCatalogItem,
       playStreamRequest,
       resumeHistoryItem,

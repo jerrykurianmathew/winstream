@@ -1,8 +1,13 @@
-import { StrictMode } from "react";
+import { StrictMode, Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import { EmbeddedMpvHud } from "./components/EmbeddedMpvHud";
 import "./styles/tokens.css";
+
+const EmbeddedMpvHud = lazy(() =>
+  import("./components/EmbeddedMpvHud").then((m) => ({
+    default: m.EmbeddedMpvHud,
+  }))
+);
 
 const isPlayerHudMode =
   new URLSearchParams(window.location.search).get("mode") === "player-hud";
@@ -13,5 +18,13 @@ if (isPlayerHudMode) {
 }
 
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{isPlayerHudMode ? <EmbeddedMpvHud /> : <App />}</StrictMode>
+  <StrictMode>
+    {isPlayerHudMode ? (
+      <Suspense fallback={null}>
+        <EmbeddedMpvHud />
+      </Suspense>
+    ) : (
+      <App />
+    )}
+  </StrictMode>
 );

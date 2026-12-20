@@ -57,7 +57,7 @@ export function MediaDetailDrawer() {
     history,
     settings,
     saveSettings,
-    refreshAll,
+    patchCatalogItemAudio,
     pushToast,
     toggleItemFavorite,
     simklStatus,
@@ -113,7 +113,7 @@ export function MediaDetailDrawer() {
               fetchedLangs.length !== prevLangs.length ||
               fetchedLangs.some((l, i) => prevLangs[i] !== l)
             ) {
-              void refreshAll();
+              patchCatalogItemAudio(res.item.pluginId, res.item.itemId, fetchedLangs);
             }
           }
         }
@@ -127,7 +127,7 @@ export function MediaDetailDrawer() {
     return () => {
       active = false;
     };
-  }, [detailTarget, refreshAll]);
+  }, [detailTarget, patchCatalogItemAudio]);
 
   const orderedSources = useMemo(
     () =>
