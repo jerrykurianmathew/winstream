@@ -576,11 +576,16 @@ impl ConfigurableJsonProvider {
             .unwrap_or("signCookie");
 
         let mut sources = Vec::with_capacity(arr.len());
+        let mut filtered_placeholders = 0usize;
         for entry in arr {
             let Some(url) = extract_string(entry, &fm.stream_url) else {
                 continue;
             };
             if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            if url.contains("80da52722ee7de7a4303290af6783424.mp4") || url.contains("/other/") {
+                filtered_placeholders += 1;
                 continue;
             }
             let quality = extract_string(entry, &fm.quality).unwrap_or_else(|| "Auto".to_string());
@@ -629,6 +634,13 @@ impl ConfigurableJsonProvider {
         }
 
         if sources.is_empty() {
+            if filtered_placeholders > 0 {
+                let snippet = truncate_error_body(&json.to_string(), 300);
+                return Err(format!(
+                    "Provider '{}': All returned streams were placeholder/update notices. Response snippet: {snippet}",
+                    self.config.id
+                ));
+            }
             if let Some(first) = arr.first() {
                 let first_snippet = truncate_error_body(&first.to_string(), 300);
                 return Err(format!(
@@ -1801,5 +1813,51 @@ mod tests {
             sources[0].headers.get("User-Agent").map(String::as_str),
             Some("WinStreamTest/1.0")
         );
+    }
+
+    #[test]
+    fn filters_placeholder_streams_and_reports_notice_error() {
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "placeholder-test".to_string(),
+            name: "Placeholder Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: HashMap::new(),
+            field_mappings: FieldMappings {
+                streams: "data.streams".to_string(),
+                stream_url: "url".to_string(),
+                ..FieldMappings::default()
+            },
+            signing: None,
+            auth: None,
+        });
+
+        let mixed = serde_json::json!({
+            "data": {
+                "streams": [
+                    { "url": "https://cdn.example.com/80da52722ee7de7a4303290af6783424.mp4", "quality": "720p" },
+                    { "url": "https://cdn.example.com/other/update.mp4", "quality": "480p" },
+                    { "url": "https://cdn.example.com/real/movie.mp4", "quality": "1080p" }
+                ]
+            }
+        });
+        let filtered = provider.parse_streams_response(&mixed).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].url, "https://cdn.example.com/real/movie.mp4");
+
+        let only_placeholders = serde_json::json!({
+            "code": 0,
+            "data": {
+                "streams": [
+                    { "url": "https://cdn.example.com/80da52722ee7de7a4303290af6783424.mp4" },
+                    { "url": "https://cdn.example.com/other/notice.mp4" }
+                ]
+            }
+        });
+        let err = provider.parse_streams_response(&only_placeholders).unwrap_err();
+        assert!(err.contains("All returned streams were placeholder/update notices"));
+        assert!(err.contains("80da52722ee7de7a4303290af6783424.mp4"));
     }
 }
