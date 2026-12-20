@@ -1,22 +1,69 @@
-use crate::providers::config::{EndpointSpec, ProviderConfig, SigningConfig};
+use crate::providers::config::{AuthConfig, EndpointSpec, ProviderConfig, SigningConfig};
 use crate::providers::{
     MediaProvider, ProviderEpisode, ProviderMediaDetails, ProviderMediaItem, ProviderStreamSource,
     ProviderSubtitleTrack,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
-use chrono::Utc;
 use hmac::{Hmac, Mac};
-use md5::Md5;
+use md5::{Digest, Md5};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use serde_json::Value;
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 
 type HmacMd5 = Hmac<Md5>;
 type HmacSha256 = Hmac<Sha256>;
+
+struct CachedToken {
+    token: String,
+    expires_at: Instant,
+}
+
+enum DispatchError {
+    Unauthorized(String),
+    Other(String),
+}
+
+impl DispatchError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unauthorized(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+pub fn render_dynamic_header_value(template: &str, ts_secs: &str, ts_ms: &str) -> String {
+    if !template.contains('{') {
+        return template.to_string();
+    }
+    let mut out = template
+        .replace("{timestamp}", ts_secs)
+        .replace("{timestamp_ms}", ts_ms);
+    if out.contains("{md5_timestamp}") {
+        let md5_ts = hex::encode(Md5::digest(ts_ms.as_bytes()));
+        out = out.replace("{md5_timestamp}", &md5_ts);
+    }
+    if out.contains("{md5_reversed_timestamp}") {
+        let reversed: String = ts_ms.chars().rev().collect();
+        let md5_rev = hex::encode(Md5::digest(reversed.as_bytes()));
+        out = out.replace("{md5_reversed_timestamp}", &md5_rev);
+    }
+    out
+}
+
+fn current_timestamps() -> (String, String) {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    let secs = dur.as_secs().to_string();
+    let ms = dur.as_millis().to_string();
+    (secs, ms)
+}
 
 static PROVIDER_HTTP: OnceLock<Client> = OnceLock::new();
 
@@ -36,11 +83,15 @@ fn shared_http_client() -> Client {
 
 pub struct ConfigurableJsonProvider {
     config: ProviderConfig,
+    token_cache: RwLock<Option<CachedToken>>,
 }
 
 impl ConfigurableJsonProvider {
     pub fn new(config: ProviderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            token_cache: RwLock::new(None),
+        }
     }
 
     fn render_template(template: &str, vars: &[(&str, &str)], url_encode: bool) -> String {
@@ -66,20 +117,24 @@ impl ConfigurableJsonProvider {
             .to_string()
     }
 
-    fn build_base_headers(&self) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        for (k, v) in &self.config.headers {
-            if k.chars().any(char::is_control) || v.chars().any(char::is_control) {
+    fn insert_dynamic_headers(
+        map: &mut HeaderMap,
+        source: &HashMap<String, String>,
+        ts_secs: &str,
+        ts_ms: &str,
+    ) {
+        for (k, v) in source {
+            let resolved = render_dynamic_header_value(v, ts_secs, ts_ms);
+            if k.chars().any(char::is_control) || resolved.chars().any(char::is_control) {
                 continue;
             }
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
+                HeaderValue::from_str(resolved.trim()),
             ) {
                 map.insert(name, val);
             }
         }
-        map
     }
 
     fn split_path_and_query(rel: &str) -> (&str, &str) {
@@ -89,24 +144,120 @@ impl ConfigurableJsonProvider {
         }
     }
 
+    async fn ensure_auth_token(
+        &self,
+        auth: &AuthConfig,
+        force_refresh: bool,
+    ) -> Result<String, String> {
+        if !force_refresh {
+            let guard = self.token_cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                if Instant::now() < cached.expires_at {
+                    return Ok(cached.token.clone());
+                }
+            }
+        }
+
+        let auth_endpoint = EndpointSpec::Detailed {
+            path: auth.path.clone(),
+            method: Some(
+                auth.method
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("POST")
+                    .to_string(),
+            ),
+            body_template: auth.body_template.clone(),
+        };
+
+        let json = self
+            .dispatch_json_with_fallback(&auth_endpoint, &[], auth.headers.as_ref(), None)
+            .await
+            .map_err(DispatchError::into_message)?;
+
+        let token = extract_string(&json, &auth.token_json_path).ok_or_else(|| {
+            format!(
+                "Provider '{}' auth response missing token at '{}'.",
+                self.config.id, auth.token_json_path
+            )
+        })?;
+
+        let ttl_secs = auth.ttl_seconds.unwrap_or(1800).max(1);
+        let mut guard = self.token_cache.write().await;
+        *guard = Some(CachedToken {
+            token: token.clone(),
+            expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+        });
+
+        Ok(token)
+    }
+
     async fn fetch_json_with_fallback(
         &self,
         endpoint: &EndpointSpec,
         vars: &[(&str, &str)],
     ) -> Result<Value, String> {
+        if let Some(auth) = &self.config.auth {
+            let token = self.ensure_auth_token(auth, false).await?;
+            let prefix = auth.token_prefix.as_deref().unwrap_or("");
+            let injected = (auth.inject_header.as_str(), format!("{prefix}{token}"));
+
+            match self
+                .dispatch_json_with_fallback(
+                    endpoint,
+                    vars,
+                    None,
+                    Some((injected.0, injected.1.as_str())),
+                )
+                .await
+            {
+                Ok(val) => Ok(val),
+                Err(DispatchError::Unauthorized(_)) => {
+                    {
+                        let mut guard = self.token_cache.write().await;
+                        *guard = None;
+                    }
+                    let fresh_token = self.ensure_auth_token(auth, true).await?;
+                    let fresh_value = format!("{prefix}{fresh_token}");
+                    self.dispatch_json_with_fallback(
+                        endpoint,
+                        vars,
+                        None,
+                        Some((auth.inject_header.as_str(), fresh_value.as_str())),
+                    )
+                    .await
+                    .map_err(DispatchError::into_message)
+                }
+                Err(DispatchError::Other(msg)) => Err(msg),
+            }
+        } else {
+            self.dispatch_json_with_fallback(endpoint, vars, None, None)
+                .await
+                .map_err(DispatchError::into_message)
+        }
+    }
+
+    async fn dispatch_json_with_fallback(
+        &self,
+        endpoint: &EndpointSpec,
+        vars: &[(&str, &str)],
+        extra_headers: Option<&HashMap<String, String>>,
+        injected_auth: Option<(&str, &str)>,
+    ) -> Result<Value, DispatchError> {
         if self.config.hosts.is_empty() {
-            return Err(format!(
+            return Err(DispatchError::Other(format!(
                 "Provider '{}' has no configured hosts in providers.json.",
                 self.config.id
-            ));
+            )));
         }
 
         let raw_path = endpoint.path().trim();
         if raw_path.is_empty() {
-            return Err(format!(
+            return Err(DispatchError::Other(format!(
                 "Provider '{}' has an empty endpoint path.",
                 self.config.id
-            ));
+            )));
         }
 
         let method = endpoint.method();
@@ -126,7 +277,6 @@ impl ConfigurableJsonProvider {
         });
 
         let client = shared_http_client();
-        let base_headers = self.build_base_headers();
         let mut errors: Vec<String> = Vec::new();
 
         for raw_host in &self.config.hosts {
@@ -141,9 +291,26 @@ impl ConfigurableJsonProvider {
                 format!("{host}/{rendered_path}")
             };
 
-            let mut headers = base_headers.clone();
+            let (ts_secs, ts_ms) = current_timestamps();
+            let mut headers = HeaderMap::new();
+            Self::insert_dynamic_headers(&mut headers, &self.config.headers, &ts_secs, &ts_ms);
+            if let Some(extra) = extra_headers {
+                Self::insert_dynamic_headers(&mut headers, extra, &ts_secs, &ts_ms);
+            }
+            if let Some((auth_hdr, auth_val)) = injected_auth {
+                if !auth_hdr.chars().any(char::is_control)
+                    && !auth_val.chars().any(char::is_control)
+                {
+                    if let (Ok(name), Ok(val)) = (
+                        HeaderName::from_bytes(auth_hdr.trim().as_bytes()),
+                        HeaderValue::from_str(auth_val.trim()),
+                    ) {
+                        headers.insert(name, val);
+                    }
+                }
+            }
+
             if let Some(sig_cfg) = &self.config.signing {
-                let ts = Utc::now().timestamp().to_string();
                 apply_signing_headers(
                     &mut headers,
                     sig_cfg,
@@ -151,8 +318,10 @@ impl ConfigurableJsonProvider {
                     path_only,
                     query_only,
                     body_str.as_deref().unwrap_or(""),
-                    &ts,
-                )?;
+                    &ts_secs,
+                    &ts_ms,
+                )
+                .map_err(DispatchError::Other)?;
             }
 
             let mut req = if method.eq_ignore_ascii_case("POST") {
@@ -182,45 +351,57 @@ impl ConfigurableJsonProvider {
             };
 
             let status = resp.status();
-            if status.as_u16() == 403 || status.is_server_error() {
+            let code = status.as_u16();
+            if code == 401 || code == 441 {
+                let raw_body = resp.text().await.unwrap_or_default();
+                let snippet = truncate_error_body(&raw_body, 200);
+                let msg = if snippet.is_empty() {
+                    format!("Provider '{}' returned HTTP {code} from {host}.", self.config.id)
+                } else {
+                    format!(
+                        "Provider '{}' returned HTTP {code} from {host}: {snippet}",
+                        self.config.id
+                    )
+                };
+                return Err(DispatchError::Unauthorized(msg));
+            }
+            if code == 403 || status.is_server_error() {
                 let raw_body = resp.text().await.unwrap_or_default();
                 let snippet = truncate_error_body(&raw_body, 200);
                 if snippet.is_empty() {
-                    errors.push(format!("{host}: HTTP {}", status.as_u16()));
+                    errors.push(format!("{host}: HTTP {code}"));
                 } else {
-                    errors.push(format!("{host}: HTTP {} — {snippet}", status.as_u16()));
+                    errors.push(format!("{host}: HTTP {code} — {snippet}"));
                 }
                 continue;
             }
             if !status.is_success() {
                 let raw_body = resp.text().await.unwrap_or_default();
                 let snippet = truncate_error_body(&raw_body, 200);
-                return if snippet.is_empty() {
-                    Err(format!(
-                        "Provider '{}' returned HTTP {} from {host}.",
-                        self.config.id,
-                        status.as_u16()
-                    ))
+                let msg = if snippet.is_empty() {
+                    format!("Provider '{}' returned HTTP {code} from {host}.", self.config.id)
                 } else {
-                    Err(format!(
-                        "Provider '{}' returned HTTP {} from {host}: {snippet}",
-                        self.config.id,
-                        status.as_u16()
-                    ))
+                    format!(
+                        "Provider '{}' returned HTTP {code} from {host}: {snippet}",
+                        self.config.id
+                    )
                 };
+                return Err(DispatchError::Other(msg));
             }
 
-            return resp
-                .json::<Value>()
-                .await
-                .map_err(|e| format!("Provider '{}' returned invalid JSON from {host}: {e}", self.config.id));
+            return resp.json::<Value>().await.map_err(|e| {
+                DispatchError::Other(format!(
+                    "Provider '{}' returned invalid JSON from {host}: {e}",
+                    self.config.id
+                ))
+            });
         }
 
-        Err(format!(
+        Err(DispatchError::Other(format!(
             "All hosts failed for provider '{}': {}",
             self.config.id,
             errors.join(" | ")
-        ))
+        )))
     }
 
     fn default_header(&self, name: &str) -> Option<String> {
@@ -289,11 +470,13 @@ fn apply_signing_headers(
     query: &str,
     body: &str,
     timestamp: &str,
+    timestamp_ms: &str,
 ) -> Result<(), String> {
     let payload = ConfigurableJsonProvider::render_template(
         &sig.format,
         &[
             ("timestamp", timestamp),
+            ("timestamp_ms", timestamp_ms),
             ("path", path),
             ("query", query),
             ("method", method),
@@ -653,5 +836,73 @@ mod tests {
         let truncated = truncate_error_body(&long, 200);
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), 203);
+    }
+
+    #[test]
+    fn renders_dynamic_header_templates_including_reversed_md5() {
+        let ts_secs = "1734740000";
+        let ts_ms = "1734740000123";
+        let expected_md5 = hex::encode(Md5::digest(ts_ms.as_bytes()));
+        let expected_rev_md5 = hex::encode(Md5::digest(b"3210000474371"));
+
+        let rendered = render_dynamic_header_value(
+            "{timestamp_ms},{md5_reversed_timestamp}",
+            ts_secs,
+            ts_ms,
+        );
+        assert_eq!(rendered, format!("{ts_ms},{expected_rev_md5}"));
+
+        let rendered_both = render_dynamic_header_value(
+            "{timestamp}:{md5_timestamp}",
+            ts_secs,
+            ts_ms,
+        );
+        assert_eq!(rendered_both, format!("{ts_secs}:{expected_md5}"));
+    }
+
+    #[test]
+    fn validates_and_deserializes_auth_config_in_providers_json() {
+        let valid_json = r#"{
+            "version": 1,
+            "providers": [
+                {
+                    "id": "demo-auth",
+                    "name": "Demo Auth API",
+                    "enabled": true,
+                    "kind": "json_rest",
+                    "hosts": ["https://api.example.com"],
+                    "endpoints": {
+                        "search": "/api/search?q={query}",
+                        "details": "/api/detail?id={id}",
+                        "streams": "/api/play?id={id}"
+                    },
+                    "headers": {
+                        "X-Client-Token": "{timestamp_ms},{md5_reversed_timestamp}"
+                    },
+                    "auth": {
+                        "method": "POST",
+                        "path": "/api/v1/guest-login",
+                        "body_template": "{}",
+                        "token_json_path": "data.token",
+                        "inject_header": "Authorization",
+                        "token_prefix": "Bearer ",
+                        "ttl_seconds": 1800
+                    }
+                }
+            ]
+        }"#;
+        let parsed: ProvidersConfigFile = serde_json::from_str(valid_json).unwrap();
+        validate_providers_config(&parsed).unwrap();
+        let auth = parsed.providers[0].auth.as_ref().unwrap();
+        assert_eq!(auth.token_json_path, "data.token");
+        assert_eq!(auth.inject_header, "Authorization");
+        assert_eq!(auth.ttl_seconds, Some(1800));
+
+        let bad_method = valid_json.replace(r#""method": "POST""#, r#""method": "DELETE""#);
+        let parsed_bad: ProvidersConfigFile = serde_json::from_str(&bad_method).unwrap();
+        assert!(validate_providers_config(&parsed_bad).is_err());
+
+        let unknown_auth_field = valid_json.replace(r#""ttl_seconds": 1800"#, r#""ttl_seconds": 1800, "extra": 1"#);
+        assert!(serde_json::from_str::<ProvidersConfigFile>(&unknown_auth_field).is_err());
     }
 }

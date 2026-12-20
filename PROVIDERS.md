@@ -110,12 +110,40 @@ Supported placeholders: `{query}`, `{id}`, `{episode_id}`.
 
 ---
 
-## Multi-Host Failover & Request Signing
+## Multi-Host Failover, Dynamic Headers, Auth & Request Signing
 
 - **Failover:** WinStream tries `hosts` in order. On timeout, DNS/TLS/connect error, `HTTP 403`, or `HTTP 5xx`, it automatically retries the next host and returns a combined error only if all hosts fail.
+- **Dynamic Header Templates:** All header values (on both `auth` calls and `search`/`details`/`streams` calls) resolve these pure-Rust placeholders before every request:
+  - `{timestamp}` — current Unix timestamp in seconds (e.g. `1734740000`)
+  - `{timestamp_ms}` — current Unix timestamp in milliseconds (e.g. `1734740000123`)
+  - `{md5_timestamp}` — lowercase hex MD5 of `{timestamp_ms}`
+  - `{md5_reversed_timestamp}` — lowercase hex MD5 of the reversed `{timestamp_ms}` string
+  ```json
+  "headers": {
+    "X-Client-Token": "{timestamp_ms},{md5_reversed_timestamp}"
+  }
+  ```
+- **Optional Pre-Flight `auth` Block:** Fetches and caches a session/guest token before API requests, automatically invalidating and refreshing **once** on HTTP `401` or `441`:
+  ```json
+  "auth": {
+    "method": "POST",
+    "path": "/api/v1/guest-login",
+    "body_template": "{}",
+    "headers": {
+      "X-Client-Token": "{timestamp_ms},{md5_reversed_timestamp}"
+    },
+    "token_json_path": "data.token",
+    "inject_header": "Authorization",
+    "token_prefix": "Bearer ",
+    "ttl_seconds": 1800
+  }
+  ```
+  - `method`: `"GET"` or `"POST"` (default `"POST"`)
+  - `ttl_seconds`: in-memory cache lifetime in seconds (default `1800`)
+  - `token_prefix`: optional prefix prepended to the extracted token (default `""`)
 - **Optional `signing`:**
   - `algorithm`: `"hmac-md5"` or `"hmac-sha256"`
   - `encoding`: `"hex"` (default) or `"base64"`
   - `header_name`: header receiving the computed signature
   - `timestamp_header`: optional header receiving the Unix epoch seconds
-  - `format` placeholders: `{timestamp}`, `{path}`, `{query}`, `{method}`, `{body}`
+  - `format` placeholders: `{timestamp}`, `{timestamp_ms}`, `{path}`, `{query}`, `{method}`, `{body}`

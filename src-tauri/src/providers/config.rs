@@ -107,6 +107,30 @@ pub struct ProvidersConfigFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    /// "GET" | "POST" (default "POST")
+    #[serde(default)]
+    pub method: Option<String>,
+    /// e.g. "/api/v1/guest-login"
+    pub path: String,
+    #[serde(default)]
+    pub body_template: Option<String>,
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
+    /// Dot-path to extract token from auth response, e.g. "data.token"
+    pub token_json_path: String,
+    /// Header to attach token to, e.g. "Authorization"
+    pub inject_header: String,
+    /// Optional prefix before token, e.g. "Bearer "
+    #[serde(default)]
+    pub token_prefix: Option<String>,
+    /// Cache duration in seconds (default 1800)
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub id: String,
     pub name: String,
@@ -124,6 +148,8 @@ pub struct ProviderConfig {
     pub field_mappings: FieldMappings,
     #[serde(default)]
     pub signing: Option<SigningConfig>,
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +320,7 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                 headers: HashMap::new(),
                 field_mappings: FieldMappings::default(),
                 signing: None,
+                auth: None,
             },
             ProviderConfig {
                 id: "custom-json-template".to_string(),
@@ -329,6 +356,7 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                     secret_key: "replace-with-your-api-secret".to_string(),
                     format: "{method}:{path}:{timestamp}:{body}".to_string(),
                 }),
+                auth: None,
             },
         ],
     }
@@ -385,6 +413,30 @@ pub fn validate_providers_config(config: &ProvidersConfigFile) -> Result<(), Str
                 return Err(format!(
                     "Provider '{id}' signing config requires a non-empty 'header_name'."
                 ));
+            }
+        }
+        if let Some(auth) = &p.auth {
+            if auth.path.trim().is_empty() {
+                return Err(format!(
+                    "Provider '{id}' auth config requires a non-empty 'path'."
+                ));
+            }
+            if auth.token_json_path.trim().is_empty() {
+                return Err(format!(
+                    "Provider '{id}' auth config requires a non-empty 'token_json_path'."
+                ));
+            }
+            if auth.inject_header.trim().is_empty() {
+                return Err(format!(
+                    "Provider '{id}' auth config requires a non-empty 'inject_header'."
+                ));
+            }
+            if let Some(method) = auth.method.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("POST") {
+                    return Err(format!(
+                        "Provider '{id}' auth config uses unsupported method '{method}' (use 'GET' or 'POST')."
+                    ));
+                }
             }
         }
     }
