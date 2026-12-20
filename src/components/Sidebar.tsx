@@ -32,6 +32,7 @@ const NAV_ITEMS: NavItem[] = [
 export function Sidebar() {
   const {
     activeView,
+    detailTarget,
     setActiveView,
     sidebarCollapsed,
     setSidebarCollapsed,
@@ -88,7 +89,7 @@ export function Sidebar() {
       <nav aria-label="Primary" className="flex-1 space-y-1 p-2.5">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
-          const active = activeView === item.id;
+          const active = !detailTarget && activeView === item.id;
           return (
             <button
               key={item.id}
@@ -96,7 +97,7 @@ export function Sidebar() {
               onClick={() => setActiveView(item.id)}
               aria-current={active ? "page" : undefined}
               title={sidebarCollapsed ? item.label : undefined}
-              className={`group flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+              className={`group flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium transition-all duration-100 active:scale-[0.97] active:bg-[#27272a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                 active
                   ? "border border-indigo-500/35 bg-indigo-500/14 text-[#fafafa]"
                   : "border border-transparent text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"

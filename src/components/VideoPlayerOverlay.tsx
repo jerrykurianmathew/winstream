@@ -202,18 +202,20 @@ export function VideoPlayerOverlay() {
     [currentTime, duration, request, settings.scrobbleThreshold]
   );
 
-  const handleClose = useCallback(async () => {
-    await flushProgress({ paused: true });
-    try {
-      const win = getCurrentWindow();
-      if (await win.isFullscreen()) {
-        await win.setFullscreen(false);
-      }
-    } catch {
-      // Ignore outside Tauri container
-    }
+  const handleClose = useCallback(() => {
+    void flushProgress({ paused: true });
     setIsFullscreen(false);
     closeBuiltInPlayer();
+    void (async () => {
+      try {
+        const win = getCurrentWindow();
+        if (await win.isFullscreen()) {
+          await win.setFullscreen(false);
+        }
+      } catch {
+        // Ignore outside Tauri container
+      }
+    })();
   }, [closeBuiltInPlayer, flushProgress]);
 
   const handleHandoffMpv = useCallback(async () => {

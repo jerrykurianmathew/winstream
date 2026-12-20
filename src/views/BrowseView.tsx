@@ -1,5 +1,5 @@
 import { ArrowLeft, Compass, Film, Languages, Loader2, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { HomeHeroBanner } from "../components/HomeHeroBanner";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
@@ -10,6 +10,7 @@ import { buildGenreRails } from "../lib/genres";
 import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
 import { parseIpcError } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
+import type { CatalogItem } from "../types/media";
 
 export function BrowseView() {
   const {
@@ -38,10 +39,20 @@ export function BrowseView() {
 
   const [activeSection, setActiveSection] = useState<string | null>(null);
   const [refreshingRows, setRefreshingRows] = useState(false);
+  const [visibleRailCount, setVisibleRailCount] = useState(6);
+  const railSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const handleOpenDetail = useCallback(
+    (item: CatalogItem) => {
+      openDetail(item.pluginId, item.itemId);
+    },
+    [openDetail]
+  );
 
   useEffect(() => {
     if (debouncedQuery || categoryFilter !== "all" || languageFilter !== "all") {
       setActiveSection(null);
+      setVisibleRailCount(6);
     }
   }, [debouncedQuery, categoryFilter, languageFilter]);
 
@@ -103,6 +114,21 @@ export function BrowseView() {
     categoryFilter === "all" &&
     languageFilter === "all" &&
     !activeSectionGroup;
+
+  useEffect(() => {
+    const el = railSentinelRef.current;
+    if (!el || !isDiscoveryMode || visibleRailCount >= sectionRails.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleRailCount((prev) => Math.min(sectionRails.length, prev + 6));
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isDiscoveryMode, sectionRails.length, visibleRailCount]);
 
   const gridItems = activeSectionGroup ? activeSectionGroup.items : catalog;
   const categoryTitle =
@@ -205,7 +231,7 @@ export function BrowseView() {
 
         <HomeHeroBanner
           items={heroItems}
-          onOpenDetail={(item) => openDetail(item.pluginId, item.itemId)}
+          onOpenDetail={handleOpenDetail}
           onToggleFavorite={(item) =>
             void toggleItemFavorite(item.pluginId, item.itemId).catch((err) =>
               pushToast("error", "Favorite update failed", parseIpcError(err).message)
@@ -309,21 +335,26 @@ export function BrowseView() {
             items={liveItems}
             aspectRatio="16:9"
             isLive
-            onOpenDetail={(item) => openDetail(item.pluginId, item.itemId)}
+            onOpenDetail={handleOpenDetail}
             onSeeAll={() => setCategoryFilter("live")}
           />
         )}
 
-        {sectionRails.map((rail) => (
-          <MediaRail
-            key={rail.key}
-            title={rail.title}
-            items={rail.items}
-            aspectRatio={rail.aspectRatio}
-            onOpenDetail={(item) => openDetail(item.pluginId, item.itemId)}
-            onSeeAll={() => setActiveSection(rail.key)}
-          />
+        {sectionRails.slice(0, visibleRailCount).map((rail) => (
+          <div key={rail.key} className="rail-auto">
+            <MediaRail
+              title={rail.title}
+              items={rail.items}
+              aspectRatio={rail.aspectRatio}
+              onOpenDetail={handleOpenDetail}
+              onSeeAll={() => setActiveSection(rail.key)}
+            />
+          </div>
         ))}
+
+        {visibleRailCount < sectionRails.length && (
+          <div ref={railSentinelRef} className="h-4" aria-hidden="true" />
+        )}
       </div>
     );
   }

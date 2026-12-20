@@ -113,6 +113,11 @@
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 
+  .rail-auto {
+    content-visibility: auto;
+    contain-intrinsic-size: 0 320px;
+  }
+
   *::-webkit-scrollbar-thumb:hover {
     background-color: #3f3f46;
   }

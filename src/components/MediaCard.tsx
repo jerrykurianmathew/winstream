@@ -1,5 +1,5 @@
 import { Bookmark, Film, Radio, Sparkles, Star, Tv, Volume2 } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { formatProgressPct, getTitleInitials } from "../lib/format";
 import { formatCompactAudioBadge, resolveItemAudioLanguages } from "../lib/languages";
 import type { AspectRatio, CatalogItem } from "../types/media";
@@ -10,7 +10,7 @@ interface MediaCardProps {
   onOpenDetail: (item: CatalogItem) => void;
 }
 
-export function MediaCard({
+export const MediaCard = memo(function MediaCard({
   item,
   aspectRatio,
   onOpenDetail,
@@ -138,4 +138,4 @@ export function MediaCard({
       </div>
     </article>
   );
-}
+});

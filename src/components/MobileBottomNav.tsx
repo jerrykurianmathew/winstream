@@ -32,7 +32,7 @@ export function MobileBottomNav() {
             type="button"
             onClick={() => setActiveView(item.id)}
             aria-current={active ? "page" : undefined}
-            className={`flex min-h-[52px] min-w-[44px] flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 ${
+            className={`flex min-h-[52px] min-w-[44px] flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-medium transition-all duration-100 active:scale-95 active:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 ${
               active ? "text-indigo-400" : "text-[#a1a1aa] hover:text-[#fafafa]"
             }`}
           >

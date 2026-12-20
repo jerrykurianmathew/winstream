@@ -1,5 +1,6 @@
 import {
   createContext,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -473,8 +474,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setActiveView = useCallback((view: NavView) => {
-    setDetailTarget(null);
-    setActiveViewState(view);
+    startTransition(() => {
+      setDetailTarget(null);
+      setActiveViewState(view);
+    });
   }, []);
 
   const setSearchInput = useCallback((value: string) => {
@@ -500,7 +503,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const closeBuiltInPlayer = useCallback(() => {
     setActivePlayback(null);
-    void refreshAll();
+    window.setTimeout(() => {
+      void refreshAll();
+    }, 50);
   }, [refreshAll]);
 
   const launchExternalMpv = useCallback(

@@ -1,5 +1,5 @@
 import { Loader2 } from "lucide-react";
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useRef } from "react";
 import { AddRepoModal } from "./components/AddRepoModal";
 import { MediaDetailDrawer } from "./components/MediaDetailDrawer";
 import { MobileBottomNav } from "./components/MobileBottomNav";
@@ -41,6 +41,27 @@ function AppShell() {
   } = useAppStore();
 
   const isTv = isAndroidTvPlatform();
+  const mainRef = useRef<HTMLElement | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const hadDetailRef = useRef(false);
+  const hasDetail = Boolean(detailTarget);
+
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    if (hasDetail && !hadDetailRef.current) {
+      savedScrollTopRef.current = el.scrollTop;
+      el.scrollTop = 0;
+    } else if (!hasDetail && hadDetailRef.current) {
+      const targetTop = savedScrollTopRef.current;
+      window.requestAnimationFrame(() => {
+        if (mainRef.current) {
+          mainRef.current.scrollTop = targetTop;
+        }
+      });
+    }
+    hadDetailRef.current = hasDetail;
+  }, [hasDetail]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("tv-mode", isTv);
@@ -148,22 +169,20 @@ function AppShell() {
         <TopBar />
 
         <main
+          ref={mainRef}
           className={`flex-1 overflow-y-auto p-3 pb-20 sm:p-5 md:pb-6 lg:p-6 ${
             isTv ? "px-10 py-7" : ""
           }`}
         >
-          {detailTarget ? (
-            <MediaDetailDrawer />
-          ) : (
-            <>
-              {activeView === "browse" && <BrowseView />}
-              {activeView === "search" && <SearchView />}
-              {activeView === "library" && <LibraryView />}
-              {activeView === "history" && <HistoryView />}
-              {activeView === "plugins" && <PluginsView />}
-              {activeView === "settings" && <SettingsView />}
-            </>
-          )}
+          <div className={detailTarget ? "hidden" : ""}>
+            {activeView === "browse" && <BrowseView />}
+            {activeView === "search" && <SearchView />}
+            {activeView === "library" && <LibraryView />}
+            {activeView === "history" && <HistoryView />}
+            {activeView === "plugins" && <PluginsView />}
+            {activeView === "settings" && <SettingsView />}
+          </div>
+          {detailTarget && <MediaDetailDrawer />}
         </main>
       </div>
 
