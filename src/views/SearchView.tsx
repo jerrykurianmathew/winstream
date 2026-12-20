@@ -250,7 +250,7 @@ export function SearchView() {
             }}
             className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
               selectedProviderId === "catalog"
-                ? "bg-[#6366f1] text-white"
+                ? "border border-indigo-400/50 bg-indigo-600 font-semibold text-white shadow-sm hover:bg-indigo-500"
                 : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
             }`}
           >
@@ -270,7 +270,7 @@ export function SearchView() {
                 }}
                 className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
                   active
-                    ? "bg-[#6366f1] text-white"
+                    ? "border border-indigo-400/50 bg-indigo-600 font-semibold text-white shadow-sm hover:bg-indigo-500"
                     : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
                 }`}
               >

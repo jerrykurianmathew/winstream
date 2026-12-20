@@ -98,14 +98,15 @@ fn default_subtitle_lang_path() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvidersConfigFile {
     #[serde(default = "default_version")]
     pub version: u32,
-    #[serde(default)]
     pub providers: Vec<ProviderConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub id: String,
     pub name: String,
@@ -126,7 +127,7 @@ pub struct ProviderConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum EndpointSpec {
     Path(String),
     Detailed {
@@ -174,6 +175,7 @@ impl EndpointSpec {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderEndpoints {
     #[serde(default)]
     pub search: EndpointSpec,
@@ -184,6 +186,7 @@ pub struct ProviderEndpoints {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SigningConfig {
     /// Supported: "hmac-md5" | "hmac-sha256"
     pub algorithm: String,
@@ -199,6 +202,7 @@ pub struct SigningConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldMappings {
     #[serde(default = "default_items_path")]
     pub search_items: String,

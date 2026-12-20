@@ -156,11 +156,15 @@ impl ConfigurableJsonProvider {
             }
 
             let mut req = if method.eq_ignore_ascii_case("POST") {
+                if body_str.is_some() && !headers.contains_key(reqwest::header::CONTENT_TYPE) {
+                    headers.insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                }
                 let mut builder = client.post(&full_url).headers(headers);
                 if let Some(body) = &body_str {
-                    builder = builder
-                        .header(reqwest::header::CONTENT_TYPE, "application/json")
-                        .body(body.clone());
+                    builder = builder.body(body.clone());
                 }
                 builder
             } else {
@@ -179,15 +183,31 @@ impl ConfigurableJsonProvider {
 
             let status = resp.status();
             if status.as_u16() == 403 || status.is_server_error() {
-                errors.push(format!("{host}: HTTP {}", status.as_u16()));
+                let raw_body = resp.text().await.unwrap_or_default();
+                let snippet = truncate_error_body(&raw_body, 200);
+                if snippet.is_empty() {
+                    errors.push(format!("{host}: HTTP {}", status.as_u16()));
+                } else {
+                    errors.push(format!("{host}: HTTP {} — {snippet}", status.as_u16()));
+                }
                 continue;
             }
             if !status.is_success() {
-                return Err(format!(
-                    "Provider '{}' returned HTTP {} from {host}.",
-                    self.config.id,
-                    status.as_u16()
-                ));
+                let raw_body = resp.text().await.unwrap_or_default();
+                let snippet = truncate_error_body(&raw_body, 200);
+                return if snippet.is_empty() {
+                    Err(format!(
+                        "Provider '{}' returned HTTP {} from {host}.",
+                        self.config.id,
+                        status.as_u16()
+                    ))
+                } else {
+                    Err(format!(
+                        "Provider '{}' returned HTTP {} from {host}: {snippet}",
+                        self.config.id,
+                        status.as_u16()
+                    ))
+                };
             }
 
             return resp
@@ -209,6 +229,17 @@ impl ConfigurableJsonProvider {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
+    }
+}
+
+fn truncate_error_body(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
     }
 }
 
@@ -598,5 +629,29 @@ mod tests {
         let parsed: ProvidersConfigFile = serde_json::from_str(&raw).unwrap();
         validate_providers_config(&parsed).unwrap();
         assert_eq!(parsed.providers.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unwrapped_or_unknown_fields_in_providers_config() {
+        let unwrapped = r#"{"id":"x","name":"X","kind":"json_rest","hosts":["https://example.com"]}"#;
+        assert!(serde_json::from_str::<ProvidersConfigFile>(unwrapped).is_err());
+
+        let unknown_key = r#"{"version":1,"providers":[],"extra":true}"#;
+        assert!(serde_json::from_str::<ProvidersConfigFile>(unknown_key).is_err());
+
+        let missing_providers = r#"{"version":1}"#;
+        assert!(serde_json::from_str::<ProvidersConfigFile>(missing_providers).is_err());
+    }
+
+    #[test]
+    fn truncates_http_error_body_cleanly() {
+        assert_eq!(
+            truncate_error_body("  bad\n\trequest  body ", 200),
+            "bad request body"
+        );
+        let long = "a".repeat(250);
+        let truncated = truncate_error_body(&long, 200);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 203);
     }
 }
