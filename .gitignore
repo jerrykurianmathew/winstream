@@ -2,6 +2,7 @@
 node_modules/
 dist/
 dist-ssr/
+dist-android/
 
 # Tauri / Rust build artifacts
 src-tauri/target/

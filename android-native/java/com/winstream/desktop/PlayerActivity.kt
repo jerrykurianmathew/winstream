@@ -386,6 +386,8 @@ class PlayerActivity : AppCompatActivity() {
     val exo = ExoPlayer.Builder(this)
       .setMediaSourceFactory(mediaSourceFactory)
       .setTrackSelector(selector)
+      .setSeekBackIncrementMs(10_000L)
+      .setSeekForwardIncrementMs(10_000L)
       .build()
 
     player = exo
