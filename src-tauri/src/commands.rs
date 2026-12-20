@@ -22,8 +22,73 @@ use crate::storage::Database;
 use crate::tracker::simkl::SimklProvider;
 use crate::tracker::{ScrobbleAction, ScrobbleEvent, TrackerProvider};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::Hash;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
+
+struct CachedEntry<V> {
+    value: V,
+    inserted_at: Instant,
+}
+
+pub struct TtlCache<K, V> {
+    ttl: Duration,
+    max_entries: usize,
+    entries: RwLock<HashMap<K, CachedEntry<V>>>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn get(&self, key: &K) -> Option<V> {
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(key)?;
+        if entry.inserted_at.elapsed() <= self.ttl {
+            Some(entry.value.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&self, key: K, value: V) {
+        let Ok(mut guard) = self.entries.write() else {
+            return;
+        };
+        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
+            let now = Instant::now();
+            guard.retain(|_, v| now.duration_since(v.inserted_at) <= self.ttl);
+            if guard.len() >= self.max_entries {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        guard.insert(
+            key,
+            CachedEntry {
+                value,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+}
 
 pub struct AppState {
     pub db: Database,
@@ -31,6 +96,15 @@ pub struct AppState {
     pub embedded: Arc<EmbeddedMpvManager>,
     pub simkl: Arc<SimklProvider>,
     pub proxy: Arc<StreamProxy>,
+    pub detail_cache: Arc<TtlCache<(String, String), MediaDetail>>,
+    pub stream_cache: Arc<TtlCache<(String, String, String), ResolvedStreamsResult>>,
+}
+
+impl AppState {
+    pub fn clear_media_caches(&self) {
+        self.detail_cache.clear();
+        self.stream_cache.clear();
+    }
 }
 
 #[tauri::command]
@@ -80,6 +154,29 @@ pub async fn get_media_detail(
     plugin_id: String,
     item_id: String,
 ) -> Result<MediaDetail, AppError> {
+    let cache_key = (plugin_id.clone(), item_id.clone());
+    if let Some(mut cached) = state.detail_cache.get(&cache_key) {
+        if let Ok(fresh) = state.db.get_media_detail(&plugin_id, &item_id) {
+            cached.item.is_favorite = fresh.item.is_favorite;
+            cached.item.progress_secs = fresh.item.progress_secs;
+            cached.item.duration_secs = fresh.item.duration_secs;
+            cached.item.completed = fresh.item.completed;
+            cached.simkl_status = fresh.simkl_status;
+        }
+        if let Ok(progress_map) = state.db.get_episode_progress_map(&plugin_id, &item_id) {
+            for s in &mut cached.seasons {
+                for ep in &mut s.episodes {
+                    if let Some(&(pos, dur, comp)) = progress_map.get(&ep.episode_key) {
+                        ep.position_secs = pos;
+                        ep.duration_secs = dur;
+                        ep.completed = comp;
+                    }
+                }
+            }
+        }
+        return Ok(cached);
+    }
+
     let mut detail = state.db.get_media_detail(&plugin_id, &item_id)?;
     let source_type = state.db.get_repo_source_type(&plugin_id)?;
     let stremio_addons = state.db.list_enabled_stremio_manifests()?;
@@ -190,6 +287,10 @@ pub async fn get_media_detail(
         }
     }
 
+    if !detail.seasons.is_empty() || !detail.sources.is_empty() {
+        state.detail_cache.insert(cache_key, detail.clone());
+    }
+
     Ok(detail)
 }
 
@@ -219,6 +320,13 @@ pub async fn resolve_media_streams(
     }
 
     let target_id = stremio_video_id.as_deref().unwrap_or(&item_id);
+    let stream_cache_key = (plugin_id.clone(), item_id.clone(), target_id.to_string());
+    if let Some(cached_streams) = state.stream_cache.get(&stream_cache_key) {
+        if !cached_streams.sources.is_empty() {
+            return Ok(cached_streams);
+        }
+    }
+
     let primary_type = stremio_type
         .as_deref()
         .or(detail.item.stremio_type.as_deref())
@@ -243,10 +351,14 @@ pub async fn resolve_media_streams(
         }
     }
 
-    Ok(ResolvedStreamsResult {
+    let result = ResolvedStreamsResult {
         sources,
         skipped_p2p_count,
-    })
+    };
+    if !result.sources.is_empty() {
+        state.stream_cache.insert(stream_cache_key, result.clone());
+    }
+    Ok(result)
 }
 
 async fn parse_ingested_source(
@@ -304,9 +416,11 @@ pub async fn add_repo_from_url(
     let raw_text = fetch_remote_repo_json(&normalized_url).await?;
     let (repo, source_type, stored_raw, _) =
         parse_ingested_source(&raw_text, Some(&normalized_url), false).await?;
-    state
+    let res = state
         .db
-        .add_parsed_repository(&repo, &source_type, Some(normalized_url), &stored_raw)
+        .add_parsed_repository(&repo, &source_type, Some(normalized_url), &stored_raw)?;
+    state.clear_media_caches();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -316,9 +430,11 @@ pub async fn add_repo_from_json(
 ) -> Result<RepositorySummary, AppError> {
     let (repo, source_type, stored_raw, _) =
         parse_ingested_source(&raw_json, None, false).await?;
-    state
+    let res = state
         .db
-        .add_parsed_repository(&repo, &source_type, None, &stored_raw)
+        .add_parsed_repository(&repo, &source_type, None, &stored_raw)?;
+    state.clear_media_caches();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -327,7 +443,9 @@ pub fn toggle_repo(
     repo_id: String,
     enabled: bool,
 ) -> Result<(), AppError> {
-    state.db.toggle_repo(&repo_id, enabled)
+    let res = state.db.toggle_repo(&repo_id, enabled)?;
+    state.clear_media_caches();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -346,24 +464,30 @@ pub async fn refresh_repo(
     let raw_text = fetch_remote_repo_json(&normalized_url).await?;
     let (repo, source_type, stored_raw, prune_missing) =
         parse_ingested_source(&raw_text, Some(&normalized_url), true).await?;
-    state.db.refresh_parsed_repository_with_options(
+    let res = state.db.refresh_parsed_repository_with_options(
         &repo_id,
         &repo,
         &source_type,
         Some(normalized_url),
         &stored_raw,
         prune_missing,
-    )
+    )?;
+    state.clear_media_caches();
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn remove_repo(state: State<'_, AppState>, repo_id: String) -> Result<(), AppError> {
-    state.db.remove_repo(&repo_id)
+    let res = state.db.remove_repo(&repo_id)?;
+    state.clear_media_caches();
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn restore_demo_repo(state: State<'_, AppState>) -> Result<RepositorySummary, AppError> {
-    state.db.restore_demo_repo()
+    let res = state.db.restore_demo_repo()?;
+    state.clear_media_caches();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -737,4 +861,34 @@ pub async fn enrich_catalog_languages(
         enriched,
         remaining_untagged,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttl_cache_handles_hit_expiry_eviction_and_clear() {
+        let cache = TtlCache::new(Duration::from_millis(60), 2);
+        cache.insert("a".to_string(), 1);
+        cache.insert("b".to_string(), 2);
+        assert_eq!(cache.get(&"a".to_string()), Some(1));
+        assert_eq!(cache.get(&"b".to_string()), Some(2));
+
+        // Evicts oldest when exceeding max_entries
+        std::thread::sleep(Duration::from_millis(5));
+        cache.insert("c".to_string(), 3);
+        assert_eq!(cache.get(&"c".to_string()), Some(3));
+        assert!(cache.get(&"a".to_string()).is_none() || cache.get(&"b".to_string()).is_none());
+
+        // Clear removes everything
+        cache.clear();
+        assert_eq!(cache.get(&"c".to_string()), None);
+
+        // Expires after TTL
+        cache.insert("x".to_string(), 99);
+        assert_eq!(cache.get(&"x".to_string()), Some(99));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(cache.get(&"x".to_string()), None);
+    }
 }

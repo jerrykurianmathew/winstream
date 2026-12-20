@@ -9,7 +9,7 @@ use chrono::Utc;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -102,12 +102,21 @@ fn map_stremio_type_to_category(stremio_type: &str) -> MediaCategory {
     }
 }
 
-fn build_http_client(timeout_secs: u64) -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_else(|_| Client::new())
+static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn build_http_client(_timeout_secs: u64) -> Client {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .pool_max_idle_per_host(8)
+                .tcp_nodelay(true)
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+        .clone()
 }
 
 pub async fn fetch_stremio_addon(
@@ -721,7 +730,7 @@ pub async fn resolve_stremio_meta(
     stremio_type: &str,
     item_id: &str,
 ) -> Option<StremioMetaResolved> {
-    let http = build_http_client(15);
+    let http = build_http_client(10);
 
     // Prioritize the addon that owns this catalog item before falling back to other meta addons
     let mut ordered: Vec<&(String, String, String)> = addons.iter().collect();
@@ -742,7 +751,12 @@ pub async fn resolve_stremio_meta(
                 encode_path_segment(&cand_type),
                 encode_path_segment(item_id)
             );
-            let Ok(resp) = http.get(&url).send().await else {
+            let Ok(resp) = http
+                .get(&url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -883,7 +897,7 @@ pub async fn resolve_stremio_streams_and_subs(
     stremio_type: &str,
     video_id: &str,
 ) -> (Vec<StreamSource>, usize) {
-    resolve_stremio_streams_and_subs_with_timeout(addons, stremio_type, video_id, 18).await
+    resolve_stremio_streams_and_subs_with_timeout(addons, stremio_type, video_id, 10).await
 }
 
 fn any_addon_supports_stream(
@@ -940,23 +954,23 @@ pub async fn resolve_stremio_streams_with_fallback(
 
     for alt_type in &fallback_types {
         let (alt_sources, alt_skipped) =
-            resolve_stremio_streams_and_subs_with_timeout(addons, alt_type, video_id, 12).await;
+            resolve_stremio_streams_and_subs_with_timeout(addons, alt_type, video_id, 7).await;
         if !alt_sources.is_empty() || alt_skipped > 0 {
             return (alt_sources, alt_skipped);
         }
     }
 
     // Retry once for cold-cache or warming Stremio bridge addons
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
     let (retry_sources, retry_skipped) =
-        resolve_stremio_streams_and_subs_with_timeout(addons, primary_type, video_id, 15).await;
+        resolve_stremio_streams_and_subs_with_timeout(addons, primary_type, video_id, 8).await;
     if !retry_sources.is_empty() || retry_skipped > 0 {
         return (retry_sources, retry_skipped);
     }
 
     if let Some(first_alt) = fallback_types.first() {
-        if started.elapsed() < Duration::from_secs(12) {
-            return resolve_stremio_streams_and_subs_with_timeout(addons, first_alt, video_id, 12)
+        if started.elapsed() < Duration::from_secs(9) {
+            return resolve_stremio_streams_and_subs_with_timeout(addons, first_alt, video_id, 7)
                 .await;
         }
     }
@@ -995,7 +1009,12 @@ pub async fn resolve_stremio_streams_and_subs_with_timeout(
             );
             let name = addon_name.clone();
             stream_join.spawn(async move {
-                let resp = client.get(&url).send().await.ok()?;
+                let resp = client
+                    .get(&url)
+                    .timeout(Duration::from_secs(stream_timeout_secs))
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
@@ -1012,7 +1031,12 @@ pub async fn resolve_stremio_streams_and_subs_with_timeout(
                 encode_path_segment(video_id)
             );
             sub_join.spawn(async move {
-                let resp = client.get(&url).send().await.ok()?;
+                let resp = client
+                    .get(&url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }

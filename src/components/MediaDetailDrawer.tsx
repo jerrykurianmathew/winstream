@@ -4,6 +4,7 @@ import {
   Check,
   ExternalLink,
   Film,
+  Loader2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -24,6 +25,7 @@ import {
   resolveItemAudioLanguages,
   sortSourcesByAudioPreference,
 } from "../lib/languages";
+import { openInExternalAndroidPlayer } from "../lib/androidPlayer";
 import { getMediaDetail, parseIpcError, resolveMediaStreams } from "../lib/tauri";
 import { isAndroidPlatform } from "../lib/platform";
 import { useAppStore } from "../store/useAppStore";
@@ -217,11 +219,21 @@ export function MediaDetailDrawer() {
     return all.find((e) => !e.completed) ?? all[0] ?? null;
   }, [itemHistory, mergedSeasons]);
 
+  const fallbackItem = useMemo(
+    () =>
+      detailTarget
+        ? catalog.find(
+            (c) => c.pluginId === detailTarget.pluginId && c.itemId === detailTarget.itemId
+          )
+        : undefined,
+    [catalog, detailTarget]
+  );
+
   if (!detailTarget) {
     return null;
   }
 
-  const item = detail?.item;
+  const item = detail?.item ?? fallbackItem;
   const activeSource = visibleSources[selectedSourceIdx] ?? visibleSources[0];
   const activeSeason = mergedSeasons[selectedSeasonIdx] ?? mergedSeasons[0];
   const isLaunching = item ? playingItemId === item.itemId : false;
@@ -461,6 +473,91 @@ export function MediaDetailDrawer() {
     }
   };
 
+  const handleOpenExternalAndroid = async () => {
+    if (!detail || !item) return;
+    if (hasEpisodes || item.category === "series") {
+      const targetEp = primaryEpisode ?? activeSeason?.episodes[0];
+      if (!targetEp) {
+        pushToast("info", "No episodes available yet");
+        return;
+      }
+      let epSources = targetEp.sources;
+      if (epSources.length === 0) {
+        setResolvingEpKey(targetEp.episodeKey);
+        try {
+          const resolved = await resolveMediaStreams(
+            item.pluginId,
+            item.itemId,
+            item.category,
+            targetEp.stremioVideoId,
+            detail.stremioType
+          );
+          epSources = resolved.sources;
+        } catch (err) {
+          pushToast("error", "Stream resolve failed", parseIpcError(err).message);
+          return;
+        } finally {
+          setResolvingEpKey(null);
+        }
+      }
+      epSources = sortSourcesByAudioPreference(
+        epSources,
+        settings.audioPreference,
+        settings.preferredAudioLang
+      );
+      const src = epSources[0];
+      if (!src) {
+        pushToast("info", "No direct HTTP stream found for this episode");
+        return;
+      }
+      const opened = openInExternalAndroidPlayer(
+        src.url,
+        `${item.title} ${targetEp.episodeKey}`,
+        src.streamType
+      );
+      if (!opened) {
+        pushToast("error", "External player unavailable");
+      }
+      return;
+    }
+
+    const src = activeSource;
+    let url = src?.url ?? item.streamUrl;
+    let streamType = src?.streamType;
+    if (!url) {
+      setResolvingPrimary(true);
+      try {
+        const resolved = await resolveMediaStreams(
+          item.pluginId,
+          item.itemId,
+          item.category,
+          undefined,
+          detail.stremioType
+        );
+        const sorted = sortSourcesByAudioPreference(
+          resolved.sources,
+          settings.audioPreference,
+          settings.preferredAudioLang
+        );
+        url = sorted[0]?.url;
+        streamType = sorted[0]?.streamType;
+      } catch (err) {
+        pushToast("error", "Stream resolve failed", parseIpcError(err).message);
+        return;
+      } finally {
+        setResolvingPrimary(false);
+      }
+    }
+    if (!url) {
+      pushToast("info", "No playable stream URL found yet");
+      return;
+    }
+    const opened = openInExternalAndroidPlayer(url, item.title, streamType);
+    if (!opened) {
+      pushToast("error", "External player unavailable");
+    }
+  };
+
   const handleSimklStatusChange = async (nextStatus: SimklStatus) => {
     if (!item) return;
     await updateSimklItemStatus(
@@ -521,7 +618,7 @@ export function MediaDetailDrawer() {
         </span>
       </div>
 
-      {loading && (
+      {loading && !item && (
         <div className="space-y-6">
           <div className="flex flex-col gap-6 rounded-2xl border border-[#27272a] bg-[#111114] p-6 md:flex-row lg:p-8">
             <div className="aspect-[2/3] w-40 shrink-0 animate-pulse rounded-xl bg-[#18181b] sm:w-44 lg:w-52" />
@@ -545,7 +642,7 @@ export function MediaDetailDrawer() {
         </div>
       )}
 
-      {!loading && detail && item && (
+      {item && (
         <div className="space-y-6">
           {/* Full-width cinematic hero */}
           <section className="relative overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114]">
@@ -678,38 +775,53 @@ export function MediaDetailDrawer() {
                   )}
                 </div>
 
-                {/* Primary CTA + External mpv + Favorite + Sub/Dub + Simkl */}
+                {/* Primary CTA + External mpv / External Player + Favorite + Sub/Dub + Simkl */}
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || (loading && !detail)}
                     onClick={() => void handlePrimaryPlay(false)}
                     className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-5 text-[13px] font-semibold text-white shadow-lg transition-colors duration-150 hover:bg-[#4f46e5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-60"
                   >
-                    {showResumeIcon ? (
+                    {loading && !detail ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : showResumeIcon ? (
                       <RotateCcw className="h-4 w-4" />
                     ) : (
                       <Play className="h-4 w-4 fill-current" />
                     )}
                     <span>
-                      {resolvingEpKey !== null || resolvingPrimary
-                        ? "Resolving..."
-                        : isLaunching
-                          ? "Launching..."
-                          : hasEpisodes && primaryEpLabel
-                            ? primaryEpLabel
-                            : primaryResumeSecs
-                              ? `Resume (${formatSeconds(primaryResumeSecs)})`
-                              : hasEpisodes || item.category === "series"
-                                ? "Play Episode"
-                                : "Play"}
+                      {loading && !detail
+                        ? "Loading..."
+                        : resolvingEpKey !== null || resolvingPrimary
+                          ? "Resolving..."
+                          : isLaunching
+                            ? "Launching..."
+                            : hasEpisodes && primaryEpLabel
+                              ? primaryEpLabel
+                              : primaryResumeSecs
+                                ? `Resume (${formatSeconds(primaryResumeSecs)})`
+                                : hasEpisodes || item.category === "series"
+                                  ? "Play Episode"
+                                  : "Play"}
                     </span>
                   </button>
 
-                  {!isAndroidPlatform() && (
+                  {isAndroidPlatform() ? (
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || (loading && !detail)}
+                      onClick={() => void handleOpenExternalAndroid()}
+                      title="Open stream in VLC, mpv-android, or MX Player"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181b]/85 px-3.5 text-[12px] font-medium text-[#fafafa] backdrop-blur-sm transition-colors duration-150 hover:border-white/30 hover:bg-[#27272a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>External Player</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBusy || (loading && !detail)}
                       onClick={() => void handlePrimaryPlay(true)}
                       title="Open stream directly in external mpv window"
                       className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181b]/85 px-3.5 text-[12px] font-medium text-[#fafafa] backdrop-blur-sm transition-colors duration-150 hover:border-white/30 hover:bg-[#27272a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
@@ -766,7 +878,7 @@ export function MediaDetailDrawer() {
                     hasExternalIds && (
                       <select
                         aria-label="Simkl list status"
-                        value={detail.simklStatus ?? ""}
+                        value={detail?.simklStatus ?? ""}
                         onChange={(e) => {
                           const val = e.target.value as SimklStatus | "";
                           if (val) void handleSimklStatusChange(val);
@@ -795,8 +907,16 @@ export function MediaDetailDrawer() {
             </div>
           </section>
 
+          {loading && !detail && (
+            <div className="flex items-center gap-3 rounded-xl border border-[#27272a] bg-[#18181b] px-4 py-4 text-[13px] text-[#a1a1aa]">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
+              <span>Loading episodes and stream sources...</span>
+            </div>
+          )}
+
           {/* Multi-Source Selector (Movies / Live) */}
-          {!hasEpisodes &&
+          {detail &&
+            !hasEpisodes &&
             item.category !== "series" &&
             detail.sources.length === 0 &&
             !item.streamUrl && (

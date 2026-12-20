@@ -150,6 +150,22 @@ jobs:
                   count=1,
               )
 
+          if "android:name=\".PlayerActivity\"" not in text and "PlayerActivity" not in text:
+              player_activity_xml = """        <activity
+                      android:name=".PlayerActivity"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
+                      android:exported="false"
+                      android:launchMode="singleTop"
+                      android:screenOrientation="sensorLandscape"
+                      android:theme="@style/Theme.AppCompat.NoActionBar" />
+          """
+              text = re.sub(
+                  r"(</application>)",
+                  player_activity_xml + r"\1",
+                  text,
+                  count=1,
+              )
+
           manifest_path.write_text(text, encoding="utf-8")
           print("=== AndroidManifest.xml ===")
           print(manifest_path.read_text(encoding="utf-8"))
@@ -177,9 +193,25 @@ jobs:
                   'manifestPlaceholders["usesCleartextTraffic"] = "true"',
                   gradle_text,
               )
+              if "androidx.media3:media3-exoplayer" not in updated_gradle:
+                  media3_deps = (
+                      '\n    implementation("androidx.media3:media3-exoplayer:1.5.1")'
+                      '\n    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")'
+                      '\n    implementation("androidx.media3:media3-exoplayer-dash:1.5.1")'
+                      '\n    implementation("androidx.media3:media3-ui:1.5.1")\n'
+                  )
+                  updated_gradle, count = re.subn(
+                      r"(dependencies\s*\{)",
+                      r"\1" + media3_deps,
+                      updated_gradle,
+                      count=1,
+                  )
+                  if count == 0:
+                      print("ERROR: Could not find dependencies {} block in build.gradle.kts", file=sys.stderr)
+                      sys.exit(1)
               if updated_gradle != gradle_text:
                   gradle_path.write_text(updated_gradle, encoding="utf-8")
-                  print(f"=== Patched {gradle_path}: usesCleartextTraffic=true ===")
+                  print(f"=== Patched {gradle_path} (usesCleartextTraffic + Media3 1.5.1) ===")
 
           java_root = Path("src-tauri/gen/android/app/src/main/java")
           matches = list(java_root.rglob("MainActivity.kt"))
@@ -188,6 +220,7 @@ jobs:
               sys.exit(1)
 
           main_activity_path = matches[0]
+          dest_java_dir = main_activity_path.parent
           orig = main_activity_path.read_text(encoding="utf-8")
           pkg_match = re.search(r"^\s*(package\s+[^\r\n]+)", orig, flags=re.MULTILINE)
           if not pkg_match:
@@ -195,50 +228,32 @@ jobs:
               sys.exit(1)
           package_line = pkg_match.group(1).strip()
 
-          patched_activity = f"""{package_line}
+          src_java_dir = Path("android-native/java/com/winstream/desktop")
+          if not src_java_dir.exists():
+              print(f"ERROR: Missing {src_java_dir}", file=sys.stderr)
+              sys.exit(1)
 
-          import android.graphics.Color
-          import android.os.Bundle
-          import android.view.View
-          import android.webkit.WebSettings
-          import android.webkit.WebView
-          import androidx.activity.SystemBarStyle
-          import androidx.activity.enableEdgeToEdge
-          import androidx.core.view.ViewCompat
-          import androidx.core.view.WindowInsetsCompat
-
-          class MainActivity : TauriActivity() {{
-            override fun onCreate(savedInstanceState: Bundle?) {{
-              enableEdgeToEdge(
-                statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-                navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+          for kt_file in sorted(src_java_dir.glob("*.kt")):
+              kt_text = kt_file.read_text(encoding="utf-8")
+              kt_text = re.sub(
+                  r"^\s*package\s+[^\r\n]+",
+                  package_line,
+                  kt_text,
+                  count=1,
+                  flags=re.MULTILINE,
               )
-              super.onCreate(savedInstanceState)
+              out_path = dest_java_dir / kt_file.name
+              out_path.write_text(kt_text, encoding="utf-8")
+              print(f"Installed Kotlin source: {out_path}")
 
-              val contentView = findViewById<View>(android.R.id.content)
-              contentView.setBackgroundColor(Color.parseColor("#09090b"))
-              ViewCompat.setOnApplyWindowInsetsListener(contentView) {{ view, windowInsets ->
-                val insets = windowInsets.getInsets(
-                  WindowInsetsCompat.Type.systemBars() or
-                    WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime()
-                )
-                view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
-                WindowInsetsCompat.CONSUMED
-              }}
-              ViewCompat.requestApplyInsets(contentView)
-            }}
-
-            override fun onWebViewCreate(webView: WebView) {{
-              super.onWebViewCreate(webView)
-              webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-              webView.settings.mediaPlaybackRequiresUserGesture = false
-            }}
-          }}
-          """
-          main_activity_path.write_text(patched_activity, encoding="utf-8")
-          print(f"=== Patched {main_activity_path} ===")
-          print(main_activity_path.read_text(encoding="utf-8"))
+          src_layout = Path("android-native/res/layout/activity_player.xml")
+          dst_layout = Path("src-tauri/gen/android/app/src/main/res/layout/activity_player.xml")
+          if not src_layout.exists():
+              print(f"ERROR: Missing {src_layout}", file=sys.stderr)
+              sys.exit(1)
+          dst_layout.parent.mkdir(parents=True, exist_ok=True)
+          dst_layout.write_text(src_layout.read_text(encoding="utf-8"), encoding="utf-8")
+          print(f"Installed layout: {dst_layout}")
           PY
 
       - name: Build Android ARM64 APK

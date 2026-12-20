@@ -11,7 +11,7 @@ mod stremio;
 mod storage;
 mod tracker;
 
-use commands::AppState;
+use commands::{AppState, TtlCache};
 use player::embedded::EmbeddedMpvManager;
 use player::mpv::WindowsMpvPlayer;
 use proxy::StreamProxy;
@@ -80,6 +80,8 @@ pub fn run() {
                 embedded,
                 simkl,
                 proxy,
+                detail_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(600), 128)),
+                stream_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(300), 128)),
             });
             Ok(())
         })

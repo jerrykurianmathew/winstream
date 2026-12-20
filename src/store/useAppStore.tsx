@@ -10,6 +10,10 @@ import {
   type ReactNode,
 } from "react";
 import {
+  hasNativeAndroidPlayer,
+  launchNativeAndroidPlayer,
+} from "../lib/androidPlayer";
+import {
   addRepoFromJson,
   addRepoFromUrl,
   checkMpvStatus,
@@ -25,9 +29,11 @@ import {
   onSimklSyncStatus,
   parseIpcError,
   queryCatalog,
+  recordPlaybackStart,
   refreshRepo,
   removeHistoryEntry,
   removeRepo,
+  reportPlaybackProgress,
   resolveMediaStreams,
   restoreDemoRepo,
   simklDisconnect,
@@ -578,6 +584,156 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           return;
         }
 
+        if (hasNativeAndroidPlayer()) {
+          void recordPlaybackStart(request).catch(() => {});
+
+          const episodes = options?.episodes ?? [];
+          const currentEpIdx = request.episodeKey
+            ? episodes.findIndex((e) => e.episodeKey === request.episodeKey)
+            : -1;
+          const nextEp =
+            currentEpIdx >= 0 && currentEpIdx + 1 < episodes.length
+              ? episodes[currentEpIdx + 1]
+              : undefined;
+
+          const sourceList = options?.sources && options.sources.length > 0 ? options.sources : [];
+          const payloadSources =
+            sourceList.length > 0
+              ? sourceList.map((src) => ({
+                  url: src.url,
+                  label: src.label,
+                  quality: src.quality,
+                  streamType: src.streamType,
+                  headers: src.headers ?? request.headers,
+                  subtitles: (request.subtitles ?? []).map((sub) => ({
+                    url: sub.url,
+                    label: sub.label,
+                    lang: sub.lang ?? "",
+                  })),
+                }))
+              : [
+                  {
+                    url: request.streamUrl,
+                    label: request.pluginName,
+                    quality: request.quality,
+                    streamType: request.streamType,
+                    headers: request.headers,
+                    subtitles: (request.subtitles ?? []).map((sub) => ({
+                      url: sub.url,
+                      label: sub.label,
+                      lang: sub.lang ?? "",
+                    })),
+                  },
+                ];
+
+          const selectedIdx = Math.max(
+            0,
+            payloadSources.findIndex((s) => s.url === request.streamUrl)
+          );
+
+          setLaunchingPlayback(null);
+          setPlayingItemId(null);
+
+          const result = await launchNativeAndroidPlayer({
+            title: request.title,
+            episodeKey: request.episodeKey,
+            episodeTitle: request.episodeTitle,
+            pluginName: request.pluginName,
+            resumeSecs: request.resumeSecs,
+            scrobbleThreshold: settings.scrobbleThreshold,
+            hasNextEpisode: Boolean(nextEp),
+            nextEpisodeKey: nextEp?.episodeKey,
+            nextEpisodeLabel: nextEp ? `Next (${nextEp.episodeKey})` : undefined,
+            selectedSourceIndex: selectedIdx,
+            preferredAudioLang: settings.preferredAudioLang,
+            preferredSubtitleLang: settings.preferredSubtitleLang,
+            audioPreference: settings.audioPreference,
+            sources: payloadSources,
+          });
+
+          if (result.error) {
+            pushToast("error", "Native player error", result.error);
+          }
+
+          void reportPlaybackProgress({
+            pluginId: request.pluginId,
+            itemId: request.itemId,
+            episodeKey: request.episodeKey,
+            title: request.title,
+            category: request.category,
+            seasonNumber: request.seasonNumber,
+            episodeNumber: request.episodeNumber,
+            positionSecs: Math.max(0, result.positionSecs),
+            durationSecs: Math.max(0, result.durationSecs),
+            paused: !result.completed,
+            ended: result.completed,
+            externalIds: request.externalIds,
+          })
+            .catch(() => {})
+            .finally(() => {
+              window.setTimeout(() => void refreshAll(), 60);
+            });
+
+          if (result.nextEpisodeKey && nextEp && result.nextEpisodeKey === nextEp.episodeKey) {
+            setLaunchingPlayback({
+              title: request.title,
+              subtitle: `${nextEp.episodeKey} · ${nextEp.title}`,
+              stage: "Resolving next episode...",
+            });
+            try {
+              let nextSources = nextEp.sources;
+              if (nextSources.length === 0) {
+                const resolved = await resolveMediaStreams(
+                  request.pluginId,
+                  request.itemId,
+                  request.category,
+                  nextEp.stremioVideoId,
+                  options?.stremioType
+                );
+                nextSources = resolved.sources;
+              }
+              nextSources = sortSourcesByAudioPreference(
+                nextSources,
+                settings.audioPreference,
+                settings.preferredAudioLang
+              );
+              const firstSrc = nextSources[0];
+              if (firstSrc) {
+                await playStreamRequest(
+                  {
+                    ...request,
+                    episodeKey: nextEp.episodeKey,
+                    episodeTitle: nextEp.title,
+                    seasonNumber: nextEp.seasonNumber,
+                    episodeNumber: nextEp.episodeNumber,
+                    streamUrl: firstSrc.url,
+                    streamType: firstSrc.streamType,
+                    quality: firstSrc.quality,
+                    headers: firstSrc.headers,
+                    subtitles: firstSrc.subtitles,
+                    resumeSecs:
+                      !nextEp.completed && nextEp.positionSecs >= 10
+                        ? nextEp.positionSecs
+                        : undefined,
+                  },
+                  {
+                    sources: nextSources,
+                    episodes,
+                    stremioType: options?.stremioType,
+                  }
+                );
+              } else {
+                pushToast("info", "No streams found for next episode", nextEp.episodeKey);
+              }
+            } catch (err) {
+              pushToast("error", "Failed to load next episode", parseIpcError(err).message);
+            } finally {
+              setLaunchingPlayback(null);
+            }
+          }
+          return;
+        }
+
         if (mpvStatus.found) {
           try {
             await startEmbeddedMpv({
@@ -609,7 +765,17 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         setPlayingItemId(null);
       }
     },
-    [launchExternalMpv, mpvStatus.found, pushToast, refreshAll, settings.defaultPlayer]
+    [
+      launchExternalMpv,
+      mpvStatus.found,
+      pushToast,
+      refreshAll,
+      settings.audioPreference,
+      settings.defaultPlayer,
+      settings.preferredAudioLang,
+      settings.preferredSubtitleLang,
+      settings.scrobbleThreshold,
+    ]
   );
 
   const playCatalogItem = useCallback(

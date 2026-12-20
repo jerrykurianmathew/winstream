@@ -1,0 +1,128 @@
+import type { StreamType } from "../types/media";
+
+export interface AndroidSubtitlePayload {
+  url: string;
+  label: string;
+  lang: string;
+}
+
+export interface AndroidSourcePayload {
+  url: string;
+  label: string;
+  quality: string;
+  streamType: StreamType | "auto";
+  headers?: Record<string, string>;
+  subtitles?: AndroidSubtitlePayload[];
+}
+
+export interface AndroidPlayerPayload {
+  title: string;
+  episodeKey?: string;
+  episodeTitle?: string;
+  pluginName: string;
+  resumeSecs?: number;
+  scrobbleThreshold: number;
+  hasNextEpisode: boolean;
+  nextEpisodeKey?: string;
+  nextEpisodeLabel?: string;
+  selectedSourceIndex: number;
+  preferredAudioLang: string;
+  preferredSubtitleLang: string;
+  audioPreference: "sub" | "dub";
+  sources: AndroidSourcePayload[];
+}
+
+export interface AndroidPlayerResult {
+  positionSecs: number;
+  durationSecs: number;
+  completed: boolean;
+  nextEpisodeKey?: string | null;
+  error?: string | null;
+}
+
+interface WinStreamAndroidBridge {
+  isAvailable: () => boolean;
+  play: (payloadJson: string) => void;
+  openExternal: (url: string, title: string, mimeType: string) => boolean;
+}
+
+declare global {
+  interface Window {
+    WinStreamAndroid?: WinStreamAndroidBridge;
+    __onAndroidPlayerResult?: (result: AndroidPlayerResult) => void;
+  }
+}
+
+export function hasNativeAndroidPlayer(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return Boolean(window.WinStreamAndroid?.isAvailable());
+  } catch {
+    return false;
+  }
+}
+
+export function inferAndroidMimeType(url: string, streamType?: StreamType): string {
+  const lower = url.toLowerCase();
+  if (streamType === "hls" || lower.includes(".m3u8")) return "application/x-mpegURL";
+  if (lower.includes(".mpd")) return "application/dash+xml";
+  if (lower.includes(".mkv")) return "video/x-matroska";
+  if (lower.includes(".webm")) return "video/webm";
+  if (lower.includes(".mp4") || lower.includes(".m4v")) return "video/mp4";
+  return "video/*";
+}
+
+export function launchNativeAndroidPlayer(
+  payload: AndroidPlayerPayload
+): Promise<AndroidPlayerResult> {
+  return new Promise((resolve) => {
+    const bridge = window.WinStreamAndroid;
+    if (!bridge) {
+      resolve({
+        positionSecs: 0,
+        durationSecs: 0,
+        completed: false,
+        error: "Native Android player bridge unavailable",
+      });
+      return;
+    }
+
+    let settled = false;
+    window.__onAndroidPlayerResult = (result: AndroidPlayerResult) => {
+      if (settled) return;
+      settled = true;
+      window.__onAndroidPlayerResult = undefined;
+      resolve(result);
+    };
+
+    try {
+      bridge.play(JSON.stringify(payload));
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        window.__onAndroidPlayerResult = undefined;
+        resolve({
+          positionSecs: 0,
+          durationSecs: 0,
+          completed: false,
+          error: err instanceof Error ? err.message : "Failed to start native ExoPlayer",
+        });
+      }
+    }
+  });
+}
+
+export function openInExternalAndroidPlayer(
+  url: string,
+  title: string,
+  streamType?: StreamType
+): boolean {
+  if (typeof window === "undefined" || !url.trim()) return false;
+  const bridge = window.WinStreamAndroid;
+  if (!bridge) return false;
+  try {
+    return bridge.openExternal(url, title, inferAndroidMimeType(url, streamType));
+  } catch {
+    return false;
+  }
+}
