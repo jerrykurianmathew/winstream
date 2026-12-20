@@ -476,9 +476,16 @@ impl ConfigurableJsonProvider {
         }
 
         if sources.is_empty() {
+            if let Some(first) = arr.first() {
+                let first_snippet = truncate_error_body(&first.to_string(), 300);
+                return Err(format!(
+                    "Provider '{}' returned {} item(s) at '{}' but 0 playable streams (url field '{}'). First item: {}",
+                    self.config.id, arr.len(), fm.streams, fm.stream_url, first_snippet
+                ));
+            }
             let snippet = truncate_error_body(&json.to_string(), 250);
             return Err(format!(
-                "Provider '{}' returned no playable streams at '{}' (url field '{}'). Response snippet: {}",
+                "Provider '{}' returned 0 items at '{}' (url field '{}'). Response snippet: {}",
                 self.config.id, fm.streams, fm.stream_url, snippet
             ));
         }
@@ -1455,22 +1462,30 @@ mod tests {
         assert!(missing_snippet.ends_with("..."));
         assert_eq!(missing_snippet.chars().count(), 253);
 
-        // Empty streams array returns snippet error
+        // Empty streams array returns 0 items + root snippet error
         let empty = serde_json::json!({ "code": 0, "data": { "streams": [], "note": "empty" } });
         let empty_err = provider.parse_streams_response(&empty).unwrap_err();
-        assert!(empty_err.contains("no playable streams at 'data.streams'"));
+        assert!(empty_err.contains("returned 0 items at 'data.streams'"));
         assert!(empty_err.contains("url field 'url'"));
         assert!(empty_err.contains("\"note\":\"empty\""));
 
-        // Mismatched stream_url field returns snippet error
+        // Mismatched stream_url field returns len + first item snippet truncated to 300 chars
+        let long_extra = "y".repeat(350);
         let mismatch = serde_json::json!({
             "data": {
-                "streams": [{ "playUrl": "https://cdn.example.com/v.m3u8" }]
+                "streams": [
+                    { "playUrl": "https://cdn.example.com/v.m3u8", "zzz": long_extra },
+                    { "playUrl": "https://cdn.example.com/v2.m3u8" }
+                ]
             }
         });
         let mismatch_err = provider.parse_streams_response(&mismatch).unwrap_err();
-        assert!(mismatch_err.contains("no playable streams at 'data.streams'"));
+        assert!(mismatch_err.contains("returned 2 item(s) at 'data.streams' but 0 playable streams"));
+        assert!(mismatch_err.contains("url field 'url'"));
         assert!(mismatch_err.contains("playUrl"));
+        let first_snippet = mismatch_err.split("First item: ").nth(1).unwrap();
+        assert!(first_snippet.ends_with("..."));
+        assert_eq!(first_snippet.chars().count(), 303);
 
         // Valid entry succeeds
         let ok_doc = serde_json::json!({
