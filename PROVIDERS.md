@@ -142,8 +142,23 @@ Supported placeholders: `{query}`, `{id}`, `{episode_id}`.
   - `ttl_seconds`: in-memory cache lifetime in seconds (default `1800`)
   - `token_prefix`: optional prefix prepended to the extracted token (default `""`)
 - **Optional `signing`:**
+  - `mode`: `"template"` (default) or `"canonical_v2"` (7-line canonical request string: `METHOD`, `Accept`, `Content-Type`, body byte length, `timestamp_ms`, MD5 of first `body_hash_max_bytes`, and `path` with sorted query params)
   - `algorithm`: `"hmac-md5"` or `"hmac-sha256"`
   - `encoding`: `"hex"` (default) or `"base64"`
+  - `secret_key_encoding`: `"utf8"` (default) or `"base64"` (supports padded or unpadded Base64 keys)
   - `header_name`: header receiving the computed signature
+  - `header_format`: final header format (default `"{signature}"`; supports `{timestamp_ms}`, `{timestamp}`, `{signature}`)
+  - `body_hash_max_bytes`: max body bytes MD5-hashed in `canonical_v2` mode (default `102400`)
   - `timestamp_header`: optional header receiving the Unix epoch seconds
-  - `format` placeholders: `{timestamp}`, `{timestamp_ms}`, `{path}`, `{query}`, `{method}`, `{body}`
+  - `format`: template payload string (used in `"template"` mode; placeholders: `{timestamp}`, `{timestamp_ms}`, `{path}`, `{query}`, `{method}`, `{body}`)
+  ```json
+  "signing": {
+    "mode": "canonical_v2",
+    "algorithm": "hmac-md5",
+    "encoding": "base64",
+    "secret_key_encoding": "base64",
+    "secret_key": "BASE64_SECRET_KEY",
+    "header_name": "X-Tr-Signature",
+    "header_format": "{timestamp_ms}|2|{signature}"
+  }
+  ```

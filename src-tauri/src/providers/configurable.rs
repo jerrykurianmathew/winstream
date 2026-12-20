@@ -310,6 +310,16 @@ impl ConfigurableJsonProvider {
                 }
             }
 
+            if method.eq_ignore_ascii_case("POST")
+                && body_str.is_some()
+                && !headers.contains_key(reqwest::header::CONTENT_TYPE)
+            {
+                headers.insert(
+                    reqwest::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+
             if let Some(sig_cfg) = &self.config.signing {
                 apply_signing_headers(
                     &mut headers,
@@ -325,12 +335,6 @@ impl ConfigurableJsonProvider {
             }
 
             let mut req = if method.eq_ignore_ascii_case("POST") {
-                if body_str.is_some() && !headers.contains_key(reqwest::header::CONTENT_TYPE) {
-                    headers.insert(
-                        reqwest::header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    );
-                }
                 let mut builder = client.post(&full_url).headers(headers);
                 if let Some(body) = &body_str {
                     builder = builder.body(body.clone());
@@ -424,10 +428,100 @@ fn truncate_error_body(raw: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn compute_signature(
+const DEFAULT_BODY_HASH_MAX_BYTES: usize = 102_400;
+
+pub fn decode_signing_key(
+    secret_key: &str,
+    secret_key_encoding: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let enc = secret_key_encoding
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("utf8")
+        .to_ascii_lowercase();
+    match enc.as_str() {
+        "utf8" => Ok(secret_key.as_bytes().to_vec()),
+        "base64" => {
+            let trimmed = secret_key.trim();
+            base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+                .map_err(|e| format!("Failed to decode base64 signing secret_key: {e}"))
+        }
+        other => Err(format!(
+            "Unsupported secret_key_encoding '{other}' (expected 'utf8' or 'base64')."
+        )),
+    }
+}
+
+pub fn canonicalize_path_and_query(path: &str, query: &str) -> String {
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() {
+        return path.to_string();
+    }
+    let mut pairs: Vec<(&str, &str)> = trimmed_query
+        .split('&')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| match seg.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (seg, ""),
+        })
+        .collect();
+    if pairs.is_empty() {
+        return path.to_string();
+    }
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let sorted = pairs
+        .into_iter()
+        .map(|(k, v)| {
+            if v.is_empty() && !trimmed_query.contains(&format!("{k}=")) {
+                k.to_string()
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{path}?{sorted}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_canonical_v2_payload(
+    method: &str,
+    accept: &str,
+    content_type: &str,
+    body: &str,
+    timestamp_ms: &str,
+    body_hash_max_bytes: usize,
+    path: &str,
+    query: &str,
+) -> String {
+    let body_bytes = body.as_bytes();
+    let (body_len_str, body_md5_str) = if body_bytes.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let len_s = body_bytes.len().to_string();
+        let slice_len = body_bytes.len().min(body_hash_max_bytes);
+        let md5_hex = hex::encode(Md5::digest(&body_bytes[..slice_len]));
+        (len_s, md5_hex)
+    };
+    let canonical_target = canonicalize_path_and_query(path, query);
+    [
+        method.to_ascii_uppercase(),
+        accept.to_string(),
+        content_type.to_string(),
+        body_len_str,
+        timestamp_ms.to_string(),
+        body_md5_str,
+        canonical_target,
+    ]
+    .join("\n")
+}
+
+pub fn compute_signature_with_key_bytes(
     algorithm: &str,
     encoding: &str,
-    secret_key: &str,
+    key_bytes: &[u8],
     payload: &str,
 ) -> Result<String, String> {
     let alg = algorithm.trim().to_ascii_lowercase();
@@ -435,13 +529,13 @@ pub fn compute_signature(
 
     let digest_bytes: Vec<u8> = match alg.as_str() {
         "hmac-md5" => {
-            let mut mac = HmacMd5::new_from_slice(secret_key.as_bytes())
+            let mut mac = HmacMd5::new_from_slice(key_bytes)
                 .map_err(|e| format!("Invalid HMAC-MD5 key: {e}"))?;
             mac.update(payload.as_bytes());
             mac.finalize().into_bytes().to_vec()
         }
         "hmac-sha256" => {
-            let mut mac = HmacSha256::new_from_slice(secret_key.as_bytes())
+            let mut mac = HmacSha256::new_from_slice(key_bytes)
                 .map_err(|e| format!("Invalid HMAC-SHA256 key: {e}"))?;
             mac.update(payload.as_bytes());
             mac.finalize().into_bytes().to_vec()
@@ -462,6 +556,17 @@ pub fn compute_signature(
     }
 }
 
+#[cfg(test)]
+pub fn compute_signature(
+    algorithm: &str,
+    encoding: &str,
+    secret_key: &str,
+    payload: &str,
+) -> Result<String, String> {
+    compute_signature_with_key_bytes(algorithm, encoding, secret_key.as_bytes(), payload)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_signing_headers(
     headers: &mut HeaderMap,
     sig: &SigningConfig,
@@ -472,24 +577,67 @@ fn apply_signing_headers(
     timestamp: &str,
     timestamp_ms: &str,
 ) -> Result<(), String> {
-    let payload = ConfigurableJsonProvider::render_template(
-        &sig.format,
-        &[
-            ("timestamp", timestamp),
-            ("timestamp_ms", timestamp_ms),
-            ("path", path),
-            ("query", query),
-            ("method", method),
-            ("body", body),
-        ],
-        false,
-    );
+    let key_bytes = decode_signing_key(&sig.secret_key, sig.secret_key_encoding.as_deref())?;
+    let mode = sig
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("template")
+        .to_ascii_lowercase();
 
-    let signature = compute_signature(&sig.algorithm, &sig.encoding, &sig.secret_key, &payload)?;
+    let payload = if mode == "canonical_v2" {
+        let accept = headers
+            .get(reqwest::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let max_bytes = sig.body_hash_max_bytes.unwrap_or(DEFAULT_BODY_HASH_MAX_BYTES);
+        build_canonical_v2_payload(
+            method,
+            accept,
+            content_type,
+            body,
+            timestamp_ms,
+            max_bytes,
+            path,
+            query,
+        )
+    } else {
+        ConfigurableJsonProvider::render_template(
+            &sig.format,
+            &[
+                ("timestamp", timestamp),
+                ("timestamp_ms", timestamp_ms),
+                ("path", path),
+                ("query", query),
+                ("method", method),
+                ("body", body),
+            ],
+            false,
+        )
+    };
+
+    let signature =
+        compute_signature_with_key_bytes(&sig.algorithm, &sig.encoding, &key_bytes, &payload)?;
+
+    let header_tpl = sig
+        .header_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("{signature}");
+    let formatted_header = header_tpl
+        .replace("{timestamp_ms}", timestamp_ms)
+        .replace("{timestamp}", timestamp)
+        .replace("{signature}", &signature);
 
     let sig_name = HeaderName::from_bytes(sig.header_name.trim().as_bytes())
         .map_err(|e| format!("Invalid signing header_name '{}': {e}", sig.header_name))?;
-    let sig_val = HeaderValue::from_str(&signature)
+    let sig_val = HeaderValue::from_str(&formatted_header)
         .map_err(|e| format!("Invalid signature header value: {e}"))?;
     headers.insert(sig_name, sig_val);
 
@@ -904,5 +1052,123 @@ mod tests {
 
         let unknown_auth_field = valid_json.replace(r#""ttl_seconds": 1800"#, r#""ttl_seconds": 1800, "extra": 1"#);
         assert!(serde_json::from_str::<ProvidersConfigFile>(&unknown_auth_field).is_err());
+    }
+
+    #[test]
+    fn decodes_base64_and_utf8_signing_keys() {
+        assert_eq!(decode_signing_key("hello", None).unwrap(), b"hello");
+        assert_eq!(decode_signing_key("hello", Some("utf8")).unwrap(), b"hello");
+        assert_eq!(
+            decode_signing_key("aGVsbG8=", Some("base64")).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            decode_signing_key("aGVsbG8", Some("base64")).unwrap(),
+            b"hello"
+        );
+        assert!(decode_signing_key("!!!invalid!!!", Some("base64")).is_err());
+    }
+
+    #[test]
+    fn builds_canonical_v2_payload_for_get_and_post() {
+        let get_payload = build_canonical_v2_payload(
+            "get",
+            "application/json",
+            "",
+            "",
+            "1734740000123",
+            102_400,
+            "/api/search",
+            "z=last&a=first%20val&m=mid",
+        );
+        assert_eq!(
+            get_payload,
+            "GET\napplication/json\n\n\n1734740000123\n\n/api/search?a=first%20val&m=mid&z=last"
+        );
+
+        let body = r#"{"keyword":"test"}"#;
+        let expected_md5 = hex::encode(Md5::digest(body.as_bytes()));
+        let post_payload = build_canonical_v2_payload(
+            "post",
+            "application/json",
+            "application/json",
+            body,
+            "1734740000456",
+            102_400,
+            "/api/search",
+            "",
+        );
+        assert_eq!(
+            post_payload,
+            format!(
+                "POST\napplication/json\napplication/json\n{}\n1734740000456\n{}\n/api/search",
+                body.len(),
+                expected_md5
+            )
+        );
+    }
+
+    #[test]
+    fn formats_canonical_v2_signature_header_end_to_end() {
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(b"my-binary-secret");
+        let sig_cfg = SigningConfig {
+            algorithm: "hmac-md5".to_string(),
+            encoding: "base64".to_string(),
+            header_name: "X-Tr-Signature".to_string(),
+            timestamp_header: None,
+            secret_key: key_b64,
+            secret_key_encoding: Some("base64".to_string()),
+            mode: Some("canonical_v2".to_string()),
+            header_format: Some("{timestamp_ms}|2|{signature}".to_string()),
+            body_hash_max_bytes: Some(102_400),
+            format: String::new(),
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        let body = r#"{"q":"hi"}"#;
+        let ts_secs = "1734740000";
+        let ts_ms = "1734740000789";
+
+        apply_signing_headers(
+            &mut headers,
+            &sig_cfg,
+            "POST",
+            "/api/find",
+            "b=2&a=1",
+            body,
+            ts_secs,
+            ts_ms,
+        )
+        .unwrap();
+
+        let expected_canonical = build_canonical_v2_payload(
+            "POST",
+            "application/json",
+            "application/json",
+            body,
+            ts_ms,
+            102_400,
+            "/api/find",
+            "b=2&a=1",
+        );
+        let expected_sig = compute_signature_with_key_bytes(
+            "hmac-md5",
+            "base64",
+            b"my-binary-secret",
+            &expected_canonical,
+        )
+        .unwrap();
+
+        let got = headers.get("x-tr-signature").unwrap().to_str().unwrap();
+        assert_eq!(got, format!("{ts_ms}|2|{expected_sig}"));
     }
 }

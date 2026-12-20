@@ -223,7 +223,20 @@ pub struct SigningConfig {
     #[serde(default)]
     pub timestamp_header: Option<String>,
     pub secret_key: String,
-    /// Template tokens: {timestamp}, {path}, {query}, {method}, {body}
+    /// Supported: "utf8" (default) | "base64"
+    #[serde(default)]
+    pub secret_key_encoding: Option<String>,
+    /// Supported: "template" (default) | "canonical_v2"
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Format for the final header value, e.g. "{timestamp_ms}|2|{signature}" (default "{signature}")
+    #[serde(default)]
+    pub header_format: Option<String>,
+    /// Max body bytes to MD5-hash in canonical_v2 mode (default 102400)
+    #[serde(default)]
+    pub body_hash_max_bytes: Option<usize>,
+    /// Template tokens (when mode is "template"): {timestamp}, {timestamp_ms}, {path}, {query}, {method}, {body}
+    #[serde(default)]
     pub format: String,
 }
 
@@ -354,6 +367,10 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                     header_name: "X-Signature".to_string(),
                     timestamp_header: Some("X-Timestamp".to_string()),
                     secret_key: "replace-with-your-api-secret".to_string(),
+                    secret_key_encoding: None,
+                    mode: None,
+                    header_format: None,
+                    body_hash_max_bytes: None,
                     format: "{method}:{path}:{timestamp}:{body}".to_string(),
                 }),
                 auth: None,
@@ -413,6 +430,27 @@ pub fn validate_providers_config(config: &ProvidersConfigFile) -> Result<(), Str
                 return Err(format!(
                     "Provider '{id}' signing config requires a non-empty 'header_name'."
                 ));
+            }
+            if let Some(mode) = sig.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let lower = mode.to_ascii_lowercase();
+                if lower != "template" && lower != "canonical_v2" {
+                    return Err(format!(
+                        "Provider '{id}' signing config uses unsupported mode '{mode}' (use 'template' or 'canonical_v2')."
+                    ));
+                }
+            }
+            if let Some(key_enc) = sig
+                .secret_key_encoding
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let lower = key_enc.to_ascii_lowercase();
+                if lower != "utf8" && lower != "base64" {
+                    return Err(format!(
+                        "Provider '{id}' signing config uses unsupported secret_key_encoding '{key_enc}' (use 'utf8' or 'base64')."
+                    ));
+                }
             }
         }
         if let Some(auth) = &p.auth {
