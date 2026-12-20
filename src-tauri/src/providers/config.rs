@@ -309,6 +309,8 @@ pub struct FieldMappings {
     pub season_number_field: Option<String>,
     #[serde(default)]
     pub season_max_ep_field: Option<String>,
+    #[serde(default)]
+    pub stream_cookie: Option<String>,
 }
 
 impl Default for FieldMappings {
@@ -338,6 +340,7 @@ impl Default for FieldMappings {
             seasons_path: None,
             season_number_field: None,
             season_max_ep_field: None,
+            stream_cookie: None,
         }
     }
 }

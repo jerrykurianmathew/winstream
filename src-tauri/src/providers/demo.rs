@@ -135,6 +135,7 @@ impl MediaProvider for PublicDemoProvider {
                                     quality: src.quality.as_str().to_string(),
                                     referer: None,
                                     user_agent: None,
+                                    headers: std::collections::HashMap::new(),
                                     subtitles: map_subs(src.subtitles.as_deref().unwrap_or(&[])),
                                 })
                                 .collect());
@@ -149,6 +150,7 @@ impl MediaProvider for PublicDemoProvider {
                                     .unwrap_or_else(|| "HLS".to_string()),
                                 referer: None,
                                 user_agent: None,
+                                headers: std::collections::HashMap::new(),
                                 subtitles: Vec::new(),
                             }]);
                         }
@@ -165,6 +167,7 @@ impl MediaProvider for PublicDemoProvider {
                     quality: src.quality.as_str().to_string(),
                     referer: None,
                     user_agent: None,
+                    headers: std::collections::HashMap::new(),
                     subtitles: map_subs(src.subtitles.as_deref().unwrap_or(&[])),
                 })
                 .collect());
@@ -176,6 +179,7 @@ impl MediaProvider for PublicDemoProvider {
                 quality: item.quality.as_str().to_string(),
                 referer: None,
                 user_agent: None,
+                headers: std::collections::HashMap::new(),
                 subtitles: Vec::new(),
             }]);
         }

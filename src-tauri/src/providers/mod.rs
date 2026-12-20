@@ -7,6 +7,7 @@ use config::{default_providers_config, validate_providers_config, ProvidersConfi
 use configurable::ConfigurableJsonProvider;
 use demo::PublicDemoProvider;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -62,6 +63,8 @@ pub struct ProviderStreamSource {
     pub quality: String,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
     #[serde(default)]
     pub subtitles: Vec<ProviderSubtitleTrack>,
 }

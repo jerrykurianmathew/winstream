@@ -1,5 +1,6 @@
 use crate::providers::{PlayStreamResult, ProviderStreamSource};
-use crate::repo::validate_http_url;
+use crate::repo::{sanitize_headers, validate_http_url};
+use std::collections::HashMap;
 
 fn sanitize_single_line(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -32,6 +33,20 @@ pub fn dispatch_play_stream(
         None => None,
     };
 
+    let mut clean_headers: HashMap<String, String> = sanitize_headers(&source.headers)?
+        .into_iter()
+        .collect();
+    if let Some(ref r) = clean_referer {
+        if !clean_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+            clean_headers.insert("Referer".to_string(), r.clone());
+        }
+    }
+    if let Some(ref ua) = clean_ua {
+        if !clean_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+            clean_headers.insert("User-Agent".to_string(), ua.clone());
+        }
+    }
+
     let mut clean_subs = Vec::with_capacity(source.subtitles.len());
     for sub in &source.subtitles {
         let valid_sub = validate_http_url(&sub.url, "subtitle.url")?;
@@ -46,6 +61,7 @@ pub fn dispatch_play_stream(
         quality: source.quality,
         referer: clean_referer,
         user_agent: clean_ua,
+        headers: clean_headers,
         subtitles: clean_subs,
     };
 
@@ -70,6 +86,12 @@ pub fn dispatch_play_stream(
         }
         if let Some(ref ua) = clean_source.user_agent {
             args.push(format!("--user-agent={ua}"));
+        }
+        for (k, v) in &clean_source.headers {
+            if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
+            args.push(format!("--http-header-fields-append={k}: {v}"));
         }
         for sub in &clean_source.subtitles {
             args.push(format!("--sub-file={}", sub.url));

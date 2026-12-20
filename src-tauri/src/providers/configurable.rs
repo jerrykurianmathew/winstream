@@ -568,6 +568,12 @@ impl ConfigurableJsonProvider {
 
         let default_referer = self.default_header("referer");
         let default_ua = self.default_header("user-agent");
+        let cookie_field = fm
+            .stream_cookie
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("signCookie");
 
         let mut sources = Vec::with_capacity(arr.len());
         for entry in arr {
@@ -581,6 +587,18 @@ impl ConfigurableJsonProvider {
             let referer = extract_string(entry, &fm.referer).or_else(|| default_referer.clone());
             let user_agent =
                 extract_string(entry, &fm.user_agent).or_else(|| default_ua.clone());
+            let cookie = extract_string(entry, cookie_field);
+
+            let mut headers = HashMap::new();
+            if let Some(ref r) = referer {
+                headers.insert("Referer".to_string(), r.clone());
+            }
+            if let Some(ref ua) = user_agent {
+                headers.insert("User-Agent".to_string(), ua.clone());
+            }
+            if let Some(c) = cookie {
+                headers.insert("Cookie".to_string(), c);
+            }
 
             let subtitles = extract_dot_path(entry, &fm.subtitles)
                 .and_then(Value::as_array)
@@ -605,6 +623,7 @@ impl ConfigurableJsonProvider {
                 quality,
                 referer,
                 user_agent,
+                headers,
                 subtitles,
             });
         }
@@ -1732,5 +1751,55 @@ mod tests {
         assert_eq!(headers.get("x-extra").unwrap().to_str().unwrap(), "yes");
         assert!(headers.get("authorization").is_none());
         assert!(headers.get("x-tr-signature").is_none());
+    }
+
+    #[test]
+    fn extracts_sign_cookie_into_stream_headers() {
+        let mut base_headers = HashMap::new();
+        base_headers.insert("Referer".to_string(), "https://ref.example.com".to_string());
+        base_headers.insert("User-Agent".to_string(), "WinStreamTest/1.0".to_string());
+
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "cookie-test".to_string(),
+            name: "Cookie Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: base_headers,
+            field_mappings: FieldMappings {
+                streams: "data.streams".to_string(),
+                stream_url: "url".to_string(),
+                ..FieldMappings::default()
+            },
+            signing: None,
+            auth: None,
+        });
+
+        let doc = serde_json::json!({
+            "data": {
+                "streams": [
+                    {
+                        "url": "https://cdn.example.com/movie.m3u8",
+                        "quality": "1080p",
+                        "signCookie": "CloudFront-Policy=abc; CloudFront-Signature=xyz"
+                    }
+                ]
+            }
+        });
+        let sources = provider.parse_streams_response(&doc).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].headers.get("Cookie").map(String::as_str),
+            Some("CloudFront-Policy=abc; CloudFront-Signature=xyz")
+        );
+        assert_eq!(
+            sources[0].headers.get("Referer").map(String::as_str),
+            Some("https://ref.example.com")
+        );
+        assert_eq!(
+            sources[0].headers.get("User-Agent").map(String::as_str),
+            Some("WinStreamTest/1.0")
+        );
     }
 }

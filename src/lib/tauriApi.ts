@@ -41,6 +41,7 @@ export interface ProviderStreamSource {
   quality: string;
   referer?: string | null;
   userAgent?: string | null;
+  headers?: Record<string, string>;
   subtitles: ProviderSubtitleTrack[];
 }
 
@@ -121,9 +122,13 @@ export async function playProviderStream(
   if (result.mode === "mobile-handoff" && hasNativeAndroidPlayer()) {
     const sourceList = meta.allSources && meta.allSources.length > 0 ? meta.allSources : [result.source];
     const mapped = sourceList.map((src) => {
-      const headers: Record<string, string> = {};
-      if (src.referer) headers["Referer"] = src.referer;
-      if (src.userAgent) headers["User-Agent"] = src.userAgent;
+      const headers: Record<string, string> = { ...(src.headers ?? {}) };
+      if (src.referer && !headers["Referer"] && !headers["referer"]) {
+        headers["Referer"] = src.referer;
+      }
+      if (src.userAgent && !headers["User-Agent"] && !headers["user-agent"]) {
+        headers["User-Agent"] = src.userAgent;
+      }
       return {
         url: src.url,
         label: `${meta.pluginName} · ${src.quality}`,
