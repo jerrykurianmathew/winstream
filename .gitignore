@@ -1,0 +1,23 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+
+# Tauri / Rust build artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Local environment & database files
+.env
+.env.local
+.env.*.local
+secrets.json
+*.db
+*.db-shm
+*.db-wal
+
+# OS / IDE clutter
+.codegraph/
+.DS_Store
+Thumbs.db
+*.log

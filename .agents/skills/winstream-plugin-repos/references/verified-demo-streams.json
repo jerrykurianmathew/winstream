@@ -1,0 +1,45 @@
+{
+  "repoVersion": 1,
+  "id": "winstream-demo",
+  "name": "Verified Public HLS Streams",
+  "description": "Built-in verified adaptive bitrate HLS test streams for immediate playback testing via mpv.",
+  "author": "WinStream",
+  "updatedAt": "2026-12-18",
+  "items": [
+    {
+      "id": "bbb-mux-hls",
+      "title": "Big Buck Bunny",
+      "category": "movies",
+      "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+      "streamType": "hls",
+      "quality": "1080p",
+      "aspectRatio": "16:9",
+      "description": "Blender Foundation open animated short served via Mux multi-bitrate HLS test manifest.",
+      "year": 2008,
+      "durationLabel": "09:56"
+    },
+    {
+      "id": "tears-of-steel-unified",
+      "title": "Tears of Steel",
+      "category": "movies",
+      "streamUrl": "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8",
+      "streamType": "hls",
+      "quality": "1080p",
+      "aspectRatio": "16:9",
+      "description": "Blender Foundation sci-fi short packaged dynamically by Unified Streaming as ABR HLS.",
+      "year": 2012,
+      "durationLabel": "12:14"
+    },
+    {
+      "id": "bipbop-apple-fmp4",
+      "title": "Apple BipBop Test Feed (fMP4)",
+      "category": "live",
+      "streamUrl": "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
+      "streamType": "hls",
+      "quality": "HLS",
+      "aspectRatio": "16:9",
+      "description": "Official Apple fMP4 HLS reference stream with embedded timecode and A/V sync markers.",
+      "durationLabel": "Stream"
+    }
+  ]
+}

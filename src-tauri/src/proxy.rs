@@ -1,0 +1,748 @@
+use crate::error::AppError;
+use crate::repo::{sanitize_headers, validate_http_url};
+use reqwest::Client;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OnceCell, RwLock};
+use url::Url;
+use uuid::Uuid;
+
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const FALLBACK_PLAYER_USER_AGENT: &str = "Lavf/60.16.100";
+const MAX_M3U8_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+struct ProxySession {
+    headers: Vec<(String, String)>,
+    http: Client,
+    created_at: Instant,
+    default_target: String,
+    default_convert_srt: bool,
+}
+
+pub struct StreamProxy {
+    sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
+    port: Arc<OnceCell<u16>>,
+}
+
+fn build_session_client() -> Client {
+    Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+impl StreamProxy {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            port: Arc::new(OnceCell::new()),
+        }
+    }
+
+    async fn ensure_running(&self) -> Result<u16, AppError> {
+        let port_ref = self
+            .port
+            .get_or_try_init(|| async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+                    AppError::MpvSpawnFailed {
+                        message: format!("Failed to bind local stream proxy: {e}"),
+                    }
+                })?;
+                let local_port = listener
+                    .local_addr()
+                    .map_err(|e| AppError::MpvSpawnFailed {
+                        message: format!("Failed to read proxy port: {e}"),
+                    })?
+                    .port();
+
+                let sessions = self.sessions.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = listener.accept().await else {
+                            continue;
+                        };
+                        let sess = sessions.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = handle_connection(stream, local_port, sess).await;
+                        });
+                    }
+                });
+
+                Ok::<u16, AppError>(local_port)
+            })
+            .await?;
+
+        Ok(*port_ref)
+    }
+
+    pub async fn register_stream(
+        &self,
+        stream_url: &str,
+        headers: Option<&HashMap<String, String>>,
+        convert_srt: bool,
+    ) -> Result<String, AppError> {
+        let valid_url = validate_http_url(stream_url, "streamUrl")
+            .map_err(|reason| AppError::InvalidStreamUrl { reason })?;
+
+        let clean_headers = if let Some(h) = headers {
+            sanitize_headers(h).map_err(|reason| AppError::InvalidStreamUrl { reason })?
+        } else {
+            Vec::new()
+        };
+
+        let port = self.ensure_running().await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let session_client = build_session_client();
+        let now = Instant::now();
+
+        {
+            let mut guard = self.sessions.write().await;
+            if guard.len() >= 64 {
+                let mut entries: Vec<(String, Instant)> = guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.created_at))
+                    .collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                let remove_count = guard.len().saturating_sub(31);
+                for (old_key, _) in entries.into_iter().take(remove_count) {
+                    guard.remove(&old_key);
+                }
+            }
+            guard.insert(
+                token.clone(),
+                ProxySession {
+                    headers: clean_headers,
+                    http: session_client,
+                    created_at: now,
+                    default_target: valid_url,
+                    default_convert_srt: convert_srt,
+                },
+            );
+        }
+
+        let short_url = if convert_srt {
+            format!("http://127.0.0.1:{port}/s/{token}.vtt")
+        } else {
+            format!("http://127.0.0.1:{port}/s/{token}")
+        };
+        Ok(short_url)
+    }
+}
+
+pub fn parse_short_proxy_token(raw_path: &str) -> Option<&str> {
+    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    let rest = path_only.strip_prefix("/s/")?;
+    let token = rest.split(['.', '/']).next().unwrap_or("").trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+pub fn build_proxy_url(port: u16, token: &str, target_url: &str, convert_srt: bool) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
+    if convert_srt {
+        format!("http://127.0.0.1:{port}/stream?token={token}&url={encoded}&srt=1")
+    } else {
+        format!("http://127.0.0.1:{port}/stream?token={token}&url={encoded}")
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    port: u16,
+    sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
+) -> std::io::Result<()> {
+    let (read_half, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("/");
+
+    let mut range_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                let val = v.trim();
+                if !val.chars().any(|c| c.is_control()) {
+                    range_header = Some(val.to_string());
+                }
+            }
+        }
+    }
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let resp = concat!(
+            "HTTP/1.1 204 No Content\r\n",
+            "Access-Control-Allow-Origin: *\r\n",
+            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
+            "Access-Control-Allow-Headers: Range, Content-Type\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        writer.write_all(resp.as_bytes()).await?;
+        finish_writer(&mut writer).await?;
+        return Ok(());
+    }
+
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    if !method.eq_ignore_ascii_case("GET") && !is_head {
+        write_simple_response(&mut writer, 405, "Method Not Allowed", "Method Not Allowed").await?;
+        return Ok(());
+    }
+
+    let (token_val, session, valid_target, convert_srt) =
+        if let Some(short_tok) = parse_short_proxy_token(raw_path) {
+            let sess_opt = {
+                let guard = sessions.read().await;
+                guard.get(short_tok).cloned()
+            };
+            let Some(sess) = sess_opt else {
+                write_simple_response(&mut writer, 403, "Forbidden", "Invalid or expired proxy token")
+                    .await?;
+                return Ok(());
+            };
+            let target = sess.default_target.clone();
+            let srt_flag = sess.default_convert_srt;
+            (short_tok.to_string(), sess, target, srt_flag)
+        } else {
+            let Some(query_str) = raw_path.split_once('?').map(|(_, q)| q) else {
+                write_simple_response(&mut writer, 400, "Bad Request", "Missing query parameters")
+                    .await?;
+                return Ok(());
+            };
+
+            let mut token: Option<String> = None;
+            let mut target_url: Option<String> = None;
+            let mut srt_flag = false;
+
+            for (k, v) in url::form_urlencoded::parse(query_str.as_bytes()) {
+                match k.as_ref() {
+                    "token" => token = Some(v.into_owned()),
+                    "url" => target_url = Some(v.into_owned()),
+                    "srt" => srt_flag = v == "1" || v == "true",
+                    _ => {}
+                }
+            }
+
+            let Some(tok) = token else {
+                write_simple_response(&mut writer, 403, "Forbidden", "Missing proxy token").await?;
+                return Ok(());
+            };
+
+            let sess_opt = {
+                let guard = sessions.read().await;
+                guard.get(&tok).cloned()
+            };
+            let Some(sess) = sess_opt else {
+                write_simple_response(&mut writer, 403, "Forbidden", "Invalid or expired proxy token")
+                    .await?;
+                return Ok(());
+            };
+
+            let Some(raw_target) = target_url else {
+                write_simple_response(&mut writer, 400, "Bad Request", "Missing target URL")
+                    .await?;
+                return Ok(());
+            };
+
+            let Ok(target) = validate_http_url(&raw_target, "url") else {
+                write_simple_response(&mut writer, 400, "Bad Request", "Invalid target URL")
+                    .await?;
+                return Ok(());
+            };
+
+            (tok, sess, target, srt_flag)
+        };
+
+    let has_custom_ua = session
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+
+    let (mut upstream, mut final_url) = match send_with_redirects(
+        &session.http,
+        &valid_target,
+        is_head,
+        &session.headers,
+        range_header.as_deref(),
+        DEFAULT_USER_AGENT,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            write_simple_response(&mut writer, 502, "Bad Gateway", &e).await?;
+            return Ok(());
+        }
+    };
+
+    if upstream.status().as_u16() == 403 && !has_custom_ua {
+        if let Ok((retry_resp, retry_url)) = send_with_redirects(
+            &session.http,
+            &valid_target,
+            is_head,
+            &session.headers,
+            range_header.as_deref(),
+            FALLBACK_PLAYER_USER_AGENT,
+        )
+        .await
+        {
+            upstream = retry_resp;
+            final_url = retry_url;
+        }
+    }
+
+    let status = upstream.status();
+    let status_code = status.as_u16();
+    let reason = status.canonical_reason().unwrap_or("OK");
+    if !status.is_success() && !is_head {
+        let server_hdr = upstream
+            .headers()
+            .get(reqwest::header::SERVER)
+            .and_then(|v| v.to_str().ok());
+        let diag = format_upstream_error_diagnostic(
+            status_code,
+            &final_url,
+            server_hdr,
+            &session.headers,
+        );
+        write_simple_response(&mut writer, status_code, reason, &diag).await?;
+        return Ok(());
+    }
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let content_range = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let has_compressed_encoding = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| {
+            let lower = enc.to_ascii_lowercase();
+            lower.contains("gzip") || lower.contains("deflate")
+        });
+    let content_length = if has_compressed_encoding {
+        None
+    } else {
+        upstream.content_length()
+    };
+
+    let is_m3u8_hint = content_type.to_ascii_lowercase().contains("mpegurl")
+        || final_url.path().to_ascii_lowercase().ends_with(".m3u8")
+        || final_url.path().to_ascii_lowercase().ends_with(".m3u");
+
+    let is_srt = convert_srt || final_url.path().to_ascii_lowercase().ends_with(".srt");
+
+    if !is_head && is_m3u8_hint && status.is_success() {
+        let text = match upstream.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                write_simple_response(&mut writer, 502, "Bad Gateway", &e.to_string()).await?;
+                return Ok(());
+            }
+        };
+        let rewritten = rewrite_m3u8_manifest(&text, &final_url, port, &token_val);
+        write_m3u8_response(&mut writer, &rewritten).await?;
+        finish_writer(&mut writer).await?;
+        return Ok(());
+    }
+
+    if !is_head && is_srt && status.is_success() {
+        let bytes = match upstream.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                write_simple_response(&mut writer, 502, "Bad Gateway", &e.to_string()).await?;
+                return Ok(());
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let vtt = if text.trim_start().starts_with("WEBVTT") {
+            text.into_owned()
+        } else {
+            srt_to_webvtt(&text)
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            vtt.len()
+        );
+        writer.write_all(head.as_bytes()).await?;
+        writer.write_all(vtt.as_bytes()).await?;
+        finish_writer(&mut writer).await?;
+        return Ok(());
+    }
+
+    let first_chunk = if !is_head && !is_m3u8_hint && !is_srt && status.is_success() {
+        match upstream.chunk().await {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                write_simple_response(&mut writer, 502, "Bad Gateway", &e.to_string()).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(first) = first_chunk.as_ref() {
+        if looks_like_m3u8(first) {
+            let mut buf = first.to_vec();
+            while buf.len() <= MAX_M3U8_BYTES {
+                match upstream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if buf.len() + chunk.len() > MAX_M3U8_BYTES {
+                            write_simple_response(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                "HLS manifest exceeded 8 MiB limit",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        write_simple_response(&mut writer, 502, "Bad Gateway", &e.to_string())
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let rewritten = rewrite_m3u8_manifest(&text, &final_url, port, &token_val);
+            write_m3u8_response(&mut writer, &rewritten).await?;
+            finish_writer(&mut writer).await?;
+            return Ok(());
+        }
+    }
+
+    let mut head = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
+    );
+    if let Some(len) = content_length {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(cr) = content_range {
+        head.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    writer.write_all(head.as_bytes()).await?;
+    if !is_head {
+        if let Some(first) = first_chunk {
+            writer.write_all(&first).await?;
+        }
+        while let Ok(Some(chunk)) = upstream.chunk().await {
+            if writer.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    }
+    finish_writer(&mut writer).await?;
+    Ok(())
+}
+
+async fn send_with_redirects(
+    client: &Client,
+    start_url: &str,
+    is_head: bool,
+    headers: &[(String, String)],
+    range: Option<&str>,
+    fallback_ua: &str,
+) -> Result<(reqwest::Response, Url), String> {
+    let mut current_url =
+        Url::parse(start_url).map_err(|e| format!("Invalid target URL: {e}"))?;
+
+    for hop in 0..10 {
+        let mut req_builder = if is_head {
+            client.head(current_url.as_str())
+        } else {
+            client.get(current_url.as_str())
+        };
+        let mut has_ua = false;
+        let mut has_accept = false;
+        let mut has_accept_lang = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+            } else if k.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            } else if k.eq_ignore_ascii_case("accept-language") {
+                has_accept_lang = true;
+            }
+            req_builder = req_builder.header(k.as_str(), v.as_str());
+        }
+        if !has_ua {
+            req_builder = req_builder.header("User-Agent", fallback_ua);
+        }
+        if !has_accept {
+            req_builder = req_builder.header("Accept", "*/*");
+        }
+        if !has_accept_lang {
+            req_builder = req_builder.header("Accept-Language", "en-US,en;q=0.9");
+        }
+        if let Some(r) = range {
+            req_builder = req_builder.header("Range", r);
+        }
+
+        let resp = req_builder.send().await.map_err(|e| e.to_string())?;
+        let code = resp.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc_val) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                if hop == 9 {
+                    return Err("Too many upstream redirects".to_string());
+                }
+                let resolved = current_url
+                    .join(loc_val.trim())
+                    .map_err(|e| format!("Invalid redirect Location URL: {e}"))?;
+                validate_http_url(resolved.as_str(), "redirect Location")?;
+                current_url = resolved;
+                continue;
+            }
+        }
+        return Ok((resp, current_url));
+    }
+
+    Err("Too many upstream redirects".to_string())
+}
+
+pub fn format_upstream_error_diagnostic(
+    status_code: u16,
+    final_url: &Url,
+    server_header: Option<&str>,
+    headers: &[(String, String)],
+) -> String {
+    let host = final_url.host_str().unwrap_or("unknown");
+    let mut details = Vec::new();
+    if let Some(srv) = server_header.map(str::trim).filter(|s| !s.is_empty()) {
+        details.push(format!("server: {srv}"));
+    }
+    if !headers.is_empty() {
+        let keys: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+        details.push(format!("headers: {}", keys.join(", ")));
+    }
+    if details.is_empty() {
+        format!("Upstream HTTP {status_code} from {host}")
+    } else {
+        format!(
+            "Upstream HTTP {status_code} from {host} ({})",
+            details.join(", ")
+        )
+    }
+}
+
+async fn finish_writer<W: AsyncWriteExt + Unpin>(writer: &mut W) -> std::io::Result<()> {
+    writer.flush().await?;
+    let _ = writer.shutdown().await;
+    Ok(())
+}
+
+async fn write_m3u8_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    rewritten: &str,
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        rewritten.len()
+    );
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(rewritten.as_bytes()).await
+}
+
+pub fn looks_like_m3u8(bytes: &[u8]) -> bool {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = stripped
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &stripped[idx..]);
+    trimmed.starts_with(b"#EXTM3U")
+}
+
+async fn write_simple_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    code: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let payload = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    writer.write_all(payload.as_bytes()).await?;
+    finish_writer(writer).await
+}
+
+pub fn rewrite_m3u8_manifest(manifest: &str, base_url: &Url, port: u16, token: &str) -> String {
+    let mut out = String::with_capacity(manifest.len() + 256);
+
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+
+        if trimmed.starts_with('#') {
+            out.push_str(&rewrite_uri_attributes(line, base_url, port, token));
+            out.push('\n');
+            continue;
+        }
+
+        if let Ok(resolved) = base_url.join(trimmed) {
+            out.push_str(&build_proxy_url(port, token, resolved.as_str(), false));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+fn rewrite_uri_attributes(line: &str, base_url: &Url, port: u16, token: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut rest = line;
+
+    while let Some(idx) = rest.find("URI=\"") {
+        let prefix_end = idx + 5;
+        result.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        if let Some(end_quote) = after.find('"') {
+            let uri_val = &after[..end_quote];
+            if let Ok(resolved) = base_url.join(uri_val) {
+                result.push_str(&build_proxy_url(port, token, resolved.as_str(), false));
+            } else {
+                result.push_str(uri_val);
+            }
+            result.push('"');
+            rest = &after[end_quote + 1..];
+        } else {
+            result.push_str(after);
+            rest = "";
+        }
+    }
+
+    result.push_str(rest);
+    result
+}
+
+pub fn srt_to_webvtt(srt: &str) -> String {
+    let normalized = srt.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut out = String::from("WEBVTT\n\n");
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.contains("-->") {
+            out.push_str(&trimmed.replace(',', "."));
+            out.push('\n');
+        } else if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            // Omit numeric SRT cue indices cleanly unless preceded by non-empty cue block
+            continue;
+        } else {
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_m3u8_segments_variants_and_uri_attributes() {
+        let base = Url::parse("https://cdn.example.com/vod/master.m3u8").unwrap();
+        let manifest = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",URI=\"audio/en.m3u8\"\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=2000000\n",
+            "1080p/index.m3u8\n",
+            "#EXTINF:6.0,\n",
+            "seg-001.ts\n",
+        );
+
+        let rewritten = rewrite_m3u8_manifest(manifest, &base, 45678, "tok123");
+        assert!(rewritten.contains("http://127.0.0.1:45678/stream?token=tok123&url=https%3A%2F%2Fcdn.example.com%2Fvod%2Faudio%2Fen.m3u8"));
+        assert!(rewritten.contains("http://127.0.0.1:45678/stream?token=tok123&url=https%3A%2F%2Fcdn.example.com%2Fvod%2Fkeys%2Fkey.bin"));
+        assert!(rewritten.contains("\nhttp://127.0.0.1:45678/stream?token=tok123&url=https%3A%2F%2Fcdn.example.com%2Fvod%2F1080p%2Findex.m3u8\n"));
+        assert!(rewritten.contains("\nhttp://127.0.0.1:45678/stream?token=tok123&url=https%3A%2F%2Fcdn.example.com%2Fvod%2Fseg-001.ts\n"));
+    }
+
+    #[test]
+    fn converts_srt_subtitles_to_webvtt() {
+        let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:04,500\r\nHello world!\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,100\r\nLine two\r\n";
+        let vtt = srt_to_webvtt(srt);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.250 --> 00:00:04.500"));
+        assert!(vtt.contains("Hello world!"));
+        assert!(vtt.contains("00:00:05.000 --> 00:00:07.100"));
+    }
+
+    #[test]
+    fn detects_m3u8_prefix_with_optional_bom_and_whitespace() {
+        assert!(looks_like_m3u8(b"#EXTM3U\n#EXT-X-VERSION:3\n"));
+        assert!(looks_like_m3u8(b"\xEF\xBB\xBF#EXTM3U\r\n"));
+        assert!(looks_like_m3u8(b"\xEF\xBB\xBF  \r\n\t#EXTM3U\n"));
+        assert!(!looks_like_m3u8(b"\x00\x00\x00\x18ftypmp42"));
+        assert!(!looks_like_m3u8(b"\x47\x40\x00\x10"));
+    }
+
+    #[test]
+    fn formats_upstream_error_diagnostic_without_leaking_secrets() {
+        let url = Url::parse("https://cdn.example.com/hls/master.m3u8?token=secret123").unwrap();
+        let headers = vec![
+            ("Referer".to_string(), "https://embed.example.com/".to_string()),
+            ("Cookie".to_string(), "session=top_secret_cookie_value".to_string()),
+        ];
+        let diag = format_upstream_error_diagnostic(403, &url, Some("cloudflare"), &headers);
+        assert_eq!(
+            diag,
+            "Upstream HTTP 403 from cdn.example.com (server: cloudflare, headers: Referer, Cookie)"
+        );
+        assert!(!diag.contains("top_secret_cookie_value"));
+        assert!(!diag.contains("secret123"));
+    }
+
+    #[test]
+    fn parses_short_proxy_route_tokens() {
+        assert_eq!(parse_short_proxy_token("/s/abc123.vtt"), Some("abc123"));
+        assert_eq!(parse_short_proxy_token("/s/abc123"), Some("abc123"));
+        assert_eq!(parse_short_proxy_token("/s/abc123?foo=bar"), Some("abc123"));
+        assert_eq!(parse_short_proxy_token("/stream?token=abc123"), None);
+    }
+}

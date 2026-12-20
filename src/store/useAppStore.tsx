@@ -1,0 +1,1159 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  addRepoFromJson,
+  addRepoFromUrl,
+  checkMpvStatus,
+  clearWatchHistory,
+  enrichCatalogLanguages,
+  getBootstrapState,
+  getMediaDetail,
+  launchMpv,
+  onEmbeddedMpvClosed,
+  onLanguageScanProgress,
+  onMpvEnded,
+  onMpvProgress,
+  onSimklSyncStatus,
+  parseIpcError,
+  queryCatalog,
+  refreshRepo,
+  removeHistoryEntry,
+  removeRepo,
+  resolveMediaStreams,
+  restoreDemoRepo,
+  simklDisconnect,
+  simklSyncNow,
+  simklUpdateListStatus,
+  startEmbeddedMpv,
+  toggleFavorite,
+  toggleRepo,
+  updateSettings,
+} from "../lib/tauri";
+import {
+  collectAvailableLanguages,
+  countUntaggedItems,
+  filterItemsByLanguage,
+  sortSourcesByAudioPreference,
+  type LanguageFilterOption,
+} from "../lib/languages";
+import type {
+  ActivePlaybackSession,
+  AppSettings,
+  AppSettingsPatch,
+  CatalogItem,
+  CategoryFilter,
+  EpisodeDetail,
+  ExternalIds,
+  LanguageScanProgressEvent,
+  LibrarySnapshot,
+  MediaCategory,
+  MpvStatus,
+  NavView,
+  PlayRequest,
+  RepositorySummary,
+  SimklAccountStatus,
+  SimklStatus,
+  StorageDiagnostics,
+  StreamSource,
+  ToastItem,
+  WatchHistoryEntry,
+} from "../types/media";
+
+export interface LaunchingPlaybackState {
+  title: string;
+  subtitle?: string;
+  stage: string;
+}
+
+interface PlayOptions {
+  forceExternal?: boolean;
+  sources?: StreamSource[];
+  episodes?: EpisodeDetail[];
+  stremioType?: string;
+}
+
+interface AppStoreValue {
+  bootstrapping: boolean;
+  catalogLoading: boolean;
+  activeView: NavView;
+  sidebarCollapsed: boolean;
+  searchInput: string;
+  debouncedQuery: string;
+  categoryFilter: CategoryFilter;
+  languageFilter: string;
+  availableLanguages: LanguageFilterOption[];
+  untaggedLanguageCount: number;
+  includeUntaggedInLanguageFilter: boolean;
+  languageScanProgress: LanguageScanProgressEvent | null;
+  repositories: RepositorySummary[];
+  catalog: CatalogItem[];
+  history: WatchHistoryEntry[];
+  library: LibrarySnapshot;
+  settings: AppSettings;
+  mpvStatus: MpvStatus;
+  simklStatus: SimklAccountStatus;
+  simklSyncState: "idle" | "syncing" | "error" | "offline";
+  diagnostics: StorageDiagnostics;
+  playingItemId: string | null;
+  launchingPlayback: LaunchingPlaybackState | null;
+  activePlayback: ActivePlaybackSession | null;
+  detailTarget: { pluginId: string; itemId: string } | null;
+  mpvDialogOpen: boolean;
+  addRepoModalOpen: boolean;
+  simklModalOpen: boolean;
+  toasts: ToastItem[];
+  searchInputRef: React.RefObject<HTMLInputElement | null>;
+
+  setActiveView: (view: NavView) => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  setSearchInput: (value: string) => void;
+  setCategoryFilter: (cat: CategoryFilter) => void;
+  setLanguageFilter: (lang: string) => void;
+  setIncludeUntaggedInLanguageFilter: (include: boolean) => void;
+  setLaunchingPlayback: (state: LaunchingPlaybackState | null) => void;
+  resetFilters: () => void;
+  detectCatalogLanguages: () => Promise<void>;
+  openDetail: (pluginId: string, itemId: string) => void;
+  closeDetail: () => void;
+  openBuiltInPlayer: (session: ActivePlaybackSession) => void;
+  closeBuiltInPlayer: () => void;
+  handoffToExternalMpv: (currentSecs?: number) => Promise<void>;
+  setMpvDialogOpen: (open: boolean) => void;
+  setAddRepoModalOpen: (open: boolean) => void;
+  setSimklModalOpen: (open: boolean) => void;
+  pushToast: (variant: ToastItem["variant"], title: string, detail?: string) => void;
+  dismissToast: (id: string) => void;
+
+  refreshAll: () => Promise<void>;
+  playCatalogItem: (item: CatalogItem, forceExternal?: boolean) => Promise<void>;
+  playStreamRequest: (request: PlayRequest, options?: PlayOptions) => Promise<void>;
+  resumeHistoryItem: (entry: WatchHistoryEntry) => Promise<void>;
+  deleteHistoryItem: (historyId: string) => Promise<void>;
+  clearAllHistory: () => Promise<void>;
+  toggleItemFavorite: (pluginId: string, itemId: string) => Promise<boolean>;
+
+  addRepositoryByUrl: (url: string) => Promise<RepositorySummary>;
+  addRepositoryByJson: (rawJson: string) => Promise<RepositorySummary>;
+  toggleRepository: (repoId: string, enabled: boolean) => Promise<void>;
+  refreshRepository: (repoId: string) => Promise<void>;
+  removeRepository: (repoId: string) => Promise<void>;
+  restoreDemo: () => Promise<void>;
+
+  recheckMpv: (customPath?: string) => Promise<MpvStatus>;
+  saveSettings: (patch: AppSettingsPatch) => Promise<AppSettings>;
+  syncSimkl: () => Promise<void>;
+  disconnectSimkl: () => Promise<void>;
+  updateSimklItemStatus: (
+    ids: ExternalIds,
+    title: string,
+    year: number | undefined,
+    category: MediaCategory,
+    status: SimklStatus
+  ) => Promise<void>;
+}
+
+const DEFAULT_SETTINGS: AppSettings = {
+  customMpvPath: "",
+  preferredAspectRatio: "16:9",
+  scrobbleThreshold: 85,
+  autoSyncSimkl: true,
+  simklClientId: "",
+  defaultPlayer: "builtin",
+  audioPreference: "sub",
+  preferredAudioLang: "en",
+  preferredSubtitleLang: "en",
+};
+
+const DEFAULT_MPV: MpvStatus = {
+  found: false,
+  customPathInvalid: false,
+  installCommand: "winget install --id shinchiro.mpv -e",
+};
+
+const DEFAULT_SIMKL: SimklAccountStatus = {
+  connected: false,
+  queuedCount: 0,
+  hasClientId: false,
+};
+
+const DEFAULT_DIAG: StorageDiagnostics = {
+  dbPath: "",
+  portableMode: false,
+  repoCount: 0,
+  catalogCount: 0,
+  historyCount: 0,
+};
+
+const AppStoreContext = createContext<AppStoreValue | null>(null);
+
+export function AppStoreProvider({ children }: { children: ReactNode }) {
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [activeView, setActiveViewState] = useState<NavView>("browse");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [searchInput, setSearchInputState] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [categoryFilter, setCategoryFilterState] = useState<CategoryFilter>("all");
+  const [languageFilter, setLanguageFilterState] = useState<string>("all");
+  const [includeUntaggedInLanguageFilter, setIncludeUntaggedInLanguageFilter] = useState(false);
+  const [languageScanProgress, setLanguageScanProgress] =
+    useState<LanguageScanProgressEvent | null>(null);
+
+  const [repositories, setRepositories] = useState<RepositorySummary[]>([]);
+  const [rawCatalog, setRawCatalog] = useState<CatalogItem[]>([]);
+  const [history, setHistory] = useState<WatchHistoryEntry[]>([]);
+  const [library, setLibrary] = useState<LibrarySnapshot>({ favorites: [], simklItems: [] });
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [mpvStatus, setMpvStatus] = useState<MpvStatus>(DEFAULT_MPV);
+  const [simklStatus, setSimklStatus] = useState<SimklAccountStatus>(DEFAULT_SIMKL);
+  const [simklSyncState, setSimklSyncState] = useState<"idle" | "syncing" | "error" | "offline">(
+    "idle"
+  );
+  const [diagnostics, setDiagnostics] = useState<StorageDiagnostics>(DEFAULT_DIAG);
+
+  const [playingItemId, setPlayingItemId] = useState<string | null>(null);
+  const [launchingPlayback, setLaunchingPlayback] = useState<LaunchingPlaybackState | null>(null);
+  const [activePlayback, setActivePlayback] = useState<ActivePlaybackSession | null>(null);
+  const [detailTarget, setDetailTarget] = useState<{ pluginId: string; itemId: string } | null>(
+    null
+  );
+  const [mpvDialogOpen, setMpvDialogOpen] = useState(false);
+  const [addRepoModalOpen, setAddRepoModalOpen] = useState(false);
+  const [simklModalOpen, setSimklModalOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const queryRef = useRef(debouncedQuery);
+  const categoryRef = useRef(categoryFilter);
+  const historyRef = useRef(history);
+  queryRef.current = debouncedQuery;
+  categoryRef.current = categoryFilter;
+  historyRef.current = history;
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (variant: ToastItem["variant"], title: string, detail?: string) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setToasts((prev) => [...prev.slice(-2), { id, variant, title, detail }]);
+      const duration = variant === "error" ? 6000 : 4000;
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, duration);
+    },
+    []
+  );
+
+  const refreshCatalog = useCallback(async (q: string, cat: CategoryFilter) => {
+    setCatalogLoading(true);
+    try {
+      const page = await queryCatalog(q, cat, 3000, 0);
+      setRawCatalog(page.items);
+    } catch (err) {
+      const parsed = parseIpcError(err);
+      pushToast("error", "Catalog query failed", parsed.message);
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, [pushToast]);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const state = await getBootstrapState();
+      setRepositories(state.repositories);
+      setHistory(state.history);
+      setLibrary(state.library);
+      setSettings(state.settings);
+      setMpvStatus(state.mpvStatus);
+      setSimklStatus(state.simklStatus);
+      setDiagnostics(state.diagnostics);
+
+      if (queryRef.current || categoryRef.current !== "all") {
+        const page = await queryCatalog(queryRef.current, categoryRef.current, 3000, 0);
+        setRawCatalog(page.items);
+      } else {
+        setRawCatalog(state.catalog);
+      }
+    } catch (err) {
+      const parsed = parseIpcError(err);
+      pushToast("error", "Failed to load WinStream state", parsed.message);
+    }
+  }, [pushToast]);
+
+  // Initial hydration
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const state = await getBootstrapState();
+        if (!active) return;
+        setRepositories(state.repositories);
+        setRawCatalog(state.catalog);
+        setHistory(state.history);
+        setLibrary(state.library);
+        setSettings(state.settings);
+        setMpvStatus(state.mpvStatus);
+        setSimklStatus(state.simklStatus);
+        setDiagnostics(state.diagnostics);
+      } catch (err) {
+        if (!active) return;
+        const parsed = parseIpcError(err);
+        pushToast("error", "Startup failed", parsed.message);
+      } finally {
+        if (active) setBootstrapping(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [pushToast]);
+
+  // Debounced search query -> SQLite FTS5
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  useEffect(() => {
+    if (bootstrapping) return;
+    void refreshCatalog(debouncedQuery, categoryFilter);
+  }, [bootstrapping, debouncedQuery, categoryFilter, refreshCatalog]);
+
+  // Live backend events (mpv Named Pipe IPC & Simkl background sync)
+  useEffect(() => {
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenEnded: (() => void) | undefined;
+    let unlistenEmbeddedClosed: (() => void) | undefined;
+    let unlistenSimkl: (() => void) | undefined;
+    let unlistenLanguageScan: (() => void) | undefined;
+
+    (async () => {
+      try {
+        unlistenProgress = await onMpvProgress((ev) => {
+          const evKey = ev.episodeKey ?? "";
+          const existsInHistory = historyRef.current.some(
+            (h) =>
+              h.pluginId === ev.pluginId &&
+              h.itemId === ev.itemId &&
+              (h.episodeKey ?? "") === evKey
+          );
+          if (existsInHistory) {
+            setHistory((prev) =>
+              prev.map((h) =>
+                h.pluginId === ev.pluginId &&
+                h.itemId === ev.itemId &&
+                (h.episodeKey ?? "") === evKey
+                  ? {
+                      ...h,
+                      positionSecs: ev.positionSecs,
+                      durationSecs: ev.durationSecs > 0 ? ev.durationSecs : h.durationSecs,
+                      completed: ev.completed || h.completed,
+                    }
+                  : h
+              )
+            );
+          } else {
+            void refreshAll();
+          }
+          setRawCatalog((prev) =>
+            prev.map((c) =>
+              c.pluginId === ev.pluginId && c.itemId === ev.itemId
+                ? {
+                    ...c,
+                    progressSecs: ev.positionSecs,
+                    durationSecs: ev.durationSecs > 0 ? ev.durationSecs : c.durationSecs,
+                    completed: ev.completed || c.completed,
+                  }
+                : c
+            )
+          );
+        });
+
+        unlistenEnded = await onMpvEnded(() => {
+          void refreshAll();
+        });
+
+        unlistenEmbeddedClosed = await onEmbeddedMpvClosed(() => {
+          void refreshAll();
+        });
+
+        unlistenSimkl = await onSimklSyncStatus((ev) => {
+          setSimklSyncState(ev.state);
+          setSimklStatus((prev) => ({
+            ...prev,
+            lastSyncedAt: ev.lastSyncedAt ?? prev.lastSyncedAt,
+            queuedCount: ev.queuedCount,
+          }));
+          if (ev.state === "idle") {
+            void refreshAll();
+          }
+        });
+
+        unlistenLanguageScan = await onLanguageScanProgress((ev) => {
+          setLanguageScanProgress(ev.done ? null : ev);
+        });
+      } catch {
+        // Ignore when running Vite outside Tauri desktop container
+      }
+    })();
+
+    return () => {
+      unlistenProgress?.();
+      unlistenEnded?.();
+      unlistenEmbeddedClosed?.();
+      unlistenSimkl?.();
+      unlistenLanguageScan?.();
+    };
+  }, [refreshAll]);
+
+  const availableLanguages = useMemo(() => collectAvailableLanguages(rawCatalog), [rawCatalog]);
+  const untaggedLanguageCount = useMemo(() => countUntaggedItems(rawCatalog), [rawCatalog]);
+
+  const catalog = useMemo(
+    () => filterItemsByLanguage(rawCatalog, languageFilter, includeUntaggedInLanguageFilter),
+    [rawCatalog, languageFilter, includeUntaggedInLanguageFilter]
+  );
+
+  const resetFilters = useCallback(() => {
+    setSearchInputState("");
+    setDebouncedQuery("");
+    setCategoryFilterState("all");
+    setLanguageFilterState("all");
+    setIncludeUntaggedInLanguageFilter(false);
+  }, []);
+
+  const detectCatalogLanguages = useCallback(async () => {
+    if (languageScanProgress) return;
+    setLanguageScanProgress({ scanned: 0, total: untaggedLanguageCount, enriched: 0, done: false });
+    try {
+      const summary = await enrichCatalogLanguages();
+      await refreshAll();
+      if (summary.enriched > 0) {
+        pushToast(
+          "success",
+          `Detected languages for ${summary.enriched} titles`,
+          summary.remainingUntagged > 0
+            ? `${summary.remainingUntagged} titles still have no external language metadata`
+            : "All detectable titles are now tagged"
+        );
+      } else {
+        pushToast(
+          "info",
+          "All detectable titles already tagged",
+          summary.remainingUntagged > 0
+            ? `${summary.remainingUntagged} titles had no external metadata match`
+            : undefined
+        );
+      }
+    } catch (err) {
+      pushToast("error", "Language scan failed", parseIpcError(err).message);
+    } finally {
+      setLanguageScanProgress(null);
+    }
+  }, [languageScanProgress, pushToast, refreshAll, untaggedLanguageCount]);
+
+  const openDetail = useCallback((pluginId: string, itemId: string) => {
+    setDetailTarget({ pluginId, itemId });
+  }, []);
+
+  const closeDetail = useCallback(() => {
+    setDetailTarget(null);
+  }, []);
+
+  const setActiveView = useCallback((view: NavView) => {
+    setDetailTarget(null);
+    setActiveViewState(view);
+  }, []);
+
+  const setSearchInput = useCallback((value: string) => {
+    setSearchInputState(value);
+    if (value.trim().length > 0) {
+      setDetailTarget(null);
+    }
+  }, []);
+
+  const setCategoryFilter = useCallback((cat: CategoryFilter) => {
+    setDetailTarget(null);
+    setCategoryFilterState(cat);
+  }, []);
+
+  const setLanguageFilter = useCallback((lang: string) => {
+    setDetailTarget(null);
+    setLanguageFilterState(lang);
+  }, []);
+
+  const openBuiltInPlayer = useCallback((session: ActivePlaybackSession) => {
+    setActivePlayback(session);
+  }, []);
+
+  const closeBuiltInPlayer = useCallback(() => {
+    setActivePlayback(null);
+    void refreshAll();
+  }, [refreshAll]);
+
+  const launchExternalMpv = useCallback(
+    async (request: PlayRequest): Promise<boolean> => {
+      setPlayingItemId(request.itemId);
+      try {
+        await launchMpv(request);
+        const label = request.episodeTitle
+          ? `${request.title} — ${request.episodeTitle}`
+          : request.title;
+        pushToast("success", `Launched in mpv — ${label}`);
+        await refreshAll();
+        return true;
+      } catch (err) {
+        const parsed = parseIpcError(err);
+        if (parsed.payload?.code === "MpvNotFound") {
+          setMpvStatus((prev) => ({ ...prev, found: false, executablePath: undefined }));
+          setMpvDialogOpen(true);
+          pushToast(
+            "error",
+            "mpv player not found",
+            "Install mpv via winget or set custom path."
+          );
+        } else {
+          pushToast("error", "Playback failed", parsed.message);
+        }
+        return false;
+      } finally {
+        setPlayingItemId(null);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
+  const handoffToExternalMpv = useCallback(
+    async (currentSecs?: number) => {
+      if (!activePlayback) return;
+      const resumeSecs =
+        currentSecs !== undefined && currentSecs >= 10
+          ? currentSecs
+          : activePlayback.request.resumeSecs;
+      const ok = await launchExternalMpv({
+        ...activePlayback.request,
+        resumeSecs,
+      });
+      if (ok) {
+        setActivePlayback(null);
+      }
+    },
+    [activePlayback, launchExternalMpv]
+  );
+
+  const playStreamRequest = useCallback(
+    async (request: PlayRequest, options?: PlayOptions) => {
+      const useExternal = Boolean(options?.forceExternal || settings.defaultPlayer === "mpv");
+      const subtitle = request.episodeKey
+        ? `${request.episodeKey}${request.episodeTitle ? ` · ${request.episodeTitle}` : ""}`
+        : request.pluginName;
+
+      setPlayingItemId(request.itemId);
+      setLaunchingPlayback({
+        title: request.title,
+        subtitle,
+        stage: useExternal ? "Launching external mpv..." : "Starting hardware player...",
+      });
+
+      try {
+        if (useExternal) {
+          await launchExternalMpv(request);
+          return;
+        }
+
+        if (mpvStatus.found) {
+          try {
+            await startEmbeddedMpv({
+              request,
+              sources: options?.sources ?? [],
+              episodes: options?.episodes ?? [],
+              stremioType: options?.stremioType,
+            });
+            void refreshAll();
+            return;
+          } catch (err) {
+            const parsed = parseIpcError(err);
+            pushToast(
+              "info",
+              "Falling back to WebView2 player",
+              parsed.message
+            );
+          }
+        }
+
+        setActivePlayback({
+          request,
+          sources: options?.sources ?? [],
+          episodes: options?.episodes ?? [],
+          stremioType: options?.stremioType,
+        });
+      } finally {
+        setLaunchingPlayback(null);
+        setPlayingItemId(null);
+      }
+    },
+    [launchExternalMpv, mpvStatus.found, pushToast, refreshAll, settings.defaultPlayer]
+  );
+
+  const playCatalogItem = useCallback(
+    async (item: CatalogItem, forceExternal = false) => {
+      setPlayingItemId(item.itemId);
+      try {
+        const detail = await getMediaDetail(item.pluginId, item.itemId);
+        const allEps = detail.seasons.flatMap((s) => s.episodes);
+
+        if (detail.item.category === "series" || allEps.length > 0) {
+          const targetEp =
+            (item.episodeKey && allEps.find((e) => e.episodeKey === item.episodeKey)) || allEps[0];
+          if (!targetEp) {
+            setPlayingItemId(null);
+            openDetail(item.pluginId, item.itemId);
+            return;
+          }
+
+          let epSources = targetEp.sources;
+          let skippedP2p = 0;
+          if (epSources.length === 0) {
+            const resolved = await resolveMediaStreams(
+              item.pluginId,
+              item.itemId,
+              detail.item.category,
+              targetEp.stremioVideoId,
+              detail.stremioType
+            );
+            epSources = resolved.sources;
+            skippedP2p = resolved.skippedP2pCount;
+          }
+
+          epSources = sortSourcesByAudioPreference(
+            epSources,
+            settings.audioPreference,
+            settings.preferredAudioLang
+          );
+          const src = epSources[0];
+          if (!src) {
+            setPlayingItemId(null);
+            openDetail(item.pluginId, item.itemId);
+            pushToast(
+              "info",
+              "No direct HTTP stream found",
+              skippedP2p > 0
+                ? `${skippedP2p} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
+                : "Select an episode or install a Stremio HTTP stream addon"
+            );
+            return;
+          }
+
+          const resumeSecs =
+            !targetEp.completed && targetEp.positionSecs >= 10 ? targetEp.positionSecs : undefined;
+          setPlayingItemId(null);
+          await playStreamRequest(
+            {
+              pluginId: item.pluginId,
+              pluginName: item.pluginName,
+              itemId: item.itemId,
+              title: item.title,
+              episodeKey: targetEp.episodeKey,
+              episodeTitle: targetEp.title,
+              seasonNumber: targetEp.seasonNumber,
+              episodeNumber: targetEp.episodeNumber,
+              category: detail.item.category,
+              streamUrl: src.url,
+              streamType: src.streamType,
+              quality: src.quality,
+              posterUrl: detail.item.posterUrl,
+              headers: src.headers,
+              subtitles: src.subtitles,
+              resumeSecs,
+              externalIds: detail.item.externalIds,
+            },
+            {
+              forceExternal,
+              sources: epSources,
+              episodes: allEps,
+              stremioType: detail.stremioType,
+            }
+          );
+          return;
+        }
+
+        let resolvedSources = detail.sources;
+        let skippedP2p = 0;
+
+        if (resolvedSources.length === 0 && !item.streamUrl) {
+          const resolved = await resolveMediaStreams(
+            item.pluginId,
+            item.itemId,
+            detail.item.category,
+            undefined,
+            detail.stremioType
+          );
+          resolvedSources = resolved.sources;
+          skippedP2p = resolved.skippedP2pCount;
+        }
+
+        resolvedSources = sortSourcesByAudioPreference(
+          resolvedSources,
+          settings.audioPreference,
+          settings.preferredAudioLang
+        );
+        const primarySource = resolvedSources[0];
+        const finalUrl = primarySource?.url ?? item.streamUrl;
+        if (!finalUrl) {
+          setPlayingItemId(null);
+          openDetail(item.pluginId, item.itemId);
+          pushToast(
+            "info",
+            "No playable HTTP stream found",
+            skippedP2p > 0
+              ? `${skippedP2p} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
+              : "Install a Stremio HTTP stream addon to stream this title"
+          );
+          return;
+        }
+
+        const resumeSecs =
+          !item.completed && (item.progressSecs ?? 0) >= 10 ? item.progressSecs : undefined;
+        setPlayingItemId(null);
+        await playStreamRequest(
+          {
+            pluginId: item.pluginId,
+            pluginName: item.pluginName,
+            itemId: item.itemId,
+            title: item.title,
+            category: detail.item.category,
+            streamUrl: finalUrl,
+            streamType: primarySource?.streamType ?? item.streamType,
+            quality: primarySource?.quality ?? item.quality,
+            posterUrl: detail.item.posterUrl,
+            headers: primarySource?.headers,
+            subtitles: primarySource?.subtitles,
+            resumeSecs,
+            externalIds: detail.item.externalIds,
+          },
+          {
+            forceExternal,
+            sources: resolvedSources,
+            stremioType: detail.stremioType,
+          }
+        );
+      } catch (err) {
+        setPlayingItemId(null);
+        pushToast("error", "Failed to start playback", parseIpcError(err).message);
+      }
+    },
+    [openDetail, playStreamRequest, pushToast, settings.audioPreference, settings.preferredAudioLang]
+  );
+
+  const resumeHistoryItem = useCallback(
+    async (entry: WatchHistoryEntry) => {
+      const resumeSecs = !entry.completed && entry.positionSecs >= 10 ? entry.positionSecs : undefined;
+      let sources: StreamSource[] = [];
+      let episodes: EpisodeDetail[] = [];
+      let matchedSource: StreamSource | undefined;
+      let stremioType: string | undefined;
+      let posterUrl = entry.posterUrl;
+      setLaunchingPlayback({
+        title: entry.title,
+        subtitle: entry.episodeKey ?? entry.pluginName,
+        stage: "Resolving stream...",
+      });
+
+      try {
+        const detail = await getMediaDetail(entry.pluginId, entry.itemId);
+        stremioType = detail.stremioType;
+        posterUrl = detail.item.posterUrl ?? entry.posterUrl;
+        episodes = detail.seasons.flatMap((s) => s.episodes);
+        if (entry.episodeKey) {
+          const ep = episodes.find((e) => e.episodeKey === entry.episodeKey);
+          sources = ep?.sources ?? [];
+          if (sources.length === 0) {
+            const resolved = await resolveMediaStreams(
+              entry.pluginId,
+              entry.itemId,
+              detail.item.category,
+              ep?.stremioVideoId,
+              detail.stremioType
+            );
+            sources = resolved.sources;
+          }
+        } else {
+          sources = detail.sources;
+          if (sources.length === 0) {
+            const resolved = await resolveMediaStreams(
+              entry.pluginId,
+              entry.itemId,
+              detail.item.category,
+              undefined,
+              detail.stremioType
+            );
+            sources = resolved.sources;
+          }
+        }
+        sources = sortSourcesByAudioPreference(
+          sources,
+          settings.audioPreference,
+          settings.preferredAudioLang
+        );
+        matchedSource = sources.find((s) => s.url === entry.streamUrl) ?? sources[0];
+      } catch {
+        // Entry may belong to a removed repo; fall back directly to saved streamUrl
+      }
+
+      await playStreamRequest(
+        {
+          pluginId: entry.pluginId,
+          pluginName: entry.pluginName,
+          itemId: entry.itemId,
+          title: entry.title,
+          episodeKey: entry.episodeKey,
+          episodeTitle: entry.episodeTitle,
+          category: entry.category,
+          streamUrl: matchedSource?.url ?? entry.streamUrl,
+          streamType: matchedSource?.streamType ?? entry.streamType,
+          quality: matchedSource?.quality ?? entry.quality,
+          posterUrl,
+          headers: matchedSource?.headers,
+          subtitles: matchedSource?.subtitles,
+          resumeSecs,
+        },
+        { sources, episodes, stremioType }
+      );
+    },
+    [playStreamRequest, settings.audioPreference, settings.preferredAudioLang]
+  );
+
+  const deleteHistoryItem = useCallback(
+    async (historyId: string) => {
+      try {
+        await removeHistoryEntry(historyId);
+        await refreshAll();
+        pushToast("info", "Removed from history");
+      } catch (err) {
+        pushToast("error", "Failed to remove entry", parseIpcError(err).message);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
+  const clearAllHistory = useCallback(async () => {
+    try {
+      await clearWatchHistory();
+      await refreshAll();
+      pushToast("info", "Watch history cleared");
+    } catch (err) {
+      pushToast("error", "Failed to clear history", parseIpcError(err).message);
+    }
+  }, [pushToast, refreshAll]);
+
+  const toggleItemFavorite = useCallback(
+    async (pluginId: string, itemId: string) => {
+      const nowFav = await toggleFavorite(pluginId, itemId);
+      await refreshAll();
+      pushToast("info", nowFav ? "Added to Favorites" : "Removed from Favorites");
+      return nowFav;
+    },
+    [pushToast, refreshAll]
+  );
+
+  const addRepositoryByUrl = useCallback(
+    async (url: string) => {
+      const summary = await addRepoFromUrl(url);
+      await refreshAll();
+      pushToast("success", `Repository added (${summary.itemCount} items)`, summary.name);
+      return summary;
+    },
+    [pushToast, refreshAll]
+  );
+
+  const addRepositoryByJson = useCallback(
+    async (rawJson: string) => {
+      const summary = await addRepoFromJson(rawJson);
+      await refreshAll();
+      pushToast("success", `Repository added (${summary.itemCount} items)`, summary.name);
+      return summary;
+    },
+    [pushToast, refreshAll]
+  );
+
+  const toggleRepository = useCallback(
+    async (repoId: string, enabled: boolean) => {
+      try {
+        await toggleRepo(repoId, enabled);
+        await refreshAll();
+        pushToast("info", enabled ? "Repository enabled" : "Repository disabled");
+      } catch (err) {
+        pushToast("error", "Failed to toggle repository", parseIpcError(err).message);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
+  const refreshRepository = useCallback(
+    async (repoId: string) => {
+      try {
+        const summary = await refreshRepo(repoId);
+        await refreshAll();
+        pushToast("success", `Refreshed ${summary.name}`, `${summary.itemCount} items loaded`);
+      } catch (err) {
+        pushToast("error", "Repository refresh failed", parseIpcError(err).message);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
+  const removeRepository = useCallback(
+    async (repoId: string) => {
+      try {
+        await removeRepo(repoId);
+        await refreshAll();
+        pushToast("info", "Repository removed");
+      } catch (err) {
+        pushToast("error", "Failed to remove repository", parseIpcError(err).message);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
+  const restoreDemo = useCallback(async () => {
+    try {
+      const summary = await restoreDemoRepo();
+      await refreshAll();
+      pushToast("success", "Restored demo streams", `${summary.itemCount} verified HLS streams`);
+    } catch (err) {
+      pushToast("error", "Failed to restore demo streams", parseIpcError(err).message);
+    }
+  }, [pushToast, refreshAll]);
+
+  const recheckMpv = useCallback(
+    async (customPath?: string) => {
+      const status = await checkMpvStatus(customPath);
+      setMpvStatus(status);
+      return status;
+    },
+    []
+  );
+
+  const saveSettings = useCallback(
+    async (patch: AppSettingsPatch) => {
+      const updated = await updateSettings(patch);
+      setSettings(updated);
+      const mpv = await checkMpvStatus(updated.customMpvPath || undefined);
+      setMpvStatus(mpv);
+      await refreshAll();
+      return updated;
+    },
+    [refreshAll]
+  );
+
+  const syncSimkl = useCallback(async () => {
+    setSimklSyncState("syncing");
+    try {
+      const summary = await simklSyncNow();
+      await refreshAll();
+      pushToast(
+        "success",
+        "Synced Simkl library",
+        `${summary.itemCount} items (${summary.flushedQueueCount} queued flushed)`
+      );
+    } catch (err) {
+      setSimklSyncState("error");
+      pushToast("error", "Simkl sync failed", parseIpcError(err).message);
+    }
+  }, [pushToast, refreshAll]);
+
+  const disconnectSimkl = useCallback(async () => {
+    try {
+      await simklDisconnect();
+      await refreshAll();
+      pushToast("info", "Disconnected Simkl account");
+    } catch (err) {
+      pushToast("error", "Failed to disconnect Simkl", parseIpcError(err).message);
+    }
+  }, [pushToast, refreshAll]);
+
+  const updateSimklItemStatus = useCallback(
+    async (
+      ids: ExternalIds,
+      title: string,
+      year: number | undefined,
+      category: MediaCategory,
+      status: SimklStatus
+    ) => {
+      try {
+        await simklUpdateListStatus(ids, title, year, category, status);
+        await refreshAll();
+        pushToast("success", "Updated Simkl list");
+      } catch (err) {
+        const parsed = parseIpcError(err);
+        if (parsed.payload?.code === "TrackerNetworkError" && parsed.payload.details.queued) {
+          await refreshAll();
+          pushToast("info", "Queued offline for Simkl sync");
+          return;
+        }
+        pushToast("error", "Failed to update Simkl list", parsed.message);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
+  const value = useMemo<AppStoreValue>(
+    () => ({
+      bootstrapping,
+      catalogLoading,
+      activeView,
+      sidebarCollapsed,
+      searchInput,
+      debouncedQuery,
+      categoryFilter,
+      languageFilter,
+      availableLanguages,
+      untaggedLanguageCount,
+      includeUntaggedInLanguageFilter,
+      languageScanProgress,
+      repositories,
+      catalog,
+      history,
+      library,
+      settings,
+      mpvStatus,
+      simklStatus,
+      simklSyncState,
+      diagnostics,
+      playingItemId,
+      launchingPlayback,
+      activePlayback,
+      detailTarget,
+      mpvDialogOpen,
+      addRepoModalOpen,
+      simklModalOpen,
+      toasts,
+      searchInputRef,
+
+      setActiveView,
+      setSidebarCollapsed,
+      setSearchInput,
+      setCategoryFilter,
+      setLanguageFilter,
+      setIncludeUntaggedInLanguageFilter,
+      setLaunchingPlayback,
+      resetFilters,
+      detectCatalogLanguages,
+      openDetail,
+      closeDetail,
+      openBuiltInPlayer,
+      closeBuiltInPlayer,
+      handoffToExternalMpv,
+      setMpvDialogOpen,
+      setAddRepoModalOpen,
+      setSimklModalOpen,
+      pushToast,
+      dismissToast,
+
+      refreshAll,
+      playCatalogItem,
+      playStreamRequest,
+      resumeHistoryItem,
+      deleteHistoryItem,
+      clearAllHistory,
+      toggleItemFavorite,
+
+      addRepositoryByUrl,
+      addRepositoryByJson,
+      toggleRepository,
+      refreshRepository,
+      removeRepository,
+      restoreDemo,
+
+      recheckMpv,
+      saveSettings,
+      syncSimkl,
+      disconnectSimkl,
+      updateSimklItemStatus,
+    }),
+    [
+      bootstrapping,
+      catalogLoading,
+      activeView,
+      sidebarCollapsed,
+      searchInput,
+      debouncedQuery,
+      categoryFilter,
+      languageFilter,
+      availableLanguages,
+      untaggedLanguageCount,
+      includeUntaggedInLanguageFilter,
+      languageScanProgress,
+      repositories,
+      catalog,
+      history,
+      library,
+      settings,
+      mpvStatus,
+      simklStatus,
+      simklSyncState,
+      diagnostics,
+      playingItemId,
+      launchingPlayback,
+      activePlayback,
+      detailTarget,
+      mpvDialogOpen,
+      addRepoModalOpen,
+      simklModalOpen,
+      toasts,
+      setActiveView,
+      setSearchInput,
+      setCategoryFilter,
+      setLanguageFilter,
+      resetFilters,
+      detectCatalogLanguages,
+      openDetail,
+      closeDetail,
+      openBuiltInPlayer,
+      closeBuiltInPlayer,
+      handoffToExternalMpv,
+      pushToast,
+      dismissToast,
+      refreshAll,
+      playCatalogItem,
+      playStreamRequest,
+      resumeHistoryItem,
+      deleteHistoryItem,
+      clearAllHistory,
+      toggleItemFavorite,
+      addRepositoryByUrl,
+      addRepositoryByJson,
+      toggleRepository,
+      refreshRepository,
+      removeRepository,
+      restoreDemo,
+      recheckMpv,
+      saveSettings,
+      syncSimkl,
+      disconnectSimkl,
+      updateSimklItemStatus,
+    ]
+  );
+
+  return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;
+}
+
+export function useAppStore(): AppStoreValue {
+  const ctx = useContext(AppStoreContext);
+  if (!ctx) {
+    throw new Error("useAppStore must be used inside AppStoreProvider");
+  }
+  return ctx;
+}

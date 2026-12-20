@@ -1,0 +1,160 @@
+import { ChevronDown, Languages, Search, X } from "lucide-react";
+import { useState } from "react";
+import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
+import { useAppStore } from "../store/useAppStore";
+import type { CategoryFilter } from "../types/media";
+
+const CATEGORY_PILLS: { id: CategoryFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "movies", label: "Movies" },
+  { id: "series", label: "Series" },
+  { id: "anime", label: "Anime" },
+  { id: "live", label: "Live" },
+];
+
+export function TopBar() {
+  const {
+    activeView,
+    setActiveView,
+    searchInput,
+    setSearchInput,
+    categoryFilter,
+    setCategoryFilter,
+    languageFilter,
+    setLanguageFilter,
+    availableLanguages,
+    untaggedLanguageCount,
+    searchInputRef,
+  } = useAppStore();
+
+  const [focused, setFocused] = useState(false);
+
+  const handleSearchChange = (value: string) => {
+    setSearchInput(value);
+    if (activeView !== "browse" && activeView !== "search") {
+      setActiveView("search");
+    }
+  };
+
+  const handleCategoryClick = (cat: CategoryFilter) => {
+    setCategoryFilter(cat);
+    if (activeView !== "browse" && activeView !== "search") {
+      setActiveView("browse");
+    }
+  };
+
+  const handleLanguageChange = (lang: string) => {
+    setLanguageFilter(lang);
+    if (activeView !== "browse" && activeView !== "search") {
+      setActiveView("browse");
+    }
+  };
+
+  const languageOptions =
+    languageFilter !== "all" &&
+    languageFilter !== UNTAGGED_LANGUAGE_FILTER &&
+    !availableLanguages.some((opt) => opt.name.toLowerCase() === languageFilter.toLowerCase())
+      ? [{ name: languageFilter, count: 0 }, ...availableLanguages]
+      : availableLanguages;
+
+  return (
+    <header className="sticky top-0 z-20 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#27272a] bg-[#111114] px-3 py-2 sm:px-6">
+      <div className="relative min-w-[160px] flex-1 max-w-md">
+        <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
+        <input
+          ref={searchInputRef}
+          type="search"
+          value={searchInput}
+          onChange={(e) => handleSearchChange(e.target.value)}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          placeholder="Search titles, sources, quality..."
+          aria-label="Search media catalog"
+          className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-14 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] transition-colors duration-150 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35 [&::-webkit-search-cancel-button]:hidden"
+        />
+        {searchInput ? (
+          <button
+            type="button"
+            onClick={() => setSearchInput("")}
+            aria-label="Clear search"
+            className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[#a1a1aa] hover:bg-[#27272a] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        ) : (
+          !focused && (
+            <kbd className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[11px] text-[#71717a] md:inline-block">
+              /
+            </kbd>
+          )
+        )}
+      </div>
+
+      <div className="scrollbar-none flex max-w-full shrink-0 items-center gap-2.5 overflow-x-auto">
+        <div
+          role="group"
+          aria-label="Filter by category"
+          className="flex shrink-0 items-center gap-1.5"
+        >
+          {CATEGORY_PILLS.map((pill) => {
+            const active = categoryFilter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleCategoryClick(pill.id)}
+                className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                  active
+                    ? "bg-[#6366f1] text-white hover:bg-[#4f46e5]"
+                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                }`}
+              >
+                {pill.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <span aria-hidden="true" className="h-5 w-px shrink-0 bg-[#27272a]" />
+
+        <div className="relative shrink-0">
+          <Languages
+            className={`pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 ${
+              languageFilter !== "all" ? "text-indigo-300" : "text-[#71717a]"
+            }`}
+          />
+          <select
+            aria-label="Filter by language"
+            value={languageFilter}
+            onChange={(e) => handleLanguageChange(e.target.value)}
+            className={`h-8 max-w-[175px] appearance-none rounded-lg border pr-7 pl-8 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+              languageFilter !== "all"
+                ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/20"
+                : "border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+            }`}
+          >
+            <option value="all" className="bg-[#18181b] text-[#fafafa]">
+              All Languages
+            </option>
+            {languageOptions.map((opt) => (
+              <option
+                key={opt.name}
+                value={opt.name}
+                className="bg-[#18181b] text-[#fafafa]"
+              >
+                {opt.count > 0 ? `${opt.name} (${opt.count})` : opt.name}
+              </option>
+            ))}
+            {(untaggedLanguageCount > 0 || languageFilter === UNTAGGED_LANGUAGE_FILTER) && (
+              <option value={UNTAGGED_LANGUAGE_FILTER} className="bg-[#18181b] text-[#a1a1aa]">
+                Untagged ({untaggedLanguageCount})
+              </option>
+            )}
+          </select>
+          <ChevronDown className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-[#71717a]" />
+        </div>
+      </div>
+    </header>
+  );
+}
