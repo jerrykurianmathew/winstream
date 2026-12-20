@@ -174,8 +174,10 @@ function AppShell() {
             isTv ? "px-10 py-7" : ""
           }`}
         >
-          <div className={detailTarget ? "hidden" : ""}>
-            {activeView === "browse" && <BrowseView />}
+          <div className={activeView === "browse" && !detailTarget ? "" : "hidden"}>
+            <BrowseView />
+          </div>
+          <div className={activeView !== "browse" && !detailTarget ? "" : "hidden"}>
             {activeView === "search" && <SearchView />}
             {activeView === "library" && <LibraryView />}
             {activeView === "history" && <HistoryView />}

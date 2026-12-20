@@ -39,7 +39,7 @@ export function BrowseView() {
 
   const [activeSection, setActiveSection] = useState<string | null>(null);
   const [refreshingRows, setRefreshingRows] = useState(false);
-  const [visibleRailCount, setVisibleRailCount] = useState(6);
+  const [visibleRailCount, setVisibleRailCount] = useState(4);
   const railSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const handleOpenDetail = useCallback(
@@ -52,7 +52,7 @@ export function BrowseView() {
   useEffect(() => {
     if (debouncedQuery || categoryFilter !== "all" || languageFilter !== "all") {
       setActiveSection(null);
-      setVisibleRailCount(6);
+      setVisibleRailCount(4);
     }
   }, [debouncedQuery, categoryFilter, languageFilter]);
 
@@ -121,7 +121,7 @@ export function BrowseView() {
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          setVisibleRailCount((prev) => Math.min(sectionRails.length, prev + 6));
+          setVisibleRailCount((prev) => Math.min(sectionRails.length, prev + 4));
         }
       },
       { rootMargin: "600px 0px" }

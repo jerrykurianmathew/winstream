@@ -1000,7 +1000,7 @@ export function VideoPlayerOverlay() {
             type="button"
             onClick={() => void handleClose()}
             aria-label="Back to catalog"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-black/50 text-white backdrop-blur-sm transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-black/50 text-white backdrop-blur-sm transition-all active:scale-95 hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <ArrowLeft className="h-5 w-5" />
           </button>
@@ -1234,7 +1234,9 @@ export function VideoPlayerOverlay() {
             className="pointer-events-auto mx-4 max-w-md rounded-xl border border-[#27272a] bg-[#18181b]/95 p-6 text-center shadow-2xl"
           >
             <h3 className="text-[15px] font-semibold text-[#fafafa]">Playback Issue</h3>
-            <p className="mt-2 text-[13px] leading-relaxed text-[#a1a1aa]">{errorMsg}</p>
+            <p className="mt-2 break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[#a1a1aa]">
+              {errorMsg}
+            </p>
             <div className="mt-5 flex items-center justify-center gap-2.5">
               <button
                 type="button"

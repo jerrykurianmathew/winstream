@@ -18,6 +18,7 @@ const MAX_M3U8_BYTES: usize = 8 * 1024 * 1024;
 struct ProxySession {
     headers: Vec<(String, String)>,
     http: Client,
+    http_relaxed: Client,
     created_at: Instant,
     default_target: String,
     default_convert_srt: bool,
@@ -32,6 +33,21 @@ fn build_session_client() -> Client {
     Client::builder()
         .cookie_store(true)
         .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+fn build_relaxed_session_client() -> Client {
+    Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .tcp_nodelay(true)
+        .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .build()
@@ -100,6 +116,7 @@ impl StreamProxy {
         let port = self.ensure_running().await?;
         let token = Uuid::new_v4().simple().to_string();
         let session_client = build_session_client();
+        let relaxed_client = build_relaxed_session_client();
         let now = Instant::now();
 
         {
@@ -120,6 +137,7 @@ impl StreamProxy {
                 ProxySession {
                     headers: clean_headers,
                     http: session_client,
+                    http_relaxed: relaxed_client,
                     created_at: now,
                     default_target: valid_url,
                     default_convert_srt: convert_srt,
@@ -289,6 +307,24 @@ async fn handle_connection(
     .await
     {
         Ok(res) => res,
+        Err(e) if is_tls_or_cert_error(&e) => {
+            match send_with_redirects(
+                &session.http_relaxed,
+                &valid_target,
+                is_head,
+                &session.headers,
+                range_header.as_deref(),
+                DEFAULT_USER_AGENT,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(retry_err) => {
+                    write_simple_response(&mut writer, 502, "Bad Gateway", &retry_err).await?;
+                    return Ok(());
+                }
+            }
+        }
         Err(e) => {
             write_simple_response(&mut writer, 502, "Bad Gateway", &e).await?;
             return Ok(());
@@ -512,7 +548,9 @@ async fn send_with_redirects(
             req_builder = req_builder.header("Range", r);
         }
 
-        let resp = req_builder.send().await.map_err(|e| e.to_string())?;
+        let resp = req_builder.send().await.map_err(|e| {
+            format_reqwest_error(&e, current_url.host_str().unwrap_or("unknown"))
+        })?;
         let code = resp.status().as_u16();
         if matches!(code, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc_val) = resp
@@ -535,6 +573,49 @@ async fn send_with_redirects(
     }
 
     Err("Too many upstream redirects".to_string())
+}
+
+pub fn is_tls_or_cert_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    [
+        "certificate",
+        "invalid peer",
+        "unknownissuer",
+        "unknown issuer",
+        "self-signed",
+        "self signed",
+        "tls",
+        "ssl",
+        "handshake",
+        "invalidcert",
+        "invalid cert",
+        "corruptmessage",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn format_reqwest_error(err: &reqwest::Error, host: &str) -> String {
+    let mut causes = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = cur {
+        let msg = source.to_string();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() && !causes.iter().any(|existing: &String| existing == trimmed) {
+            causes.push(trimmed.to_string());
+        }
+        cur = source.source();
+    }
+
+    if !causes.is_empty() {
+        format!("Upstream connection to {host} failed: {}", causes.join(" -> "))
+    } else if err.is_timeout() {
+        format!("Upstream connection to {host} timed out")
+    } else if err.is_connect() {
+        format!("Upstream connection to {host} failed during connect")
+    } else {
+        format!("Upstream request to {host} failed: {err}")
+    }
 }
 
 pub fn format_upstream_error_diagnostic(
@@ -745,5 +826,16 @@ mod tests {
         assert_eq!(parse_short_proxy_token("/s/abc123"), Some("abc123"));
         assert_eq!(parse_short_proxy_token("/s/abc123?foo=bar"), Some("abc123"));
         assert_eq!(parse_short_proxy_token("/stream?token=abc123"), None);
+    }
+
+    #[test]
+    fn detects_tls_and_cert_errors_for_fallback() {
+        assert!(is_tls_or_cert_error(
+            "Upstream connection to cdn.example.com failed: invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(is_tls_or_cert_error("tls handshake eof"));
+        assert!(!is_tls_or_cert_error(
+            "Upstream connection to cdn.example.com failed: dns error: failed to lookup address"
+        ));
     }
 }
