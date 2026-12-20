@@ -153,6 +153,8 @@ pub struct ProviderConfig {
     pub signing: Option<SigningConfig>,
     #[serde(default)]
     pub auth: Option<AuthConfig>,
+    #[serde(default)]
+    pub build_tag_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +372,7 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                 field_mappings: FieldMappings::default(),
                 signing: None,
                 auth: None,
+                build_tag_prefix: None,
             },
             ProviderConfig {
                 id: "custom-json-template".to_string(),
@@ -412,6 +415,7 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                     format: "{method}:{path}:{timestamp}:{body}".to_string(),
                 }),
                 auth: None,
+                build_tag_prefix: None,
             },
         ],
     }

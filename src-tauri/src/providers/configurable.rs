@@ -39,13 +39,33 @@ impl DispatchError {
     }
 }
 
-pub fn render_dynamic_header_value(template: &str, ts_secs: &str, ts_ms: &str) -> String {
+pub fn generate_build_tag(prefix: &str, ts_ms: &str, rand_suffix: u32) -> String {
+    let ts_ms_num = ts_ms.parse::<u128>().unwrap_or(0);
+    let stamp = format!(
+        "{}{:03}000{}",
+        ts_ms_num / 1000,
+        ts_ms_num % 1000,
+        rand_suffix % 1000
+    );
+    let hash = hex::encode(Md5::digest(format!("{prefix}{stamp}").as_bytes()));
+    format!("{stamp}.{hash}")
+}
+
+pub fn render_dynamic_header_value(
+    template: &str,
+    ts_secs: &str,
+    ts_ms: &str,
+    build_tag: Option<&str>,
+) -> String {
     if !template.contains('{') {
         return template.to_string();
     }
     let mut out = template
         .replace("{timestamp}", ts_secs)
         .replace("{timestamp_ms}", ts_ms);
+    if let Some(tag) = build_tag {
+        out = out.replace("{build_tag}", tag);
+    }
     if out.contains("{md5_timestamp}") {
         let md5_ts = hex::encode(Md5::digest(ts_ms.as_bytes()));
         out = out.replace("{md5_timestamp}", &md5_ts);
@@ -125,9 +145,10 @@ impl ConfigurableJsonProvider {
         source: &HashMap<String, String>,
         ts_secs: &str,
         ts_ms: &str,
+        build_tag: Option<&str>,
     ) {
         for (k, v) in source {
-            let resolved = render_dynamic_header_value(v, ts_secs, ts_ms);
+            let resolved = render_dynamic_header_value(v, ts_secs, ts_ms, build_tag);
             if k.chars().any(char::is_control) || resolved.chars().any(char::is_control) {
                 continue;
             }
@@ -298,13 +319,31 @@ impl ConfigurableJsonProvider {
         ts_secs: &str,
         ts_ms: &str,
     ) -> HeaderMap {
+        let build_tag = self
+            .config
+            .build_tag_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|prefix| {
+                let rand_0_to_999 = (uuid::Uuid::new_v4().as_u128() % 1000) as u32;
+                generate_build_tag(prefix, ts_ms, rand_0_to_999)
+            });
+        let build_tag_ref = build_tag.as_deref();
+
         let mut headers = HeaderMap::new();
-        Self::insert_dynamic_headers(&mut headers, &self.config.headers, ts_secs, ts_ms);
+        Self::insert_dynamic_headers(
+            &mut headers,
+            &self.config.headers,
+            ts_secs,
+            ts_ms,
+            build_tag_ref,
+        );
         if let Some(ep_headers) = endpoint.headers() {
-            Self::insert_dynamic_headers(&mut headers, ep_headers, ts_secs, ts_ms);
+            Self::insert_dynamic_headers(&mut headers, ep_headers, ts_secs, ts_ms, build_tag_ref);
         }
         if let Some(extra) = extra_headers {
-            Self::insert_dynamic_headers(&mut headers, extra, ts_secs, ts_ms);
+            Self::insert_dynamic_headers(&mut headers, extra, ts_secs, ts_ms, build_tag_ref);
         }
         if let Some((auth_hdr, auth_val)) = injected_auth {
             if !auth_hdr.chars().any(char::is_control)
@@ -1249,6 +1288,7 @@ mod tests {
             "{timestamp_ms},{md5_reversed_timestamp}",
             ts_secs,
             ts_ms,
+            None,
         );
         assert_eq!(rendered, format!("{ts_ms},{expected_rev_md5}"));
 
@@ -1256,6 +1296,7 @@ mod tests {
             "{timestamp}:{md5_timestamp}",
             ts_secs,
             ts_ms,
+            None,
         );
         assert_eq!(rendered_both, format!("{ts_secs}:{expected_md5}"));
     }
@@ -1574,6 +1615,7 @@ mod tests {
             },
             signing: None,
             auth: None,
+            build_tag_prefix: None,
         };
         let provider = ConfigurableJsonProvider::new(cfg);
 
@@ -1642,6 +1684,7 @@ mod tests {
             },
             signing: None,
             auth: None,
+            build_tag_prefix: None,
         };
         let provider = ConfigurableJsonProvider::new(cfg);
 
@@ -1737,6 +1780,7 @@ mod tests {
                 format: "{path}".to_string(),
             }),
             auth: None,
+            build_tag_prefix: None,
         });
 
         let targets = provider.resolve_target_urls(ep.path()).unwrap();
@@ -1784,6 +1828,7 @@ mod tests {
             },
             signing: None,
             auth: None,
+            build_tag_prefix: None,
         });
 
         let doc = serde_json::json!({
@@ -1830,6 +1875,7 @@ mod tests {
             },
             signing: None,
             auth: None,
+            build_tag_prefix: None,
         });
 
         let mixed = serde_json::json!({
@@ -1857,5 +1903,53 @@ mod tests {
         let err = provider.parse_streams_response(&only_placeholders).unwrap_err();
         assert!(err.contains("All returned streams were placeholder/update notices"));
         assert!(err.contains("80da52722ee7de7a4303290af6783424.mp4"));
+    }
+
+    #[test]
+    fn generates_and_shares_build_tag_across_headers() {
+        let tag = generate_build_tag("pfx_", "1734740000123", 42);
+        let expected_stamp = "173474000012300042";
+        let expected_hash = hex::encode(Md5::digest(format!("pfx_{expected_stamp}").as_bytes()));
+        assert_eq!(tag, format!("{expected_stamp}.{expected_hash}"));
+
+        let mut headers_cfg = HashMap::new();
+        headers_cfg.insert("X-Client-Build".to_string(), "{build_tag}".to_string());
+        headers_cfg.insert(
+            "X-Client-Info".to_string(),
+            r#"{"device_id":"{build_tag}"}"#.to_string(),
+        );
+
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "build-tag-test".to_string(),
+            name: "Build Tag Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: headers_cfg,
+            field_mappings: FieldMappings::default(),
+            signing: None,
+            auth: None,
+            build_tag_prefix: Some("test-prefix-".to_string()),
+        });
+
+        let ep = EndpointSpec::Path("/api/test".to_string());
+        let headers = provider.build_request_headers(
+            &ep,
+            "GET",
+            None,
+            None,
+            None,
+            "1734740000",
+            "1734740000123",
+        );
+
+        let build_hdr = headers.get("x-client-build").unwrap().to_str().unwrap();
+        let info_hdr = headers.get("x-client-info").unwrap().to_str().unwrap();
+        assert!(!build_hdr.contains("{build_tag}"));
+        assert_eq!(info_hdr, format!(r#"{{"device_id":"{build_hdr}"}}"#));
+        let (stamp, hash) = build_hdr.split_once('.').unwrap();
+        assert!(stamp.starts_with("1734740000123000"));
+        assert_eq!(hash.len(), 32);
     }
 }
