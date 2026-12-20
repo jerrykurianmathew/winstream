@@ -101,7 +101,14 @@ jobs:
                   count=1,
               )
 
-          if "android:usesCleartextTraffic" not in text:
+          if re.search(r'android:usesCleartextTraffic="[^"]*"', text):
+              text = re.sub(
+                  r'android:usesCleartextTraffic="[^"]*"',
+                  'android:usesCleartextTraffic="true"',
+                  text,
+                  count=1,
+              )
+          else:
               text = re.sub(
                   r"<application\b",
                   '<application android:usesCleartextTraffic="true"',
@@ -109,9 +116,51 @@ jobs:
                   count=1,
               )
 
+          if re.search(r'android:networkSecurityConfig="[^"]*"', text):
+              text = re.sub(
+                  r'android:networkSecurityConfig="[^"]*"',
+                  'android:networkSecurityConfig="@xml/network_security_config"',
+                  text,
+                  count=1,
+              )
+          else:
+              text = re.sub(
+                  r"<application\b",
+                  '<application android:networkSecurityConfig="@xml/network_security_config"',
+                  text,
+                  count=1,
+              )
+
           manifest_path.write_text(text, encoding="utf-8")
           print("=== AndroidManifest.xml ===")
           print(manifest_path.read_text(encoding="utf-8"))
+
+          nsc_path = Path("src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml")
+          nsc_path.parent.mkdir(parents=True, exist_ok=True)
+          nsc_xml = """<?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="true">
+                  <trust-anchors>
+                      <certificates src="system" />
+                  </trust-anchors>
+              </base-config>
+          </network-security-config>
+          """
+          nsc_path.write_text(nsc_xml, encoding="utf-8")
+          print(f"=== {nsc_path} ===")
+          print(nsc_path.read_text(encoding="utf-8"))
+
+          gradle_path = Path("src-tauri/gen/android/app/build.gradle.kts")
+          if gradle_path.exists():
+              gradle_text = gradle_path.read_text(encoding="utf-8")
+              updated_gradle = re.sub(
+                  r'manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"false"',
+                  'manifestPlaceholders["usesCleartextTraffic"] = "true"',
+                  gradle_text,
+              )
+              if updated_gradle != gradle_text:
+                  gradle_path.write_text(updated_gradle, encoding="utf-8")
+                  print(f"=== Patched {gradle_path}: usesCleartextTraffic=true ===")
 
           java_root = Path("src-tauri/gen/android/app/src/main/java")
           matches = list(java_root.rglob("MainActivity.kt"))
