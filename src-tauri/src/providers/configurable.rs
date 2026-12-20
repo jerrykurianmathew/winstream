@@ -417,6 +417,74 @@ impl ConfigurableJsonProvider {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     }
+
+    fn parse_streams_response(&self, json: &Value) -> Result<Vec<ProviderStreamSource>, String> {
+        let fm = &self.config.field_mappings;
+
+        let arr = extract_dot_path(json, &fm.streams)
+            .and_then(Value::as_array)
+            .or_else(|| json.as_array())
+            .ok_or_else(|| {
+                let snippet = truncate_error_body(&json.to_string(), 250);
+                format!(
+                    "Provider '{}' streams response missing array at '{}'. Response snippet: {}",
+                    self.config.id, fm.streams, snippet
+                )
+            })?;
+
+        let default_referer = self.default_header("referer");
+        let default_ua = self.default_header("user-agent");
+
+        let mut sources = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let Some(url) = extract_string(entry, &fm.stream_url) else {
+                continue;
+            };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            let quality = extract_string(entry, &fm.quality).unwrap_or_else(|| "Auto".to_string());
+            let referer = extract_string(entry, &fm.referer).or_else(|| default_referer.clone());
+            let user_agent =
+                extract_string(entry, &fm.user_agent).or_else(|| default_ua.clone());
+
+            let subtitles = extract_dot_path(entry, &fm.subtitles)
+                .and_then(Value::as_array)
+                .map(|sub_arr| {
+                    sub_arr
+                        .iter()
+                        .filter_map(|s| {
+                            let s_url = extract_string(s, &fm.subtitle_url)?;
+                            if !s_url.starts_with("http://") && !s_url.starts_with("https://") {
+                                return None;
+                            }
+                            let lang = extract_string(s, &fm.subtitle_lang)
+                                .unwrap_or_else(|| "und".to_string());
+                            Some(ProviderSubtitleTrack { url: s_url, lang })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            sources.push(ProviderStreamSource {
+                url,
+                quality,
+                referer,
+                user_agent,
+                subtitles,
+            });
+        }
+
+        if sources.is_empty() {
+            let snippet = truncate_error_body(&json.to_string(), 250);
+            return Err(format!(
+                "Provider '{}' returned no playable streams at '{}' (url field '{}'). Response snippet: {}",
+                self.config.id, fm.streams, fm.stream_url, snippet
+            ));
+        }
+
+        Ok(sources)
+    }
 }
 
 fn truncate_error_body(raw: &str, max_chars: usize) -> String {
@@ -949,63 +1017,7 @@ impl MediaProvider for ConfigurableJsonProvider {
                 ],
             )
             .await?;
-        let fm = &self.config.field_mappings;
-
-        let arr = extract_dot_path(&json, &fm.streams)
-            .and_then(Value::as_array)
-            .or_else(|| json.as_array())
-            .ok_or_else(|| {
-                let snippet = truncate_error_body(&json.to_string(), 200);
-                format!(
-                    "Provider '{}' streams response missing array at '{}'. Response snippet: {}",
-                    self.config.id, fm.streams, snippet
-                )
-            })?;
-
-        let default_referer = self.default_header("referer");
-        let default_ua = self.default_header("user-agent");
-
-        let mut sources = Vec::with_capacity(arr.len());
-        for entry in arr {
-            let Some(url) = extract_string(entry, &fm.stream_url) else {
-                continue;
-            };
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                continue;
-            }
-            let quality = extract_string(entry, &fm.quality).unwrap_or_else(|| "Auto".to_string());
-            let referer = extract_string(entry, &fm.referer).or_else(|| default_referer.clone());
-            let user_agent =
-                extract_string(entry, &fm.user_agent).or_else(|| default_ua.clone());
-
-            let subtitles = extract_dot_path(entry, &fm.subtitles)
-                .and_then(Value::as_array)
-                .map(|sub_arr| {
-                    sub_arr
-                        .iter()
-                        .filter_map(|s| {
-                            let s_url = extract_string(s, &fm.subtitle_url)?;
-                            if !s_url.starts_with("http://") && !s_url.starts_with("https://") {
-                                return None;
-                            }
-                            let lang = extract_string(s, &fm.subtitle_lang)
-                                .unwrap_or_else(|| "und".to_string());
-                            Some(ProviderSubtitleTrack { url: s_url, lang })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            sources.push(ProviderStreamSource {
-                url,
-                quality,
-                referer,
-                user_agent,
-                subtitles,
-            });
-        }
-
-        Ok(sources)
+        self.parse_streams_response(&json)
     }
 }
 
@@ -1411,5 +1423,64 @@ mod tests {
             true,
         );
         assert_eq!(rendered_movie, "/api/play-info?subjectId=888&se=0&ep=0");
+    }
+
+    #[test]
+    fn returns_snippet_error_when_streams_missing_or_empty() {
+        let cfg = ProviderConfig {
+            id: "test-streams".to_string(),
+            name: "Test Streams".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: HashMap::new(),
+            field_mappings: FieldMappings {
+                streams: "data.streams".to_string(),
+                stream_url: "url".to_string(),
+                ..FieldMappings::default()
+            },
+            signing: None,
+            auth: None,
+        };
+        let provider = ConfigurableJsonProvider::new(cfg);
+
+        // Missing streams path with >250 char payload is truncated to 250 chars + "..."
+        let long_blob = "x".repeat(300);
+        let missing = serde_json::json!({ "data": { "otherField": long_blob } });
+        let missing_err = provider.parse_streams_response(&missing).unwrap_err();
+        assert!(missing_err.contains("missing array at 'data.streams'"));
+        assert!(missing_err.contains("otherField"));
+        let missing_snippet = missing_err.split("Response snippet: ").nth(1).unwrap();
+        assert!(missing_snippet.ends_with("..."));
+        assert_eq!(missing_snippet.chars().count(), 253);
+
+        // Empty streams array returns snippet error
+        let empty = serde_json::json!({ "code": 0, "data": { "streams": [], "note": "empty" } });
+        let empty_err = provider.parse_streams_response(&empty).unwrap_err();
+        assert!(empty_err.contains("no playable streams at 'data.streams'"));
+        assert!(empty_err.contains("url field 'url'"));
+        assert!(empty_err.contains("\"note\":\"empty\""));
+
+        // Mismatched stream_url field returns snippet error
+        let mismatch = serde_json::json!({
+            "data": {
+                "streams": [{ "playUrl": "https://cdn.example.com/v.m3u8" }]
+            }
+        });
+        let mismatch_err = provider.parse_streams_response(&mismatch).unwrap_err();
+        assert!(mismatch_err.contains("no playable streams at 'data.streams'"));
+        assert!(mismatch_err.contains("playUrl"));
+
+        // Valid entry succeeds
+        let ok_doc = serde_json::json!({
+            "data": {
+                "streams": [{ "url": "https://cdn.example.com/v.m3u8", "quality": "1080p" }]
+            }
+        });
+        let sources = provider.parse_streams_response(&ok_doc).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].url, "https://cdn.example.com/v.m3u8");
+        assert_eq!(sources[0].quality, "1080p");
     }
 }
