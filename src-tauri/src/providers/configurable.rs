@@ -39,7 +39,7 @@ impl DispatchError {
     }
 }
 
-pub fn generate_build_tag(prefix: &str, ts_ms: &str, rand_suffix: u32) -> String {
+pub fn generate_build_tag(prefix: &str, suffix: &str, ts_ms: &str, rand_suffix: u32) -> String {
     let ts_ms_num = ts_ms.parse::<u128>().unwrap_or(0);
     let stamp = format!(
         "{}{:03}000{}",
@@ -47,7 +47,7 @@ pub fn generate_build_tag(prefix: &str, ts_ms: &str, rand_suffix: u32) -> String
         ts_ms_num % 1000,
         rand_suffix % 1000
     );
-    let hash = hex::encode(Md5::digest(format!("{prefix}{stamp}").as_bytes()));
+    let hash = hex::encode(Md5::digest(format!("{prefix}{stamp}{suffix}").as_bytes()));
     format!("{stamp}.{hash}")
 }
 
@@ -319,16 +319,29 @@ impl ConfigurableJsonProvider {
         ts_secs: &str,
         ts_ms: &str,
     ) -> HeaderMap {
-        let build_tag = self
+        let build_prefix = self
             .config
             .build_tag_prefix
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|prefix| {
-                let rand_0_to_999 = (uuid::Uuid::new_v4().as_u128() % 1000) as u32;
-                generate_build_tag(prefix, ts_ms, rand_0_to_999)
-            });
+            .filter(|s| !s.is_empty());
+        let build_suffix = self
+            .config
+            .build_tag_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let build_tag = if build_prefix.is_some() || build_suffix.is_some() {
+            let rand_0_to_999 = (uuid::Uuid::new_v4().as_u128() % 1000) as u32;
+            Some(generate_build_tag(
+                build_prefix.unwrap_or(""),
+                build_suffix.unwrap_or(""),
+                ts_ms,
+                rand_0_to_999,
+            ))
+        } else {
+            None
+        };
         let build_tag_ref = build_tag.as_deref();
 
         let mut headers = HeaderMap::new();
@@ -1616,6 +1629,7 @@ mod tests {
             signing: None,
             auth: None,
             build_tag_prefix: None,
+            build_tag_suffix: None,
         };
         let provider = ConfigurableJsonProvider::new(cfg);
 
@@ -1685,6 +1699,7 @@ mod tests {
             signing: None,
             auth: None,
             build_tag_prefix: None,
+            build_tag_suffix: None,
         };
         let provider = ConfigurableJsonProvider::new(cfg);
 
@@ -1781,6 +1796,7 @@ mod tests {
             }),
             auth: None,
             build_tag_prefix: None,
+            build_tag_suffix: None,
         });
 
         let targets = provider.resolve_target_urls(ep.path()).unwrap();
@@ -1829,6 +1845,7 @@ mod tests {
             signing: None,
             auth: None,
             build_tag_prefix: None,
+            build_tag_suffix: None,
         });
 
         let doc = serde_json::json!({
@@ -1876,6 +1893,7 @@ mod tests {
             signing: None,
             auth: None,
             build_tag_prefix: None,
+            build_tag_suffix: None,
         });
 
         let mixed = serde_json::json!({
@@ -1907,9 +1925,10 @@ mod tests {
 
     #[test]
     fn generates_and_shares_build_tag_across_headers() {
-        let tag = generate_build_tag("pfx_", "1734740000123", 42);
+        let tag = generate_build_tag("pfx_", "_sfx", "1734740000123", 42);
         let expected_stamp = "173474000012300042";
-        let expected_hash = hex::encode(Md5::digest(format!("pfx_{expected_stamp}").as_bytes()));
+        let expected_hash =
+            hex::encode(Md5::digest(format!("pfx_{expected_stamp}_sfx").as_bytes()));
         assert_eq!(tag, format!("{expected_stamp}.{expected_hash}"));
 
         let mut headers_cfg = HashMap::new();
@@ -1931,6 +1950,7 @@ mod tests {
             signing: None,
             auth: None,
             build_tag_prefix: Some("test-prefix-".to_string()),
+            build_tag_suffix: Some("-test-suffix".to_string()),
         });
 
         let ep = EndpointSpec::Path("/api/test".to_string());
