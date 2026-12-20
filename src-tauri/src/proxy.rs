@@ -195,6 +195,7 @@ async fn handle_connection(
             "Access-Control-Allow-Origin: *\r\n",
             "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
             "Access-Control-Allow-Headers: Range, Content-Type\r\n",
+            "Access-Control-Allow-Private-Network: true\r\n",
             "Connection: close\r\n\r\n"
         );
         writer.write_all(resp.as_bytes()).await?;
@@ -387,7 +388,7 @@ async fn handle_connection(
             srt_to_webvtt(&text)
         };
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n",
             vtt.len()
         );
         writer.write_all(head.as_bytes()).await?;
@@ -443,7 +444,7 @@ async fn handle_connection(
     }
 
     let mut head = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
     );
     if let Some(len) = content_length {
         head.push_str(&format!("Content-Length: {len}\r\n"));
@@ -572,7 +573,7 @@ async fn write_m3u8_response<W: AsyncWriteExt + Unpin>(
     rewritten: &str,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         rewritten.len()
     );
     writer.write_all(head.as_bytes()).await?;
@@ -595,7 +596,7 @@ async fn write_simple_response<W: AsyncWriteExt + Unpin>(
     body: &str,
 ) -> std::io::Result<()> {
     let payload = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     writer.write_all(payload.as_bytes()).await?;

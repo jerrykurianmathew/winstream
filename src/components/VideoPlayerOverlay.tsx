@@ -448,8 +448,11 @@ export function VideoPlayerOverlay() {
           rawDiag && !rawDiag.startsWith("<")
             ? ` — ${rawDiag.slice(0, 180)}.`
             : ".";
+        const retryHint = isAndroidPlatform()
+          ? "Try another source or Retry Stream."
+          : "Try Open in mpv for native codec support.";
         setErrorMsg(
-          `Stream error (${data.details}${statusHint}${modeHint})${diagHint} Try Open in mpv for native codec support.`
+          `Stream error (${data.details}${statusHint}${modeHint})${diagHint} ${retryHint}`
         );
       });
 
@@ -920,21 +923,30 @@ export function VideoPlayerOverlay() {
             return;
           }
           setBuffering(false);
+          const isAndroid = isAndroidPlatform();
+          const engineName = isAndroid ? "Android WebView" : "WebView2";
+          const actionHint = isAndroid
+            ? "Try another source or Retry Stream."
+            : "Click Open in mpv for full hardware codec support.";
           if (code === 3) {
             setErrorMsg(
-              "WebView2 could not decode this stream's video/audio codec (e.g. HEVC/H.265 or Dolby AC3/EAC3). Click Open in mpv for full hardware codec support."
+              `${engineName} could not decode this stream's video/audio codec (e.g. HEVC/H.265 or Dolby AC3/EAC3). ${actionHint}`
             );
           } else if (code === 4) {
             setErrorMsg(
-              "Unsupported container or codec in WebView2 (e.g. MKV, HEVC, or EAC3). Click Open in mpv for native playback."
+              isAndroid
+                ? `Unsupported container or codec in ${engineName} (e.g. MKV, HEVC, or EAC3). Try another source or Retry Stream.`
+                : `Unsupported container or codec in ${engineName} (e.g. MKV, HEVC, or EAC3). Click Open in mpv for native playback.`
             );
           } else if (code === 2) {
             setErrorMsg(
-              "Network error while streaming media (MEDIA_ERR_NETWORK). Try Retry Stream or Open in mpv."
+              isAndroid
+                ? "Network error while streaming media (MEDIA_ERR_NETWORK). Try Retry Stream or another source."
+                : "Network error while streaming media (MEDIA_ERR_NETWORK). Try Retry Stream or Open in mpv."
             );
           } else {
             setErrorMsg(
-              `Unable to play this stream in WebView2 (MediaError ${code ?? "unknown"}). Click Open in mpv for full hardware codec support.`
+              `Unable to play this stream in ${engineName} (MediaError ${code ?? "unknown"}). ${actionHint}`
             );
           }
 

@@ -101,6 +101,14 @@ jobs:
                   count=1,
               )
 
+          if "android:usesCleartextTraffic" not in text:
+              text = re.sub(
+                  r"<application\b",
+                  '<application android:usesCleartextTraffic="true"',
+                  text,
+                  count=1,
+              )
+
           manifest_path.write_text(text, encoding="utf-8")
           print("=== AndroidManifest.xml ===")
           print(manifest_path.read_text(encoding="utf-8"))
@@ -124,6 +132,8 @@ jobs:
           import android.graphics.Color
           import android.os.Bundle
           import android.view.View
+          import android.webkit.WebSettings
+          import android.webkit.WebView
           import androidx.activity.SystemBarStyle
           import androidx.activity.enableEdgeToEdge
           import androidx.core.view.ViewCompat
@@ -149,6 +159,12 @@ jobs:
                 WindowInsetsCompat.CONSUMED
               }}
               ViewCompat.requestApplyInsets(contentView)
+            }}
+
+            override fun onWebViewCreate(webView: WebView) {{
+              super.onWebViewCreate(webView)
+              webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+              webView.settings.mediaPlaybackRequiresUserGesture = false
             }}
           }}
           """
