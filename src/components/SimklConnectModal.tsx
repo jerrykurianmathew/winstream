@@ -1,5 +1,5 @@
 import { Check, Copy, ExternalLink, RefreshCw, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openExternalUrl, parseIpcError, simklPollPinAuth, simklStartPinAuth } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { SimklPinChallenge } from "../types/media";
@@ -20,6 +20,10 @@ export function SimklConnectModal() {
   const [starting, setStarting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [checkingNow, setCheckingNow] = useState(false);
+  const inFlightRef = useRef(false);
+  const consecutiveErrorsRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setClientIdInput(settings.simklClientId);
@@ -53,18 +57,21 @@ export function SimklConnectModal() {
     };
   }, [simklModalOpen, simklStatus.hasClientId]);
 
-  useEffect(() => {
-    if (!simklModalOpen || !challenge) return;
-    let active = true;
-    const intervalMs = Math.max(3, challenge.interval) * 1000;
-
-    const timer = window.setInterval(async () => {
-      if (!active) return;
+  const pollOnce = useCallback(
+    async (manual = false) => {
+      if (!simklModalOpen || !challenge || inFlightRef.current) return;
+      if (!manual && document.hidden) return;
+      inFlightRef.current = true;
+      if (manual) setCheckingNow(true);
       try {
         const res = await simklPollPinAuth(challenge.deviceCode);
-        if (!active) return;
+        consecutiveErrorsRef.current = 0;
+        setErrorMsg(null);
         if (res.status === "authorized") {
-          window.clearInterval(timer);
+          if (timerRef.current !== null) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
           await refreshAll();
           pushToast(
             "success",
@@ -73,22 +80,54 @@ export function SimklConnectModal() {
           );
           setSimklModalOpen(false);
         } else if (res.status === "error") {
-          window.clearInterval(timer);
+          if (timerRef.current !== null) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
           setErrorMsg(res.message ?? "PIN expired or authorization denied");
           setChallenge(null);
         }
       } catch (err) {
-        if (!active) return;
-        window.clearInterval(timer);
-        setErrorMsg(parseIpcError(err).message);
+        consecutiveErrorsRef.current += 1;
+        if (manual || consecutiveErrorsRef.current >= 3) {
+          setErrorMsg(
+            `Temporary network error while checking Simkl (retrying...): ${parseIpcError(err).message}`
+          );
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (manual) setCheckingNow(false);
       }
+    },
+    [challenge, pushToast, refreshAll, setSimklModalOpen, simklModalOpen]
+  );
+
+  useEffect(() => {
+    if (!simklModalOpen || !challenge) return;
+    consecutiveErrorsRef.current = 0;
+    const intervalMs = Math.max(3, challenge.interval) * 1000;
+
+    timerRef.current = window.setInterval(() => {
+      void pollOnce(false);
     }, intervalMs);
 
-    return () => {
-      active = false;
-      window.clearInterval(timer);
+    const onVisibilityOrFocus = () => {
+      if (!document.hidden) {
+        void pollOnce(false);
+      }
     };
-  }, [simklModalOpen, challenge, pushToast, refreshAll, setSimklModalOpen]);
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    window.addEventListener("focus", onVisibilityOrFocus);
+
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+    };
+  }, [simklModalOpen, challenge, pollOnce]);
 
   if (!simklModalOpen) {
     return null;
@@ -198,15 +237,26 @@ export function SimklConnectModal() {
                 <ExternalLink className="h-3.5 w-3.5" />
               </button>
 
-              <p className="flex items-center justify-center gap-2 text-[12px] text-[#71717a]">
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-                <span>Waiting for authorization in browser...</span>
-              </p>
+              <div className="space-y-2.5">
+                <p className="flex items-center justify-center gap-2 text-[12px] text-[#71717a]">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  <span>Waiting for authorization in browser...</span>
+                </p>
+                <button
+                  type="button"
+                  disabled={checkingNow}
+                  onClick={() => void pollOnce(true)}
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[#27272a] bg-[#09090b] px-3.5 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${checkingNow ? "animate-spin" : ""}`} />
+                  <span>{checkingNow ? "Checking..." : "Check Now"}</span>
+                </button>
+              </div>
             </div>
           ) : null}
 
           {errorMsg && (
-            <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-3 text-[12px] text-red-300">
+            <div className="break-words [overflow-wrap:anywhere] rounded-lg border border-red-500/35 bg-red-500/10 p-3 text-[12px] text-red-300">
               {errorMsg}
             </div>
           )}
