@@ -18,7 +18,6 @@ use proxy::StreamProxy;
 use secrets::{create_secret_store, SecretStore};
 use std::sync::Arc;
 use storage::Database;
-#[cfg(desktop)]
 use tauri::Manager;
 use tracker::simkl::SimklProvider;
 use tracker::TrackerProvider;
