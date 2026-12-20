@@ -141,7 +141,7 @@ function AppShell() {
   ]);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#09090b] text-[#fafafa]">
+    <div className="flex h-full w-full overflow-hidden bg-[#09090b] text-[#fafafa]">
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">

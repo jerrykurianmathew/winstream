@@ -74,11 +74,12 @@ jobs:
       - name: Initialize Tauri Android project
         run: npx tauri android init --ci
 
-      - name: Patch AndroidManifest.xml for Phone, Tablet & Android TV
+      - name: Patch AndroidManifest.xml & MainActivity.kt (Phone / Tablet / TV / Safe Insets)
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import re
+          import sys
 
           manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest_path.read_text(encoding="utf-8")
@@ -101,7 +102,59 @@ jobs:
               )
 
           manifest_path.write_text(text, encoding="utf-8")
+          print("=== AndroidManifest.xml ===")
           print(manifest_path.read_text(encoding="utf-8"))
+
+          java_root = Path("src-tauri/gen/android/app/src/main/java")
+          matches = list(java_root.rglob("MainActivity.kt"))
+          if not matches:
+              print(f"ERROR: MainActivity.kt not found under {java_root}", file=sys.stderr)
+              sys.exit(1)
+
+          main_activity_path = matches[0]
+          orig = main_activity_path.read_text(encoding="utf-8")
+          pkg_match = re.search(r"^\s*(package\s+[^\r\n]+)", orig, flags=re.MULTILINE)
+          if not pkg_match:
+              print(f"ERROR: Could not find package declaration in {main_activity_path}", file=sys.stderr)
+              sys.exit(1)
+          package_line = pkg_match.group(1).strip()
+
+          patched_activity = f"""{package_line}
+
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.View
+          import androidx.activity.SystemBarStyle
+          import androidx.activity.enableEdgeToEdge
+          import androidx.core.view.ViewCompat
+          import androidx.core.view.WindowInsetsCompat
+
+          class MainActivity : TauriActivity() {{
+            override fun onCreate(savedInstanceState: Bundle?) {{
+              enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+              )
+              super.onCreate(savedInstanceState)
+
+              val contentView = findViewById<View>(android.R.id.content)
+              contentView.setBackgroundColor(Color.parseColor("#09090b"))
+              ViewCompat.setOnApplyWindowInsetsListener(contentView) {{ view, windowInsets ->
+                val insets = windowInsets.getInsets(
+                  WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+                )
+                view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+                WindowInsetsCompat.CONSUMED
+              }}
+              ViewCompat.requestApplyInsets(contentView)
+            }}
+          }}
+          """
+          main_activity_path.write_text(patched_activity, encoding="utf-8")
+          print(f"=== Patched {main_activity_path} ===")
+          print(main_activity_path.read_text(encoding="utf-8"))
           PY
 
       - name: Build Android ARM64 APK
