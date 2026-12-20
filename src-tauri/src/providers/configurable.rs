@@ -1,4 +1,6 @@
-use crate::providers::config::{AuthConfig, EndpointSpec, ProviderConfig, SigningConfig};
+use crate::providers::config::{
+    AuthConfig, EndpointSpec, FieldMappings, ProviderConfig, SigningConfig,
+};
 use crate::providers::{
     MediaProvider, ProviderEpisode, ProviderMediaDetails, ProviderMediaItem, ProviderStreamSource,
     ProviderSubtitleTrack,
@@ -717,6 +719,106 @@ fn extract_i32(root: &Value, path: &str) -> Option<i32> {
     }
 }
 
+pub fn normalize_media_type(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "1" => "movie".to_string(),
+        "2" => "series".to_string(),
+        "" => "movie".to_string(),
+        other if other.contains("series") => "series".to_string(),
+        other if other.contains("tv") || other.contains("show") => "tv".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn resolve_details_root<'a>(json: &'a Value, fm: &FieldMappings) -> &'a Value {
+    if let Some(root) = fm
+        .details_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return extract_dot_path(json, root).unwrap_or(json);
+    }
+    if extract_string(json, &fm.title).is_some() {
+        return json;
+    }
+    for candidate in ["data.subject", "data"] {
+        if let Some(node) = extract_dot_path(json, candidate) {
+            if extract_string(node, &fm.title).is_some() {
+                return node;
+            }
+        }
+    }
+    json
+}
+
+pub fn expand_seasons_to_episodes(
+    json: &Value,
+    details_obj: &Value,
+    fm: &FieldMappings,
+) -> Vec<ProviderEpisode> {
+    let Some(seasons_path) = fm
+        .seasons_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    let Some(seasons_arr) = extract_dot_path(json, seasons_path)
+        .or_else(|| extract_dot_path(details_obj, seasons_path))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let se_field = fm
+        .season_number_field
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("se");
+    let max_ep_field = fm
+        .season_max_ep_field
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("maxEp");
+
+    let mut episodes = Vec::new();
+    for season_obj in seasons_arr {
+        let se = extract_u32(season_obj, se_field).unwrap_or(1);
+        let max_ep = extract_u32(season_obj, max_ep_field).unwrap_or(0).min(2000);
+        for ep in 1..=max_ep {
+            episodes.push(ProviderEpisode {
+                id: format!("{se}:{ep}"),
+                season: se,
+                episode: ep,
+                title: format!("Episode {ep}"),
+            });
+        }
+    }
+    episodes
+}
+
+pub fn parse_season_episode(episode_id: Option<&str>) -> (String, String) {
+    let raw = episode_id.unwrap_or("").trim();
+    if raw.is_empty() {
+        return ("0".to_string(), "0".to_string());
+    }
+    if let Some((se, ep)) = raw.split_once(':') {
+        let se = se.trim();
+        let ep = ep.trim();
+        return (
+            if se.is_empty() { "0" } else { se }.to_string(),
+            if ep.is_empty() { "0" } else { ep }.to_string(),
+        );
+    }
+    ("1".to_string(), raw.to_string())
+}
+
 #[async_trait]
 impl MediaProvider for ConfigurableJsonProvider {
     fn id(&self) -> &str {
@@ -756,14 +858,9 @@ impl MediaProvider for ConfigurableJsonProvider {
                 continue;
             };
             let poster = extract_string(entry, &fm.poster).unwrap_or_default();
-            let raw_type = extract_string(entry, &fm.media_type)
-                .unwrap_or_else(|| "movie".to_string())
-                .to_ascii_lowercase();
-            let media_type = if raw_type.contains("tv") || raw_type.contains("series") || raw_type.contains("show") {
-                "tv".to_string()
-            } else {
-                "movie".to_string()
-            };
+            let media_type = extract_string(entry, &fm.media_type)
+                .map(|s| normalize_media_type(&s))
+                .unwrap_or_else(|| "movie".to_string());
             let year = extract_i32(entry, &fm.year);
 
             items.push(ProviderMediaItem {
@@ -783,17 +880,19 @@ impl MediaProvider for ConfigurableJsonProvider {
             .fetch_json_with_fallback(&self.config.endpoints.details, &[("id", media_id)])
             .await?;
         let fm = &self.config.field_mappings;
+        let details_obj = resolve_details_root(&json, fm);
 
-        let id = extract_string(&json, &fm.id).unwrap_or_else(|| media_id.to_string());
-        let title = extract_string(&json, &fm.title)
+        let id = extract_string(details_obj, &fm.id).unwrap_or_else(|| media_id.to_string());
+        let title = extract_string(details_obj, &fm.title)
             .ok_or_else(|| format!("Provider '{}' details response missing '{}'.", self.config.id, fm.title))?;
-        let poster = extract_string(&json, &fm.poster).unwrap_or_default();
-        let description = extract_string(&json, &fm.description).unwrap_or_default();
-        let raw_type = extract_string(&json, &fm.media_type)
-            .unwrap_or_else(|| "movie".to_string())
-            .to_ascii_lowercase();
+        let poster = extract_string(details_obj, &fm.poster).unwrap_or_default();
+        let description = extract_string(details_obj, &fm.description).unwrap_or_default();
+        let mut media_type = extract_string(details_obj, &fm.media_type)
+            .map(|s| normalize_media_type(&s))
+            .unwrap_or_else(|| "movie".to_string());
 
-        let episodes: Vec<ProviderEpisode> = extract_dot_path(&json, &fm.episodes)
+        let mut episodes: Vec<ProviderEpisode> = extract_dot_path(details_obj, &fm.episodes)
+            .or_else(|| extract_dot_path(&json, &fm.episodes))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -814,11 +913,13 @@ impl MediaProvider for ConfigurableJsonProvider {
             })
             .unwrap_or_default();
 
-        let media_type = if !episodes.is_empty() || raw_type.contains("tv") || raw_type.contains("series") {
-            "tv".to_string()
-        } else {
-            "movie".to_string()
-        };
+        if episodes.is_empty() {
+            episodes = expand_seasons_to_episodes(&json, details_obj, fm);
+        }
+
+        if !episodes.is_empty() && media_type == "movie" {
+            media_type = "series".to_string();
+        }
 
         Ok(ProviderMediaDetails {
             id,
@@ -836,10 +937,16 @@ impl MediaProvider for ConfigurableJsonProvider {
         episode_id: Option<&str>,
     ) -> Result<Vec<ProviderStreamSource>, String> {
         let ep_val = episode_id.unwrap_or("");
+        let (season_s, episode_s) = parse_season_episode(episode_id);
         let json = self
             .fetch_json_with_fallback(
                 &self.config.endpoints.streams,
-                &[("id", media_id), ("episode_id", ep_val)],
+                &[
+                    ("id", media_id),
+                    ("episode_id", ep_val),
+                    ("season", season_s.as_str()),
+                    ("episode", episode_s.as_str()),
+                ],
             )
             .await?;
         let fm = &self.config.field_mappings;
@@ -848,9 +955,10 @@ impl MediaProvider for ConfigurableJsonProvider {
             .and_then(Value::as_array)
             .or_else(|| json.as_array())
             .ok_or_else(|| {
+                let snippet = truncate_error_body(&json.to_string(), 200);
                 format!(
-                    "Provider '{}' streams response missing array at '{}'.",
-                    self.config.id, fm.streams
+                    "Provider '{}' streams response missing array at '{}'. Response snippet: {}",
+                    self.config.id, fm.streams, snippet
                 )
             })?;
 
@@ -1170,5 +1278,138 @@ mod tests {
 
         let got = headers.get("x-tr-signature").unwrap().to_str().unwrap();
         assert_eq!(got, format!("{ts_ms}|2|{expected_sig}"));
+    }
+
+    #[test]
+    fn resolves_details_root_and_numeric_media_type() {
+        let wrapped_subject = serde_json::json!({
+            "data": {
+                "subject": {
+                    "id": "101",
+                    "title": "Nested Subject Show",
+                    "subjectType": 2
+                }
+            }
+        });
+        let fm_auto = FieldMappings {
+            media_type: "subjectType".to_string(),
+            ..FieldMappings::default()
+        };
+        let resolved_auto = resolve_details_root(&wrapped_subject, &fm_auto);
+        assert_eq!(
+            extract_string(resolved_auto, "title").as_deref(),
+            Some("Nested Subject Show")
+        );
+        assert_eq!(
+            normalize_media_type(&extract_string(resolved_auto, "subjectType").unwrap()),
+            "series"
+        );
+
+        let wrapped_data = serde_json::json!({
+            "data": {
+                "title": "Data Root Movie",
+                "type": 1
+            }
+        });
+        let resolved_data = resolve_details_root(&wrapped_data, &FieldMappings::default());
+        assert_eq!(
+            extract_string(resolved_data, "title").as_deref(),
+            Some("Data Root Movie")
+        );
+        assert_eq!(
+            normalize_media_type(&extract_string(resolved_data, "type").unwrap()),
+            "movie"
+        );
+
+        let custom_root = serde_json::json!({
+            "payload": {
+                "item": {
+                    "title": "Explicit Root",
+                    "type": "anime"
+                }
+            }
+        });
+        let fm_explicit = FieldMappings {
+            details_root: Some("payload.item".to_string()),
+            ..FieldMappings::default()
+        };
+        let resolved_explicit = resolve_details_root(&custom_root, &fm_explicit);
+        assert_eq!(
+            extract_string(resolved_explicit, "title").as_deref(),
+            Some("Explicit Root")
+        );
+        assert_eq!(
+            normalize_media_type(&extract_string(resolved_explicit, "type").unwrap()),
+            "anime"
+        );
+    }
+
+    #[test]
+    fn expands_seasons_max_ep_into_episodes() {
+        let doc = serde_json::json!({
+            "data": {
+                "subject": {
+                    "title": "Multi Season Show"
+                },
+                "resource": {
+                    "seasons": [
+                        { "se": 1, "maxEp": 2 },
+                        { "se": 2, "maxEp": 3 }
+                    ]
+                }
+            }
+        });
+        let fm = FieldMappings {
+            seasons_path: Some("data.resource.seasons".to_string()),
+            ..FieldMappings::default()
+        };
+        let details_obj = resolve_details_root(&doc, &fm);
+        let eps = expand_seasons_to_episodes(&doc, details_obj, &fm);
+        assert_eq!(eps.len(), 5);
+        assert_eq!(eps[0].id, "1:1");
+        assert_eq!(eps[0].season, 1);
+        assert_eq!(eps[0].episode, 1);
+        assert_eq!(eps[0].title, "Episode 1");
+        assert_eq!(eps[4].id, "2:3");
+        assert_eq!(eps[4].season, 2);
+        assert_eq!(eps[4].episode, 3);
+        assert_eq!(eps[4].title, "Episode 3");
+    }
+
+    #[test]
+    fn parses_and_renders_stream_season_episode_placeholders() {
+        assert_eq!(
+            parse_season_episode(Some("2:14")),
+            ("2".to_string(), "14".to_string())
+        );
+        assert_eq!(parse_season_episode(None), ("0".to_string(), "0".to_string()));
+        assert_eq!(
+            parse_season_episode(Some("")),
+            ("0".to_string(), "0".to_string())
+        );
+        assert_eq!(
+            parse_season_episode(Some("7")),
+            ("1".to_string(), "7".to_string())
+        );
+
+        let (se, ep) = parse_season_episode(Some("3:5"));
+        let rendered = ConfigurableJsonProvider::render_template(
+            "/api/play-info?subjectId={id}&se={season}&ep={episode}",
+            &[("id", "999"), ("season", se.as_str()), ("episode", ep.as_str())],
+            true,
+        );
+        assert_eq!(rendered, "/api/play-info?subjectId=999&se=3&ep=5");
+
+        let (m_se, m_ep) = parse_season_episode(None);
+        let rendered_movie = ConfigurableJsonProvider::render_template(
+            "/api/play-info?subjectId={id}&se={season}&ep={episode}",
+            &[
+                ("id", "888"),
+                ("season", m_se.as_str()),
+                ("episode", m_ep.as_str()),
+            ],
+            true,
+        );
+        assert_eq!(rendered_movie, "/api/play-info?subjectId=888&se=0&ep=0");
     }
 }

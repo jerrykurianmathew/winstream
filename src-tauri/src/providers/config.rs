@@ -283,6 +283,14 @@ pub struct FieldMappings {
     pub subtitle_url: String,
     #[serde(default = "default_subtitle_lang_path")]
     pub subtitle_lang: String,
+    #[serde(default)]
+    pub details_root: Option<String>,
+    #[serde(default)]
+    pub seasons_path: Option<String>,
+    #[serde(default)]
+    pub season_number_field: Option<String>,
+    #[serde(default)]
+    pub season_max_ep_field: Option<String>,
 }
 
 impl Default for FieldMappings {
@@ -308,6 +316,10 @@ impl Default for FieldMappings {
             subtitles: default_subtitles_path(),
             subtitle_url: default_subtitle_url_path(),
             subtitle_lang: default_subtitle_lang_path(),
+            details_root: None,
+            seasons_path: None,
+            season_number_field: None,
+            season_max_ep_field: None,
         }
     }
 }
