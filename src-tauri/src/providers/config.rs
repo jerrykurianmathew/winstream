@@ -162,6 +162,10 @@ pub enum EndpointSpec {
         method: Option<String>,
         #[serde(default)]
         body_template: Option<String>,
+        #[serde(default)]
+        headers: Option<HashMap<String, String>>,
+        #[serde(default)]
+        skip_signing: Option<bool>,
     },
 }
 
@@ -196,6 +200,20 @@ impl EndpointSpec {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn headers(&self) -> Option<&HashMap<String, String>> {
+        match self {
+            Self::Path(_) => None,
+            Self::Detailed { headers, .. } => headers.as_ref(),
+        }
+    }
+
+    pub fn skip_signing(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Detailed { skip_signing, .. } => skip_signing.unwrap_or(false),
         }
     }
 }
@@ -361,6 +379,8 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                         path: "/api/search".to_string(),
                         method: Some("POST".to_string()),
                         body_template: Some(r#"{"keyword":"{query}","page":1}"#.to_string()),
+                        headers: None,
+                        skip_signing: None,
                     },
                     details: EndpointSpec::Path("/api/detail?id={id}".to_string()),
                     streams: EndpointSpec::Path(

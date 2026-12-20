@@ -73,6 +73,7 @@ fn shared_http_client() -> Client {
     PROVIDER_HTTP
         .get_or_init(|| {
             Client::builder()
+                .cookie_store(true)
                 .pool_max_idle_per_host(6)
                 .tcp_nodelay(true)
                 .connect_timeout(Duration::from_secs(8))
@@ -171,6 +172,8 @@ impl ConfigurableJsonProvider {
                     .to_string(),
             ),
             body_template: auth.body_template.clone(),
+            headers: None,
+            skip_signing: None,
         };
 
         let (_, json) = self
@@ -210,6 +213,12 @@ impl ConfigurableJsonProvider {
         endpoint: &EndpointSpec,
         vars: &[(&str, &str)],
     ) -> Result<(u16, Value), String> {
+        if endpoint.skip_signing() {
+            return self
+                .dispatch_json_with_fallback(endpoint, vars, None, None)
+                .await
+                .map_err(DispatchError::into_message);
+        }
         if let Some(auth) = &self.config.auth {
             let token = self.ensure_auth_token(auth, false).await?;
             let prefix = auth.token_prefix.as_deref().unwrap_or("");
@@ -250,6 +259,83 @@ impl ConfigurableJsonProvider {
         }
     }
 
+    fn resolve_target_urls(&self, rendered_path: &str) -> Result<Vec<(String, String)>, String> {
+        if rendered_path.starts_with("http://") || rendered_path.starts_with("https://") {
+            let label = url::Url::parse(rendered_path)
+                .ok()
+                .map(|u| {
+                    let host = u.host_str().unwrap_or(rendered_path);
+                    format!("{}://{host}", u.scheme())
+                })
+                .unwrap_or_else(|| rendered_path.to_string());
+            return Ok(vec![(label, rendered_path.to_string())]);
+        }
+
+        if self.config.hosts.is_empty() {
+            return Err(format!(
+                "Provider '{}' has no configured hosts in providers.json.",
+                self.config.id
+            ));
+        }
+
+        let mut targets = Vec::with_capacity(self.config.hosts.len());
+        for raw_host in &self.config.hosts {
+            let host = raw_host.trim().trim_end_matches('/');
+            let full_url = if rendered_path.starts_with('/') {
+                format!("{host}{rendered_path}")
+            } else {
+                format!("{host}/{rendered_path}")
+            };
+            targets.push((host.to_string(), full_url));
+        }
+        Ok(targets)
+    }
+
+    fn build_request_headers(
+        &self,
+        endpoint: &EndpointSpec,
+        method: &str,
+        body_str: Option<&str>,
+        extra_headers: Option<&HashMap<String, String>>,
+        injected_auth: Option<(&str, &str)>,
+        ts_secs: &str,
+        ts_ms: &str,
+    ) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        Self::insert_dynamic_headers(&mut headers, &self.config.headers, ts_secs, ts_ms);
+        if let Some(ep_headers) = endpoint.headers() {
+            Self::insert_dynamic_headers(&mut headers, ep_headers, ts_secs, ts_ms);
+        }
+        if let Some(extra) = extra_headers {
+            Self::insert_dynamic_headers(&mut headers, extra, ts_secs, ts_ms);
+        }
+        if !endpoint.skip_signing() {
+            if let Some((auth_hdr, auth_val)) = injected_auth {
+                if !auth_hdr.chars().any(char::is_control)
+                    && !auth_val.chars().any(char::is_control)
+                {
+                    if let (Ok(name), Ok(val)) = (
+                        HeaderName::from_bytes(auth_hdr.trim().as_bytes()),
+                        HeaderValue::from_str(auth_val.trim()),
+                    ) {
+                        headers.insert(name, val);
+                    }
+                }
+            }
+        }
+
+        if method.eq_ignore_ascii_case("POST")
+            && body_str.is_some()
+            && !headers.contains_key(reqwest::header::CONTENT_TYPE)
+        {
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
+        headers
+    }
+
     async fn dispatch_json_with_fallback(
         &self,
         endpoint: &EndpointSpec,
@@ -257,13 +343,6 @@ impl ConfigurableJsonProvider {
         extra_headers: Option<&HashMap<String, String>>,
         injected_auth: Option<(&str, &str)>,
     ) -> Result<(u16, Value), DispatchError> {
-        if self.config.hosts.is_empty() {
-            return Err(DispatchError::Other(format!(
-                "Provider '{}' has no configured hosts in providers.json.",
-                self.config.id
-            )));
-        }
-
         let raw_path = endpoint.path().trim();
         if raw_path.is_empty() {
             return Err(DispatchError::Other(format!(
@@ -275,6 +354,9 @@ impl ConfigurableJsonProvider {
         let method = endpoint.method();
         let rendered_path = Self::render_template(raw_path, vars, true);
         let (path_only, query_only) = Self::split_path_and_query(&rendered_path);
+        let targets = self
+            .resolve_target_urls(&rendered_path)
+            .map_err(DispatchError::Other)?;
 
         let body_str = endpoint.body_template().map(|tpl| {
             let escaped_vars: Vec<(&str, String)> = vars
@@ -291,59 +373,37 @@ impl ConfigurableJsonProvider {
         let client = shared_http_client();
         let mut errors: Vec<String> = Vec::new();
 
-        for raw_host in &self.config.hosts {
-            let host = raw_host.trim().trim_end_matches('/');
+        for (host, full_url) in targets {
             if !host.starts_with("http://") && !host.starts_with("https://") {
                 errors.push(format!("{host}: invalid URL scheme"));
                 continue;
             }
-            let full_url = if rendered_path.starts_with('/') {
-                format!("{host}{rendered_path}")
-            } else {
-                format!("{host}/{rendered_path}")
-            };
 
             let (ts_secs, ts_ms) = current_timestamps();
-            let mut headers = HeaderMap::new();
-            Self::insert_dynamic_headers(&mut headers, &self.config.headers, &ts_secs, &ts_ms);
-            if let Some(extra) = extra_headers {
-                Self::insert_dynamic_headers(&mut headers, extra, &ts_secs, &ts_ms);
-            }
-            if let Some((auth_hdr, auth_val)) = injected_auth {
-                if !auth_hdr.chars().any(char::is_control)
-                    && !auth_val.chars().any(char::is_control)
-                {
-                    if let (Ok(name), Ok(val)) = (
-                        HeaderName::from_bytes(auth_hdr.trim().as_bytes()),
-                        HeaderValue::from_str(auth_val.trim()),
-                    ) {
-                        headers.insert(name, val);
-                    }
+            let mut headers = self.build_request_headers(
+                endpoint,
+                method,
+                body_str.as_deref(),
+                extra_headers,
+                injected_auth,
+                &ts_secs,
+                &ts_ms,
+            );
+
+            if !endpoint.skip_signing() {
+                if let Some(sig_cfg) = &self.config.signing {
+                    apply_signing_headers(
+                        &mut headers,
+                        sig_cfg,
+                        method,
+                        path_only,
+                        query_only,
+                        body_str.as_deref().unwrap_or(""),
+                        &ts_secs,
+                        &ts_ms,
+                    )
+                    .map_err(DispatchError::Other)?;
                 }
-            }
-
-            if method.eq_ignore_ascii_case("POST")
-                && body_str.is_some()
-                && !headers.contains_key(reqwest::header::CONTENT_TYPE)
-            {
-                headers.insert(
-                    reqwest::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-            }
-
-            if let Some(sig_cfg) = &self.config.signing {
-                apply_signing_headers(
-                    &mut headers,
-                    sig_cfg,
-                    method,
-                    path_only,
-                    query_only,
-                    body_str.as_deref().unwrap_or(""),
-                    &ts_secs,
-                    &ts_ms,
-                )
-                .map_err(DispatchError::Other)?;
             }
 
             let mut req = if method.eq_ignore_ascii_case("POST") {
@@ -1603,5 +1663,74 @@ mod tests {
         assert_eq!(items[0].id, "42");
         assert_eq!(items[0].title, "Working Result");
         assert_eq!(items[0].media_type, "movie");
+    }
+
+    #[test]
+    fn supports_endpoint_url_header_and_skip_signing_overrides() {
+        let ep: EndpointSpec = serde_json::from_str(
+            r#"{
+                "path": "https://override.example.com/v2/play?id=1",
+                "method": "GET",
+                "headers": {
+                    "User-Agent": "CustomUA/1.0",
+                    "X-Extra": "yes"
+                },
+                "skip_signing": true
+            }"#,
+        )
+        .unwrap();
+        assert!(ep.skip_signing());
+        assert_eq!(
+            ep.headers().and_then(|h| h.get("User-Agent")).map(String::as_str),
+            Some("CustomUA/1.0")
+        );
+
+        let mut base_headers = HashMap::new();
+        base_headers.insert("User-Agent".to_string(), "BaseUA/1.0".to_string());
+        base_headers.insert("Accept".to_string(), "application/json".to_string());
+
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "override-test".to_string(),
+            name: "Override Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: Vec::new(),
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: base_headers,
+            field_mappings: FieldMappings::default(),
+            signing: Some(SigningConfig {
+                algorithm: "hmac-md5".to_string(),
+                encoding: "hex".to_string(),
+                header_name: "x-tr-signature".to_string(),
+                timestamp_header: None,
+                secret_key: "secret".to_string(),
+                secret_key_encoding: None,
+                mode: None,
+                header_format: None,
+                body_hash_max_bytes: None,
+                format: "{path}".to_string(),
+            }),
+            auth: None,
+        });
+
+        let targets = provider.resolve_target_urls(ep.path()).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, "https://override.example.com");
+        assert_eq!(targets[0].1, "https://override.example.com/v2/play?id=1");
+
+        let headers = provider.build_request_headers(
+            &ep,
+            "GET",
+            None,
+            None,
+            Some(("Authorization", "Bearer should-be-skipped")),
+            "1734740000",
+            "1734740000123",
+        );
+        assert_eq!(headers.get("user-agent").unwrap().to_str().unwrap(), "CustomUA/1.0");
+        assert_eq!(headers.get("accept").unwrap().to_str().unwrap(), "application/json");
+        assert_eq!(headers.get("x-extra").unwrap().to_str().unwrap(), "yes");
+        assert!(headers.get("authorization").is_none());
+        assert!(headers.get("x-tr-signature").is_none());
     }
 }
