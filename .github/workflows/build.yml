@@ -2,6 +2,15 @@ name: Build & Release WinStream
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform(s) to build"
+        type: choice
+        default: "android"
+        options:
+          - android
+          - windows
+          - both
   push:
     tags:
       - "v*"
@@ -12,6 +21,7 @@ permissions:
 jobs:
   build-android:
     name: Build Android APK (Phone / Tablet / TV)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'android' || inputs.platform == 'both'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -32,10 +42,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Setup Rust with Android ARM64 target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-arm64
 
       - name: Configure preinstalled Android SDK & NDK
         run: |
@@ -292,6 +311,7 @@ jobs:
 
   build-windows:
     name: Build Windows Installer (NSIS)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'windows' || inputs.platform == 'both'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -308,6 +328,12 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: windows-x64
 
       - name: Build Windows Tauri installer
         run: npm run tauri build
