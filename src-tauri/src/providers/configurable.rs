@@ -173,7 +173,7 @@ impl ConfigurableJsonProvider {
             body_template: auth.body_template.clone(),
         };
 
-        let json = self
+        let (_, json) = self
             .dispatch_json_with_fallback(&auth_endpoint, &[], auth.headers.as_ref(), None)
             .await
             .map_err(DispatchError::into_message)?;
@@ -200,6 +200,16 @@ impl ConfigurableJsonProvider {
         endpoint: &EndpointSpec,
         vars: &[(&str, &str)],
     ) -> Result<Value, String> {
+        self.fetch_json_with_status(endpoint, vars)
+            .await
+            .map(|(_, val)| val)
+    }
+
+    async fn fetch_json_with_status(
+        &self,
+        endpoint: &EndpointSpec,
+        vars: &[(&str, &str)],
+    ) -> Result<(u16, Value), String> {
         if let Some(auth) = &self.config.auth {
             let token = self.ensure_auth_token(auth, false).await?;
             let prefix = auth.token_prefix.as_deref().unwrap_or("");
@@ -246,7 +256,7 @@ impl ConfigurableJsonProvider {
         vars: &[(&str, &str)],
         extra_headers: Option<&HashMap<String, String>>,
         injected_auth: Option<(&str, &str)>,
-    ) -> Result<Value, DispatchError> {
+    ) -> Result<(u16, Value), DispatchError> {
         if self.config.hosts.is_empty() {
             return Err(DispatchError::Other(format!(
                 "Provider '{}' has no configured hosts in providers.json.",
@@ -395,12 +405,13 @@ impl ConfigurableJsonProvider {
                 return Err(DispatchError::Other(msg));
             }
 
-            return resp.json::<Value>().await.map_err(|e| {
+            let json = resp.json::<Value>().await.map_err(|e| {
                 DispatchError::Other(format!(
                     "Provider '{}' returned invalid JSON from {host}: {e}",
                     self.config.id
                 ))
-            });
+            })?;
+            return Ok((code, json));
         }
 
         Err(DispatchError::Other(format!(
@@ -416,6 +427,69 @@ impl ConfigurableJsonProvider {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
+    }
+
+    fn parse_search_response(
+        &self,
+        status_code: u16,
+        json: &Value,
+    ) -> Result<Vec<ProviderMediaItem>, String> {
+        let fm = &self.config.field_mappings;
+
+        let arr = extract_dot_path(json, &fm.search_items)
+            .and_then(Value::as_array)
+            .or_else(|| json.as_array())
+            .ok_or_else(|| {
+                let snippet = truncate_error_body(&json.to_string(), 300);
+                format!(
+                    "Provider '{}' search (HTTP {status_code}) missing array at '{}'. Snippet: {snippet}",
+                    self.config.id, fm.search_items
+                )
+            })?;
+
+        if arr.is_empty() {
+            let snippet = truncate_error_body(&json.to_string(), 300);
+            return Err(format!(
+                "Provider '{}' search (HTTP {status_code}) returned 0 items at '{}'. Snippet: {snippet}",
+                self.config.id, fm.search_items
+            ));
+        }
+
+        let mut items = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let Some(id) = extract_string(entry, &fm.id) else {
+                continue;
+            };
+            let Some(title) = extract_string(entry, &fm.title) else {
+                continue;
+            };
+            let poster = extract_string(entry, &fm.poster).unwrap_or_default();
+            let media_type = extract_string(entry, &fm.media_type)
+                .map(|s| normalize_media_type(&s))
+                .unwrap_or_else(|| "movie".to_string());
+            let year = extract_i32(entry, &fm.year);
+
+            items.push(ProviderMediaItem {
+                id,
+                title,
+                poster,
+                media_type,
+                year,
+            });
+        }
+
+        if items.is_empty() {
+            let first_snippet = arr
+                .first()
+                .map(|v| truncate_error_body(&v.to_string(), 300))
+                .unwrap_or_default();
+            return Err(format!(
+                "Provider '{}' search (HTTP {status_code}) returned {} item(s) at '{}' but 0 matched id='{}' title='{}'. First item: {first_snippet}",
+                self.config.id, arr.len(), fm.search_items, fm.id, fm.title
+            ));
+        }
+
+        Ok(items)
     }
 
     fn parse_streams_response(&self, json: &Value) -> Result<Vec<ProviderStreamSource>, String> {
@@ -909,45 +983,10 @@ impl MediaProvider for ConfigurableJsonProvider {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<ProviderMediaItem>, String> {
-        let json = self
-            .fetch_json_with_fallback(&self.config.endpoints.search, &[("query", query.trim())])
+        let (status_code, json) = self
+            .fetch_json_with_status(&self.config.endpoints.search, &[("query", query.trim())])
             .await?;
-        let fm = &self.config.field_mappings;
-
-        let arr = extract_dot_path(&json, &fm.search_items)
-            .and_then(Value::as_array)
-            .or_else(|| json.as_array())
-            .ok_or_else(|| {
-                format!(
-                    "Provider '{}' search response missing array at '{}'.",
-                    self.config.id, fm.search_items
-                )
-            })?;
-
-        let mut items = Vec::with_capacity(arr.len());
-        for entry in arr {
-            let Some(id) = extract_string(entry, &fm.id) else {
-                continue;
-            };
-            let Some(title) = extract_string(entry, &fm.title) else {
-                continue;
-            };
-            let poster = extract_string(entry, &fm.poster).unwrap_or_default();
-            let media_type = extract_string(entry, &fm.media_type)
-                .map(|s| normalize_media_type(&s))
-                .unwrap_or_else(|| "movie".to_string());
-            let year = extract_i32(entry, &fm.year);
-
-            items.push(ProviderMediaItem {
-                id,
-                title,
-                poster,
-                media_type,
-                year,
-            });
-        }
-
-        Ok(items)
+        self.parse_search_response(status_code, &json)
     }
 
     async fn get_details(&self, media_id: &str) -> Result<ProviderMediaDetails, String> {
@@ -1497,5 +1536,72 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].url, "https://cdn.example.com/v.m3u8");
         assert_eq!(sources[0].quality, "1080p");
+    }
+
+    #[test]
+    fn returns_snippet_error_when_search_missing_or_empty() {
+        let cfg = ProviderConfig {
+            id: "test-search".to_string(),
+            name: "Test Search".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: HashMap::new(),
+            field_mappings: FieldMappings {
+                search_items: "data.items".to_string(),
+                id: "subjectId".to_string(),
+                title: "title".to_string(),
+                ..FieldMappings::default()
+            },
+            signing: None,
+            auth: None,
+        };
+        let provider = ConfigurableJsonProvider::new(cfg);
+
+        // Missing array path includes HTTP status and 300-char truncated snippet
+        let long_blob = "z".repeat(350);
+        let missing = serde_json::json!({ "data": { "altList": [], "zzz": long_blob } });
+        let missing_err = provider.parse_search_response(200, &missing).unwrap_err();
+        assert!(missing_err.contains("HTTP 200"));
+        assert!(missing_err.contains("missing array at 'data.items'"));
+        assert!(missing_err.contains("altList"));
+        let missing_snippet = missing_err.split("Snippet: ").nth(1).unwrap();
+        assert!(missing_snippet.ends_with("..."));
+        assert_eq!(missing_snippet.chars().count(), 303);
+
+        // Empty array returns HTTP status + 0 items + snippet
+        let empty = serde_json::json!({ "code": 0, "data": { "items": [], "msg": "none" } });
+        let empty_err = provider.parse_search_response(200, &empty).unwrap_err();
+        assert!(empty_err.contains("HTTP 200"));
+        assert!(empty_err.contains("returned 0 items at 'data.items'"));
+        assert!(empty_err.contains("\"msg\":\"none\""));
+
+        // Non-empty array where id/title don't match returns count + first item snippet
+        let mismatch = serde_json::json!({
+            "data": {
+                "items": [{ "codeId": "123", "name": "Some Movie", "zzz": long_blob }]
+            }
+        });
+        let mismatch_err = provider.parse_search_response(200, &mismatch).unwrap_err();
+        assert!(mismatch_err.contains("HTTP 200"));
+        assert!(mismatch_err.contains("returned 1 item(s) at 'data.items'"));
+        assert!(mismatch_err.contains("0 matched id='subjectId' title='title'"));
+        assert!(mismatch_err.contains("codeId"));
+        let first_snippet = mismatch_err.split("First item: ").nth(1).unwrap();
+        assert!(first_snippet.ends_with("..."));
+        assert_eq!(first_snippet.chars().count(), 303);
+
+        // Valid item succeeds
+        let ok_doc = serde_json::json!({
+            "data": {
+                "items": [{ "subjectId": "42", "title": "Working Result", "type": 1 }]
+            }
+        });
+        let items = provider.parse_search_response(200, &ok_doc).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "42");
+        assert_eq!(items[0].title, "Working Result");
+        assert_eq!(items[0].media_type, "movie");
     }
 }
