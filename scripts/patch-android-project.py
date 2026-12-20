@@ -162,6 +162,18 @@ def main() -> None:
     DST_LAYOUT.write_text(SRC_LAYOUT.read_text(encoding="utf-8"), encoding="utf-8")
     print(f"Installed layout: {DST_LAYOUT}")
 
+    src_drawable_dir = ROOT / "android-native/res/drawable"
+    dst_drawable_dir = ROOT / "src-tauri/gen/android/app/src/main/res/drawable"
+    if src_drawable_dir.exists():
+        dst_drawable_dir.mkdir(parents=True, exist_ok=True)
+        count = 0
+        for xml_file in sorted(src_drawable_dir.glob("*.xml")):
+            (dst_drawable_dir / xml_file.name).write_text(
+                xml_file.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            count += 1
+        print(f"Installed {count} drawable resource(s) into {dst_drawable_dir}")
+
 
 if __name__ == "__main__":
     main()

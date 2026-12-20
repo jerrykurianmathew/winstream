@@ -6,12 +6,17 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.GestureDetector
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -33,9 +38,11 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 data class NativeSubtitle(
   val url: String,
@@ -52,6 +59,14 @@ data class NativeSource(
   val subtitles: List<NativeSubtitle>,
 )
 
+data class NativeEpisode(
+  val episodeKey: String,
+  val title: String,
+  val completed: Boolean,
+  val positionSecs: Double,
+  val durationSecs: Double,
+)
+
 @OptIn(UnstableApi::class)
 class PlayerActivity : AppCompatActivity() {
 
@@ -66,31 +81,69 @@ class PlayerActivity : AppCompatActivity() {
     private const val DEFAULT_USER_AGENT =
       "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+    private const val HUD_AUTO_HIDE_MS = 3200L
+    private const val SEEK_INCREMENT_MS = 10_000L
     private val SPEED_OPTIONS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+    private val RESIZE_MODES = listOf(
+      AspectRatioFrameLayout.RESIZE_MODE_FIT to "Fit",
+      AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom",
+      AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill",
+    )
   }
 
   private lateinit var playerView: PlayerView
-  private lateinit var topHud: LinearLayout
+  private lateinit var touchOverlay: View
+  private lateinit var hudContainer: FrameLayout
+  private lateinit var centerControls: LinearLayout
   private lateinit var txtTitle: TextView
+  private lateinit var txtEpBadge: TextView
   private lateinit var txtSubtitle: TextView
+  private lateinit var txtSourcePill: TextView
+  private lateinit var txtSpeedPill: TextView
+  private lateinit var txtTime: TextView
+  private lateinit var txtNextEpisode: TextView
+  private lateinit var txtOsd: TextView
   private lateinit var txtStatusBanner: TextView
+  private lateinit var seekBar: SeekBar
   private lateinit var loadingSpinner: ProgressBar
   private lateinit var errorCard: LinearLayout
   private lateinit var txtErrorMsg: TextView
-  private lateinit var btnBack: Button
-  private lateinit var btnSources: Button
-  private lateinit var btnTracks: Button
-  private lateinit var btnSpeed: Button
-  private lateinit var btnNextEpisode: Button
+
+  private lateinit var btnBack: ImageButton
+  private lateinit var btnSources: LinearLayout
+  private lateinit var btnTracks: LinearLayout
+  private lateinit var btnSpeed: LinearLayout
+  private lateinit var btnResize: ImageButton
+  private lateinit var btnLock: ImageButton
+  private lateinit var btnUnlock: LinearLayout
+  private lateinit var btnCenterRew: ImageButton
+  private lateinit var btnCenterPlayPause: ImageButton
+  private lateinit var btnCenterFwd: ImageButton
+  private lateinit var btnBottomPlayPause: ImageButton
+  private lateinit var btnBottomRew: ImageButton
+  private lateinit var btnBottomFwd: ImageButton
+  private lateinit var btnEpisodes: LinearLayout
+  private lateinit var btnNextEpisode: LinearLayout
+  private lateinit var btnBottomExternal: ImageButton
   private lateinit var btnRetry: Button
   private lateinit var btnErrorSources: Button
   private lateinit var btnExternalPlayer: Button
 
   private var player: ExoPlayer? = null
   private var trackSelector: DefaultTrackSelector? = null
+  private lateinit var gestureDetector: GestureDetector
 
   private val handler = Handler(Looper.getMainLooper())
+  private var hideHudRunnable: Runnable? = null
+  private var hideOsdRunnable: Runnable? = null
   private var hideStatusRunnable: Runnable? = null
+
+  private val progressTickRunnable = object : Runnable {
+    override fun run() {
+      updateProgressUi()
+      handler.postDelayed(this, 500L)
+    }
+  }
 
   private var mediaTitle: String = "WinStream"
   private var episodeKey: String = ""
@@ -100,15 +153,21 @@ class PlayerActivity : AppCompatActivity() {
   private var scrobbleThreshold: Double = 85.0
   private var hasNextEpisode: Boolean = false
   private var nextEpisodeKey: String? = null
-  private var nextEpisodeLabel: String = "Next Ep"
+  private var nextEpisodeLabel: String = "Next"
   private var preferredAudioLang: String = "en"
   private var preferredSubtitleLang: String = "en"
   private var audioPreference: String = "sub"
 
   private val sources = mutableListOf<NativeSource>()
+  private val episodes = mutableListOf<NativeEpisode>()
   private var currentSourceIndex: Int = 0
   private val failedSourceIndices = mutableSetOf<Int>()
   private var currentSpeed: Float = 1.0f
+  private var currentResizeIdx: Int = 0
+  private var isHudVisible: Boolean = true
+  private var isScreenLocked: Boolean = false
+  private var isScrubbing: Boolean = false
+  private var isDialogOpen: Boolean = false
   private var hasAppliedInitialSeek: Boolean = false
   private var didFinishWithResult: Boolean = false
   private var lastKnownPosSecs: Double = 0.0
@@ -129,12 +188,18 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     setupHeaderAndButtons()
+    setupGestures()
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
+        if (isScreenLocked) {
+          showOsd("Screen locked")
+          return
+        }
         finishWithProgress(null)
       }
     })
 
+    handler.post(progressTickRunnable)
     loadSource(currentSourceIndex, resumeOverrideSecs = resumeSecs, clearFailures = false)
   }
 
@@ -150,6 +215,9 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
+    handler.removeCallbacks(progressTickRunnable)
+    hideHudRunnable?.let { handler.removeCallbacks(it) }
+    hideOsdRunnable?.let { handler.removeCallbacks(it) }
     hideStatusRunnable?.let { handler.removeCallbacks(it) }
     releasePlayer()
     super.onDestroy()
@@ -159,16 +227,34 @@ class PlayerActivity : AppCompatActivity() {
     if (event.action == KeyEvent.ACTION_DOWN) {
       when (event.keyCode) {
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-          player?.let { if (it.isPlaying) it.pause() else it.play() }
+          togglePlayPause()
           return true
         }
         KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-          player?.seekForward()
+          seekRelativeMs(SEEK_INCREMENT_MS)
           return true
         }
         KeyEvent.KEYCODE_MEDIA_REWIND -> {
-          player?.seekBack()
+          seekRelativeMs(-SEEK_INCREMENT_MS)
           return true
+        }
+        KeyEvent.KEYCODE_DPAD_LEFT -> {
+          if (!isHudVisible && !isScreenLocked) {
+            seekRelativeMs(-SEEK_INCREMENT_MS)
+            return true
+          }
+        }
+        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+          if (!isHudVisible && !isScreenLocked) {
+            seekRelativeMs(SEEK_INCREMENT_MS)
+            return true
+          }
+        }
+        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+          if (!isHudVisible && !isScreenLocked) {
+            setHudVisible(true)
+            return true
+          }
         }
       }
     }
@@ -184,18 +270,39 @@ class PlayerActivity : AppCompatActivity() {
 
   private fun bindViews() {
     playerView = findViewById(R.id.player_view)
-    topHud = findViewById(R.id.top_hud)
+    touchOverlay = findViewById(R.id.touch_overlay)
+    hudContainer = findViewById(R.id.hud_container)
+    centerControls = findViewById(R.id.center_controls)
     txtTitle = findViewById(R.id.txt_title)
+    txtEpBadge = findViewById(R.id.txt_ep_badge)
     txtSubtitle = findViewById(R.id.txt_subtitle)
+    txtSourcePill = findViewById(R.id.txt_source_pill)
+    txtSpeedPill = findViewById(R.id.txt_speed_pill)
+    txtTime = findViewById(R.id.txt_time)
+    txtNextEpisode = findViewById(R.id.txt_next_episode)
+    txtOsd = findViewById(R.id.txt_osd)
     txtStatusBanner = findViewById(R.id.txt_status_banner)
+    seekBar = findViewById(R.id.seek_bar)
     loadingSpinner = findViewById(R.id.loading_spinner)
     errorCard = findViewById(R.id.error_card)
     txtErrorMsg = findViewById(R.id.txt_error_msg)
+
     btnBack = findViewById(R.id.btn_back)
     btnSources = findViewById(R.id.btn_sources)
     btnTracks = findViewById(R.id.btn_tracks)
     btnSpeed = findViewById(R.id.btn_speed)
+    btnResize = findViewById(R.id.btn_resize)
+    btnLock = findViewById(R.id.btn_lock)
+    btnUnlock = findViewById(R.id.btn_unlock)
+    btnCenterRew = findViewById(R.id.btn_center_rew)
+    btnCenterPlayPause = findViewById(R.id.btn_center_play_pause)
+    btnCenterFwd = findViewById(R.id.btn_center_fwd)
+    btnBottomPlayPause = findViewById(R.id.btn_bottom_play_pause)
+    btnBottomRew = findViewById(R.id.btn_bottom_rew)
+    btnBottomFwd = findViewById(R.id.btn_bottom_fwd)
+    btnEpisodes = findViewById(R.id.btn_episodes)
     btnNextEpisode = findViewById(R.id.btn_next_episode)
+    btnBottomExternal = findViewById(R.id.btn_bottom_external)
     btnRetry = findViewById(R.id.btn_retry)
     btnErrorSources = findViewById(R.id.btn_error_sources)
     btnExternalPlayer = findViewById(R.id.btn_external_player)
@@ -214,7 +321,7 @@ class PlayerActivity : AppCompatActivity() {
       scrobbleThreshold = root.optDouble("scrobbleThreshold", 85.0).coerceIn(50.0, 99.0)
       hasNextEpisode = root.optBoolean("hasNextEpisode", false)
       nextEpisodeKey = root.optString("nextEpisodeKey", "").takeIf { it.isNotBlank() }
-      nextEpisodeLabel = root.optString("nextEpisodeLabel", "Next Ep").ifBlank { "Next Ep" }
+      nextEpisodeLabel = root.optString("nextEpisodeLabel", "Next").ifBlank { "Next" }
       preferredAudioLang = root.optString("preferredAudioLang", "en").ifBlank { "en" }
       preferredSubtitleLang = root.optString("preferredSubtitleLang", "en").ifBlank { "en" }
       audioPreference = root.optString("audioPreference", "sub").ifBlank { "sub" }
@@ -262,6 +369,24 @@ class PlayerActivity : AppCompatActivity() {
           )
         )
       }
+
+      val epArr = root.optJSONArray("episodes") ?: JSONArray()
+      episodes.clear()
+      for (i in 0 until epArr.length()) {
+        val eObj = epArr.optJSONObject(i) ?: continue
+        val key = eObj.optString("episodeKey", "").trim()
+        if (key.isBlank()) continue
+        episodes.add(
+          NativeEpisode(
+            episodeKey = key,
+            title = eObj.optString("title", key).ifBlank { key },
+            completed = eObj.optBoolean("completed", false),
+            positionSecs = eObj.optDouble("positionSecs", 0.0).coerceAtLeast(0.0),
+            durationSecs = eObj.optDouble("durationSecs", 0.0).coerceAtLeast(0.0),
+          )
+        )
+      }
+
       if (sources.isEmpty()) return false
       currentSourceIndex = root.optInt("selectedSourceIndex", 0).coerceIn(0, sources.lastIndex)
       true
@@ -271,14 +396,22 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun setupHeaderAndButtons() {
-    txtTitle.text = if (episodeKey.isNotBlank()) "$mediaTitle · $episodeKey" else mediaTitle
+    txtTitle.text = mediaTitle
+    if (episodeKey.isNotBlank()) {
+      txtEpBadge.text = episodeKey
+      txtEpBadge.visibility = View.VISIBLE
+    } else {
+      txtEpBadge.visibility = View.GONE
+    }
     updateSubtitleText()
 
     btnSources.visibility = if (sources.size > 1) View.VISIBLE else View.GONE
     btnErrorSources.visibility = if (sources.size > 1) View.VISIBLE else View.GONE
+    btnEpisodes.visibility = if (episodes.size > 1) View.VISIBLE else View.GONE
+
     if (hasNextEpisode && !nextEpisodeKey.isNullOrBlank()) {
       btnNextEpisode.visibility = View.VISIBLE
-      btnNextEpisode.text = nextEpisodeLabel
+      txtNextEpisode.text = nextEpisodeLabel
     } else {
       btnNextEpisode.visibility = View.GONE
     }
@@ -288,18 +421,220 @@ class PlayerActivity : AppCompatActivity() {
     btnErrorSources.setOnClickListener { showSourcePickerDialog() }
     btnTracks.setOnClickListener { showTracksDialog() }
     btnSpeed.setOnClickListener { showSpeedDialog() }
+    btnResize.setOnClickListener { cycleResizeMode() }
+    btnLock.setOnClickListener { setScreenLocked(true) }
+    btnUnlock.setOnClickListener { setScreenLocked(false) }
+    btnEpisodes.setOnClickListener { showEpisodesDialog() }
     btnNextEpisode.setOnClickListener { finishWithProgress(nextEpisodeKey) }
+    btnBottomExternal.setOnClickListener { openCurrentInExternalPlayer() }
+    btnExternalPlayer.setOnClickListener { openCurrentInExternalPlayer() }
+
+    val toggleAction = View.OnClickListener { togglePlayPause() }
+    val rewAction = View.OnClickListener { seekRelativeMs(-SEEK_INCREMENT_MS) }
+    val fwdAction = View.OnClickListener { seekRelativeMs(SEEK_INCREMENT_MS) }
+
+    btnCenterPlayPause.setOnClickListener(toggleAction)
+    btnBottomPlayPause.setOnClickListener(toggleAction)
+    btnCenterRew.setOnClickListener(rewAction)
+    btnBottomRew.setOnClickListener(rewAction)
+    btnCenterFwd.setOnClickListener(fwdAction)
+    btnBottomFwd.setOnClickListener(fwdAction)
+
     btnRetry.setOnClickListener {
       failedSourceIndices.remove(currentSourceIndex)
       loadSource(currentSourceIndex, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false)
     }
-    btnExternalPlayer.setOnClickListener { openCurrentInExternalPlayer() }
 
-    playerView.setControllerVisibilityListener(
-      PlayerView.ControllerVisibilityListener { visibility ->
-        topHud.visibility = visibility
+    seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+      override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+        if (!fromUser) return
+        val durMs = player?.duration ?: C.TIME_UNSET
+        if (durMs != C.TIME_UNSET && durMs > 0L) {
+          val targetMs = (durMs * progress.toLong()) / 1000L
+          txtTime.text = "${formatDuration(targetMs)} / ${formatDuration(durMs)}"
+        }
       }
-    )
+
+      override fun onStartTrackingTouch(bar: SeekBar?) {
+        isScrubbing = true
+        cancelHudAutoHide()
+      }
+
+      override fun onStopTrackingTouch(bar: SeekBar?) {
+        isScrubbing = false
+        val exo = player
+        val durMs = exo?.duration ?: C.TIME_UNSET
+        if (exo != null && bar != null && durMs != C.TIME_UNSET && durMs > 0L) {
+          val targetMs = (durMs * bar.progress.toLong()) / 1000L
+          exo.seekTo(targetMs)
+          lastKnownPosSecs = targetMs / 1000.0
+        }
+        scheduleHudAutoHide()
+      }
+    })
+  }
+
+  private fun setupGestures() {
+    gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+      override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+        if (isScreenLocked) {
+          val nowVisible = btnUnlock.visibility == View.VISIBLE
+          btnUnlock.visibility = if (nowVisible) View.GONE else View.VISIBLE
+          return true
+        }
+        setHudVisible(!isHudVisible)
+        return true
+      }
+
+      override fun onDoubleTap(e: MotionEvent): Boolean {
+        if (isScreenLocked) {
+          showOsd("Screen locked")
+          return true
+        }
+        val width = touchOverlay.width.coerceAtLeast(1)
+        if (e.x < width * 0.45f) {
+          seekRelativeMs(-SEEK_INCREMENT_MS)
+        } else if (e.x > width * 0.55f) {
+          seekRelativeMs(SEEK_INCREMENT_MS)
+        } else {
+          togglePlayPause()
+        }
+        return true
+      }
+    })
+
+    touchOverlay.setOnTouchListener { _, event ->
+      gestureDetector.onTouchEvent(event)
+      true
+    }
+  }
+
+  private fun setScreenLocked(locked: Boolean) {
+    isScreenLocked = locked
+    if (locked) {
+      setHudVisible(false, animate = true)
+      btnUnlock.visibility = View.VISIBLE
+      showOsd("Controls Locked")
+    } else {
+      btnUnlock.visibility = View.GONE
+      setHudVisible(true, animate = true)
+      showOsd("Unlocked")
+    }
+  }
+
+  private fun setHudVisible(visible: Boolean, animate: Boolean = true) {
+    isHudVisible = visible
+    cancelHudAutoHide()
+    if (visible && !isScreenLocked) {
+      hudContainer.visibility = View.VISIBLE
+      if (animate) {
+        hudContainer.animate().alpha(1f).setDuration(160L).start()
+      } else {
+        hudContainer.alpha = 1f
+      }
+      scheduleHudAutoHide()
+    } else {
+      if (animate) {
+        hudContainer.animate().alpha(0f).setDuration(180L).withEndAction {
+          if (!isHudVisible || isScreenLocked) {
+            hudContainer.visibility = View.GONE
+          }
+        }.start()
+      } else {
+        hudContainer.alpha = 0f
+        hudContainer.visibility = View.GONE
+      }
+    }
+  }
+
+  private fun cancelHudAutoHide() {
+    hideHudRunnable?.let { handler.removeCallbacks(it) }
+    hideHudRunnable = null
+  }
+
+  private fun scheduleHudAutoHide() {
+    cancelHudAutoHide()
+    if (isScrubbing || isDialogOpen || errorCard.visibility == View.VISIBLE) return
+    val isPlaying = player?.isPlaying == true
+    if (!isPlaying) return
+    val runnable = Runnable {
+      if (!isScrubbing && !isDialogOpen && errorCard.visibility != View.VISIBLE && player?.isPlaying == true) {
+        setHudVisible(false, animate = true)
+      }
+    }
+    hideHudRunnable = runnable
+    handler.postDelayed(runnable, HUD_AUTO_HIDE_MS)
+  }
+
+  private fun togglePlayPause() {
+    val exo = player ?: return
+    if (exo.isPlaying) {
+      exo.pause()
+      showOsd("Paused")
+      setHudVisible(true)
+    } else {
+      exo.play()
+      showOsd("Playing")
+      scheduleHudAutoHide()
+    }
+    updatePlayPauseIcons(exo.isPlaying)
+  }
+
+  private fun seekRelativeMs(deltaMs: Long) {
+    val exo = player ?: return
+    val durMs = exo.duration
+    val rawTarget = exo.currentPosition + deltaMs
+    val clamped = if (durMs != C.TIME_UNSET && durMs > 0L) {
+      rawTarget.coerceIn(0L, durMs)
+    } else {
+      rawTarget.coerceAtLeast(0L)
+    }
+    exo.seekTo(clamped)
+    lastKnownPosSecs = clamped / 1000.0
+    updateProgressUi()
+    showOsd(if (deltaMs < 0) "-10s" else "+10s")
+    if (isHudVisible) scheduleHudAutoHide()
+  }
+
+  private fun cycleResizeMode() {
+    currentResizeIdx = (currentResizeIdx + 1) % RESIZE_MODES.size
+    val (mode, label) = RESIZE_MODES[currentResizeIdx]
+    playerView.resizeMode = mode
+    showOsd("Aspect: $label")
+    scheduleHudAutoHide()
+  }
+
+  private fun updatePlayPauseIcons(isPlaying: Boolean) {
+    val iconRes = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play
+    btnCenterPlayPause.setImageResource(iconRes)
+    btnBottomPlayPause.setImageResource(iconRes)
+  }
+
+  private fun updateProgressUi() {
+    val exo = player ?: return
+    if (isScrubbing) return
+    val posMs = exo.currentPosition.coerceAtLeast(0L)
+    val durMs = exo.duration
+    if (durMs != C.TIME_UNSET && durMs > 0L) {
+      seekBar.progress = ((posMs * 1000L) / durMs).toInt().coerceIn(0, 1000)
+      val bufMs = exo.bufferedPosition.coerceAtLeast(0L)
+      seekBar.secondaryProgress = ((bufMs * 1000L) / durMs).toInt().coerceIn(0, 1000)
+      txtTime.text = "${formatDuration(posMs)} / ${formatDuration(durMs)}"
+    } else {
+      txtTime.text = formatDuration(posMs)
+    }
+  }
+
+  private fun formatDuration(ms: Long): String {
+    val totalSecs = (ms / 1000L).coerceAtLeast(0L)
+    val hrs = totalSecs / 3600L
+    val mins = (totalSecs % 3600L) / 60L
+    val secs = totalSecs % 60L
+    return if (hrs > 0L) {
+      String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+    } else {
+      String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
   }
 
   private fun updateSubtitleText() {
@@ -308,14 +643,41 @@ class PlayerActivity : AppCompatActivity() {
     if (episodeTitle.isNotBlank()) parts.add(episodeTitle)
     if (pluginName.isNotBlank()) parts.add(pluginName)
     if (src != null) {
-      if (src.quality.isNotBlank()) parts.add(src.quality)
-      if (sources.size > 1) parts.add("${currentSourceIndex + 1}/${sources.size}")
+      if (src.quality.isNotBlank()) {
+        txtSourcePill.text = src.quality
+      } else {
+        txtSourcePill.text = if (sources.size > 1) "${currentSourceIndex + 1}/${sources.size}" else "Source"
+      }
+      if (sources.size > 1) parts.add("Source ${currentSourceIndex + 1}/${sources.size}")
     }
     txtSubtitle.text = parts.joinToString(" · ")
   }
 
+  private fun showOsd(message: String) {
+    txtOsd.text = message
+    txtOsd.visibility = View.VISIBLE
+    txtOsd.alpha = 1f
+    hideOsdRunnable?.let { handler.removeCallbacks(it) }
+    val runnable = Runnable {
+      txtOsd.animate().alpha(0f).setDuration(180L).withEndAction {
+        txtOsd.visibility = View.GONE
+      }.start()
+    }
+    hideOsdRunnable = runnable
+    handler.postDelayed(runnable, 850L)
+  }
+
+  private fun showStatusBanner(message: String) {
+    txtStatusBanner.text = message
+    txtStatusBanner.visibility = View.VISIBLE
+    hideStatusRunnable?.let { handler.removeCallbacks(it) }
+    val runnable = Runnable { txtStatusBanner.visibility = View.GONE }
+    hideStatusRunnable = runnable
+    handler.postDelayed(runnable, 2800L)
+  }
+
   private fun inferMimeType(src: NativeSource): String? {
-    val lower = src.url.lowercase()
+    val lower = src.url.lowercase(Locale.US)
     return when {
       src.streamType.equals("hls", ignoreCase = true) || lower.contains(".m3u8") ->
         MimeTypes.APPLICATION_M3U8
@@ -336,6 +698,7 @@ class PlayerActivity : AppCompatActivity() {
     updateSubtitleText()
     errorCard.visibility = View.GONE
     loadingSpinner.visibility = View.VISIBLE
+    centerControls.visibility = View.INVISIBLE
 
     releasePlayer()
 
@@ -364,7 +727,7 @@ class PlayerActivity : AppCompatActivity() {
     val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
     val subtitleConfigs = src.subtitles.mapIndexed { idx, sub ->
-      val lower = sub.url.lowercase()
+      val lower = sub.url.lowercase(Locale.US)
       val mime = if (lower.contains(".srt")) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT
       val builder = MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
         .setMimeType(mime)
@@ -386,8 +749,8 @@ class PlayerActivity : AppCompatActivity() {
     val exo = ExoPlayer.Builder(this)
       .setMediaSourceFactory(mediaSourceFactory)
       .setTrackSelector(selector)
-      .setSeekBackIncrementMs(10_000L)
-      .setSeekForwardIncrementMs(10_000L)
+      .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
+      .setSeekForwardIncrementMs(SEEK_INCREMENT_MS)
       .build()
 
     player = exo
@@ -399,9 +762,11 @@ class PlayerActivity : AppCompatActivity() {
         when (state) {
           Player.STATE_BUFFERING -> {
             loadingSpinner.visibility = View.VISIBLE
+            centerControls.visibility = View.INVISIBLE
           }
           Player.STATE_READY -> {
             loadingSpinner.visibility = View.GONE
+            centerControls.visibility = View.VISIBLE
             errorCard.visibility = View.GONE
             if (!hasAppliedInitialSeek && resumeOverrideSecs >= 10.0 && exo.duration > 0L) {
               val targetMs = (resumeOverrideSecs * 1000.0).toLong()
@@ -411,10 +776,14 @@ class PlayerActivity : AppCompatActivity() {
               }
               hasAppliedInitialSeek = true
             }
+            updateProgressUi()
+            updatePlayPauseIcons(exo.isPlaying)
             snapshotProgress()
+            scheduleHudAutoHide()
           }
           Player.STATE_ENDED -> {
             loadingSpinner.visibility = View.GONE
+            centerControls.visibility = View.VISIBLE
             playbackEnded = true
             snapshotProgress()
             if (hasNextEpisode && !nextEpisodeKey.isNullOrBlank()) {
@@ -428,15 +797,21 @@ class PlayerActivity : AppCompatActivity() {
       }
 
       override fun onIsPlayingChanged(isPlaying: Boolean) {
+        updatePlayPauseIcons(isPlaying)
         if (isPlaying) {
           loadingSpinner.visibility = View.GONE
+          centerControls.visibility = View.VISIBLE
           errorCard.visibility = View.GONE
+          scheduleHudAutoHide()
+        } else {
+          cancelHudAutoHide()
         }
         snapshotProgress()
       }
 
       override fun onPlayerError(error: PlaybackException) {
         loadingSpinner.visibility = View.GONE
+        centerControls.visibility = View.INVISIBLE
         failedSourceIndices.add(currentSourceIndex)
         val nextIndex = sources.indices.firstOrNull { !failedSourceIndices.contains(it) }
         if (nextIndex != null) {
@@ -448,7 +823,7 @@ class PlayerActivity : AppCompatActivity() {
         val detail = error.cause?.message ?: error.message ?: "Unable to play stream"
         txtErrorMsg.text = "$codeName: $detail"
         errorCard.visibility = View.VISIBLE
-        topHud.visibility = View.VISIBLE
+        setHudVisible(true)
       }
     })
 
@@ -457,13 +832,15 @@ class PlayerActivity : AppCompatActivity() {
     exo.playWhenReady = true
   }
 
-  private fun showStatusBanner(message: String) {
-    txtStatusBanner.text = message
-    txtStatusBanner.visibility = View.VISIBLE
-    hideStatusRunnable?.let { handler.removeCallbacks(it) }
-    val runnable = Runnable { txtStatusBanner.visibility = View.GONE }
-    hideStatusRunnable = runnable
-    handler.postDelayed(runnable, 2800L)
+  private fun showDialogWithHudHold(builder: AlertDialog.Builder) {
+    isDialogOpen = true
+    cancelHudAutoHide()
+    val dialog = builder.create()
+    dialog.setOnDismissListener {
+      isDialogOpen = false
+      scheduleHudAutoHide()
+    }
+    dialog.show()
   }
 
   private fun showSourcePickerDialog() {
@@ -475,18 +852,51 @@ class PlayerActivity : AppCompatActivity() {
       "$mark$shortLabel$qual"
     }.toTypedArray()
 
-    AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
-      .setTitle("Select Source")
-      .setSingleChoiceItems(items, currentSourceIndex) { dialog, which ->
-        dialog.dismiss()
-        if (which != currentSourceIndex) {
-          snapshotProgress()
-          failedSourceIndices.remove(which)
-          loadSource(which, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false)
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Select Source")
+        .setSingleChoiceItems(items, currentSourceIndex) { dialog, which ->
+          dialog.dismiss()
+          if (which != currentSourceIndex) {
+            snapshotProgress()
+            failedSourceIndices.remove(which)
+            loadSource(which, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false)
+          }
         }
+        .setNegativeButton("Cancel", null)
+    )
+  }
+
+  private fun showEpisodesDialog() {
+    if (episodes.isEmpty()) return
+    val currentIdx = episodes.indexOfFirst { it.episodeKey == episodeKey }.coerceAtLeast(0)
+    val labels = episodes.map { ep ->
+      val prefix = when {
+        ep.episodeKey == episodeKey -> "▶ "
+        ep.completed -> "✓ "
+        else -> ""
       }
-      .setNegativeButton("Cancel", null)
-      .show()
+      val pct = if (!ep.completed && ep.durationSecs > 0.0) {
+        val p = ((ep.positionSecs / ep.durationSecs) * 100.0).toInt().coerceIn(0, 99)
+        if (p >= 2) " ($p%)" else ""
+      } else {
+        ""
+      }
+      "$prefix${ep.episodeKey} · ${ep.title}$pct"
+    }.toTypedArray()
+
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Episodes")
+        .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+          dialog.dismiss()
+          val picked = episodes.getOrNull(which) ?: return@setSingleChoiceItems
+          if (picked.episodeKey != episodeKey) {
+            finishWithProgress(picked.episodeKey)
+          }
+        }
+        .setNegativeButton("Close", null)
+    )
   }
 
   private fun showSpeedDialog() {
@@ -495,31 +905,35 @@ class PlayerActivity : AppCompatActivity() {
     }.toTypedArray()
     val checked = SPEED_OPTIONS.indexOfFirst { it == currentSpeed }.coerceAtLeast(2)
 
-    AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
-      .setTitle("Playback Speed")
-      .setSingleChoiceItems(labels, checked) { dialog, which ->
-        currentSpeed = SPEED_OPTIONS[which]
-        player?.setPlaybackSpeed(currentSpeed)
-        btnSpeed.text = if (currentSpeed == 1.0f) "1x" else "${currentSpeed}x"
-        dialog.dismiss()
-      }
-      .setNegativeButton("Cancel", null)
-      .show()
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Playback Speed")
+        .setSingleChoiceItems(labels, checked) { dialog, which ->
+          currentSpeed = SPEED_OPTIONS[which]
+          player?.setPlaybackSpeed(currentSpeed)
+          val text = if (currentSpeed == 1.0f) "1x" else "${currentSpeed}x"
+          txtSpeedPill.text = text
+          showOsd("Speed: $text")
+          dialog.dismiss()
+        }
+        .setNegativeButton("Cancel", null)
+    )
   }
 
   private fun showTracksDialog() {
     val options = arrayOf("Audio Track", "Subtitles", "Video Quality")
-    AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
-      .setTitle("Tracks & Quality")
-      .setItems(options) { _, which ->
-        when (which) {
-          0 -> showTrackTypeDialog(C.TRACK_TYPE_AUDIO, "Audio Track", allowDisable = false)
-          1 -> showTrackTypeDialog(C.TRACK_TYPE_TEXT, "Subtitles", allowDisable = true)
-          2 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Tracks & Quality")
+        .setItems(options) { _, which ->
+          when (which) {
+            0 -> showTrackTypeDialog(C.TRACK_TYPE_AUDIO, "Audio Track", allowDisable = false)
+            1 -> showTrackTypeDialog(C.TRACK_TYPE_TEXT, "Subtitles", allowDisable = true)
+            2 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
+          }
         }
-      }
-      .setNegativeButton("Close", null)
-      .show()
+        .setNegativeButton("Close", null)
+    )
   }
 
   private data class TrackChoice(
@@ -580,28 +994,26 @@ class PlayerActivity : AppCompatActivity() {
     val labels = choices.map { it.label }.toTypedArray()
     val checked = choices.indexOfFirst { it.isSelected }.coerceAtLeast(0)
 
-    AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
-      .setTitle(title)
-      .setSingleChoiceItems(labels, checked) { dialog, which ->
-        val picked = choices[which]
-        val builder = selector.buildUponParameters().clearOverridesOfType(trackType)
-        when {
-          picked.isDisable -> {
-            builder.setTrackTypeDisabled(trackType, true)
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle(title)
+        .setSingleChoiceItems(labels, checked) { dialog, which ->
+          val picked = choices[which]
+          val builder = selector.buildUponParameters().clearOverridesOfType(trackType)
+          when {
+            picked.isDisable -> builder.setTrackTypeDisabled(trackType, true)
+            picked.group == null -> builder.setTrackTypeDisabled(trackType, false)
+            else -> {
+              builder.setTrackTypeDisabled(trackType, false)
+              builder.addOverride(TrackSelectionOverride(picked.group.mediaTrackGroup, picked.trackIndex))
+            }
           }
-          picked.group == null -> {
-            builder.setTrackTypeDisabled(trackType, false)
-          }
-          else -> {
-            builder.setTrackTypeDisabled(trackType, false)
-            builder.addOverride(TrackSelectionOverride(picked.group.mediaTrackGroup, picked.trackIndex))
-          }
+          selector.setParameters(builder.build())
+          showOsd("$title: ${picked.label}")
+          dialog.dismiss()
         }
-        selector.setParameters(builder.build())
-        dialog.dismiss()
-      }
-      .setNegativeButton("Cancel", null)
-      .show()
+        .setNegativeButton("Cancel", null)
+    )
   }
 
   private fun openCurrentInExternalPlayer() {

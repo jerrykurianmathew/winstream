@@ -649,6 +649,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             preferredSubtitleLang: settings.preferredSubtitleLang,
             audioPreference: settings.audioPreference,
             sources: payloadSources,
+            episodes: episodes.map((ep) => ({
+              episodeKey: ep.episodeKey,
+              title: ep.title,
+              completed: ep.completed,
+              positionSecs: ep.positionSecs,
+              durationSecs: ep.durationSecs,
+            })),
           });
 
           if (result.error) {
@@ -674,20 +681,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
               window.setTimeout(() => void refreshAll(), 60);
             });
 
-          if (result.nextEpisodeKey && nextEp && result.nextEpisodeKey === nextEp.episodeKey) {
+          const requestedEp = result.nextEpisodeKey
+            ? episodes.find((e) => e.episodeKey === result.nextEpisodeKey)
+            : undefined;
+          if (requestedEp) {
             setLaunchingPlayback({
               title: request.title,
-              subtitle: `${nextEp.episodeKey} · ${nextEp.title}`,
-              stage: "Resolving next episode...",
+              subtitle: `${requestedEp.episodeKey} · ${requestedEp.title}`,
+              stage: "Resolving episode...",
             });
             try {
-              let nextSources = nextEp.sources;
+              let nextSources = requestedEp.sources;
               if (nextSources.length === 0) {
                 const resolved = await resolveMediaStreams(
                   request.pluginId,
                   request.itemId,
                   request.category,
-                  nextEp.stremioVideoId,
+                  requestedEp.stremioVideoId,
                   options?.stremioType
                 );
                 nextSources = resolved.sources;
@@ -702,18 +712,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
                 await playStreamRequest(
                   {
                     ...request,
-                    episodeKey: nextEp.episodeKey,
-                    episodeTitle: nextEp.title,
-                    seasonNumber: nextEp.seasonNumber,
-                    episodeNumber: nextEp.episodeNumber,
+                    episodeKey: requestedEp.episodeKey,
+                    episodeTitle: requestedEp.title,
+                    seasonNumber: requestedEp.seasonNumber,
+                    episodeNumber: requestedEp.episodeNumber,
                     streamUrl: firstSrc.url,
                     streamType: firstSrc.streamType,
                     quality: firstSrc.quality,
                     headers: firstSrc.headers,
                     subtitles: firstSrc.subtitles,
                     resumeSecs:
-                      !nextEp.completed && nextEp.positionSecs >= 10
-                        ? nextEp.positionSecs
+                      !requestedEp.completed && requestedEp.positionSecs >= 10
+                        ? requestedEp.positionSecs
                         : undefined,
                   },
                   {
@@ -723,10 +733,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
                   }
                 );
               } else {
-                pushToast("info", "No streams found for next episode", nextEp.episodeKey);
+                pushToast("info", "No streams found for episode", requestedEp.episodeKey);
               }
             } catch (err) {
-              pushToast("error", "Failed to load next episode", parseIpcError(err).message);
+              pushToast("error", "Failed to load episode", parseIpcError(err).message);
             } finally {
               setLaunchingPlayback(null);
             }

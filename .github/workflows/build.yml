@@ -254,6 +254,18 @@ jobs:
           dst_layout.parent.mkdir(parents=True, exist_ok=True)
           dst_layout.write_text(src_layout.read_text(encoding="utf-8"), encoding="utf-8")
           print(f"Installed layout: {dst_layout}")
+
+          src_drawable_dir = Path("android-native/res/drawable")
+          dst_drawable_dir = Path("src-tauri/gen/android/app/src/main/res/drawable")
+          if src_drawable_dir.exists():
+              dst_drawable_dir.mkdir(parents=True, exist_ok=True)
+              drawable_count = 0
+              for xml_file in sorted(src_drawable_dir.glob("*.xml")):
+                  (dst_drawable_dir / xml_file.name).write_text(
+                      xml_file.read_text(encoding="utf-8"), encoding="utf-8"
+                  )
+                  drawable_count += 1
+              print(f"Installed {drawable_count} drawable resource(s) into {dst_drawable_dir}")
           PY
 
       - name: Build Android ARM64 APK

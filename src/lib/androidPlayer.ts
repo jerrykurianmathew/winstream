@@ -15,6 +15,14 @@ export interface AndroidSourcePayload {
   subtitles?: AndroidSubtitlePayload[];
 }
 
+export interface AndroidEpisodePayload {
+  episodeKey: string;
+  title: string;
+  completed: boolean;
+  positionSecs: number;
+  durationSecs: number;
+}
+
 export interface AndroidPlayerPayload {
   title: string;
   episodeKey?: string;
@@ -30,6 +38,7 @@ export interface AndroidPlayerPayload {
   preferredSubtitleLang: string;
   audioPreference: "sub" | "dub";
   sources: AndroidSourcePayload[];
+  episodes?: AndroidEpisodePayload[];
 }
 
 export interface AndroidPlayerResult {
