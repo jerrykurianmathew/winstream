@@ -1639,7 +1639,38 @@ mod tests {
         let raw = serde_json::to_string_pretty(&cfg).unwrap();
         let parsed: ProvidersConfigFile = serde_json::from_str(&raw).unwrap();
         validate_providers_config(&parsed).unwrap();
-        assert_eq!(parsed.providers.len(), 2);
+        assert!(!parsed.providers.is_empty());
+    }
+
+    #[test]
+    fn parses_bundled_providers_json_only_when_valid() {
+        use crate::providers::config::parse_bundled_providers_config;
+
+        assert!(parse_bundled_providers_config("").is_none());
+        assert!(parse_bundled_providers_config("   ").is_none());
+        assert!(parse_bundled_providers_config("{invalid json").is_none());
+        assert!(parse_bundled_providers_config(r#"{"version":1,"providers":[]}"#).is_none());
+
+        let valid = r#"{
+            "version": 1,
+            "providers": [
+                {
+                    "id": "bundled-test",
+                    "name": "Bundled Test",
+                    "enabled": true,
+                    "kind": "json_rest",
+                    "hosts": ["https://api.example.com"],
+                    "endpoints": {
+                        "search": "/search?q={query}",
+                        "details": "/detail/{id}",
+                        "streams": "/streams/{id}"
+                    }
+                }
+            ]
+        }"#;
+        let parsed = parse_bundled_providers_config(valid).expect("valid bundled config");
+        assert_eq!(parsed.providers.len(), 1);
+        assert_eq!(parsed.providers[0].id, "bundled-test");
     }
 
     #[test]

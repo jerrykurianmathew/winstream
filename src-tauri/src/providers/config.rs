@@ -383,7 +383,27 @@ impl Default for FieldMappings {
     }
 }
 
+const BUNDLED_DEFAULT_PROVIDERS_JSON: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/default_providers.json"));
+
+pub fn parse_bundled_providers_config(raw: &str) -> Option<ProvidersConfigFile> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: ProvidersConfigFile = serde_json::from_str(trimmed).ok()?;
+    validate_providers_config(&parsed).ok()?;
+    if parsed.providers.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
 pub fn default_providers_config() -> ProvidersConfigFile {
+    if let Some(bundled) = parse_bundled_providers_config(BUNDLED_DEFAULT_PROVIDERS_JSON) {
+        return bundled;
+    }
+
     let mut template_headers = HashMap::new();
     template_headers.insert(
         "User-Agent".to_string(),

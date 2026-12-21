@@ -269,6 +269,8 @@ jobs:
           PY
 
       - name: Build Android ARM64 APK
+        env:
+          WINSTREAM_DEFAULT_PROVIDERS_JSON: ${{ secrets.WINSTREAM_DEFAULT_PROVIDERS_JSON }}
         run: npx tauri android build --apk --target aarch64
 
       - name: Align and sign APK
@@ -363,6 +365,8 @@ jobs:
           key: windows-x64
 
       - name: Build Windows Tauri installer
+        env:
+          WINSTREAM_DEFAULT_PROVIDERS_JSON: ${{ secrets.WINSTREAM_DEFAULT_PROVIDERS_JSON }}
         run: npm run tauri build
 
       - name: Upload Windows NSIS installer
