@@ -186,4 +186,30 @@ impl MediaProvider for PublicDemoProvider {
 
         Ok(Vec::new())
     }
+
+    fn supported_feeds(&self) -> (bool, bool, bool) {
+        (true, true, true)
+    }
+
+    async fn get_feed(&self, feed: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        let lower = feed.trim().to_ascii_lowercase();
+        let items = self
+            .repo
+            .items
+            .iter()
+            .filter(|item| match lower.as_str() {
+                "movies" => matches!(item.category, MediaCategory::Movies | MediaCategory::Live),
+                "series" => matches!(item.category, MediaCategory::Series | MediaCategory::Anime),
+                _ => true,
+            })
+            .map(|item| ProviderMediaItem {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                poster: item.poster_url.clone().unwrap_or_default(),
+                media_type: Self::media_type_label(item.category),
+                year: item.year,
+            })
+            .collect();
+        Ok(items)
+    }
 }

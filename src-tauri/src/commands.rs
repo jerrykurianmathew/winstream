@@ -964,6 +964,16 @@ pub async fn get_streams(
 }
 
 #[tauri::command]
+pub async fn get_provider_feed(
+    state: State<'_, AppState>,
+    provider_id: String,
+    feed: String,
+) -> Result<Vec<ProviderMediaItem>, String> {
+    let provider = state.providers.get(&provider_id)?;
+    provider.get_feed(&feed).await
+}
+
+#[tauri::command]
 pub fn play_stream(
     state: State<'_, AppState>,
     source: ProviderStreamSource,

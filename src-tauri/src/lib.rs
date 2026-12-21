@@ -134,6 +134,7 @@ pub fn run() {
             commands::search_media,
             commands::get_media_details,
             commands::get_streams,
+            commands::get_provider_feed,
             commands::play_stream,
         ])
         .run(tauri::generate_context!())

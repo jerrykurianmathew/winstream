@@ -5,7 +5,12 @@ export interface ProviderInfo {
   id: string;
   name: string;
   kind: string;
+  hasHome?: boolean;
+  hasMovies?: boolean;
+  hasSeries?: boolean;
 }
+
+export type ProviderFeedKind = "home" | "movies" | "series";
 
 export interface ProviderMediaItem {
   id: string;
@@ -78,6 +83,13 @@ export function reloadProviders(): Promise<ProviderInfo[]> {
 
 export function searchMedia(providerId: string, query: string): Promise<ProviderMediaItem[]> {
   return invoke<ProviderMediaItem[]>("search_media", { providerId, query });
+}
+
+export function getProviderFeed(
+  providerId: string,
+  feed: ProviderFeedKind = "home"
+): Promise<ProviderMediaItem[]> {
+  return invoke<ProviderMediaItem[]>("get_provider_feed", { providerId, feed });
 }
 
 export function getMediaDetails(

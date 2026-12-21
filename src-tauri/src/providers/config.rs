@@ -236,6 +236,14 @@ pub struct ProviderEndpoints {
     pub seasons: Option<EndpointSpec>,
     #[serde(default)]
     pub streams: EndpointSpec,
+    #[serde(default)]
+    pub home: Option<EndpointSpec>,
+    #[serde(default)]
+    pub movies: Option<EndpointSpec>,
+    #[serde(default)]
+    pub series: Option<EndpointSpec>,
+    #[serde(default)]
+    pub captions: Option<EndpointSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +338,10 @@ pub struct FieldMappings {
     pub stream_size_mb: Option<String>,
     #[serde(default)]
     pub min_size_mb: Option<f64>,
+    #[serde(default)]
+    pub home_items: Option<String>,
+    #[serde(default)]
+    pub captions_path: Option<String>,
 }
 
 impl Default for FieldMappings {
@@ -365,6 +377,8 @@ impl Default for FieldMappings {
             exclude_formats: None,
             stream_size_mb: None,
             min_size_mb: None,
+            home_items: None,
+            captions_path: None,
         }
     }
 }
@@ -416,6 +430,10 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                     streams: EndpointSpec::Path(
                         "/api/play?id={id}&episode={episode_id}".to_string(),
                     ),
+                    home: None,
+                    movies: None,
+                    series: None,
+                    captions: None,
                 },
                 headers: template_headers,
                 field_mappings: FieldMappings {

@@ -17,6 +17,12 @@ pub struct ProviderInfo {
     pub id: String,
     pub name: String,
     pub kind: String,
+    #[serde(default)]
+    pub has_home: bool,
+    #[serde(default)]
+    pub has_movies: bool,
+    #[serde(default)]
+    pub has_series: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +94,12 @@ pub trait MediaProvider: Send + Sync {
         media_id: &str,
         episode_id: Option<&str>,
     ) -> Result<Vec<ProviderStreamSource>, String>;
+    fn supported_feeds(&self) -> (bool, bool, bool) {
+        (false, false, false)
+    }
+    async fn get_feed(&self, _feed: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct ProviderRegistry {
@@ -175,10 +187,16 @@ impl ProviderRegistry {
 
         let infos = loaded
             .iter()
-            .map(|p| ProviderInfo {
-                id: p.id().to_string(),
-                name: p.name().to_string(),
-                kind: p.kind().to_string(),
+            .map(|p| {
+                let (has_home, has_movies, has_series) = p.supported_feeds();
+                ProviderInfo {
+                    id: p.id().to_string(),
+                    name: p.name().to_string(),
+                    kind: p.kind().to_string(),
+                    has_home,
+                    has_movies,
+                    has_series,
+                }
             })
             .collect();
 
@@ -196,10 +214,16 @@ impl ProviderRegistry {
         };
         guard
             .iter()
-            .map(|p| ProviderInfo {
-                id: p.id().to_string(),
-                name: p.name().to_string(),
-                kind: p.kind().to_string(),
+            .map(|p| {
+                let (has_home, has_movies, has_series) = p.supported_feeds();
+                ProviderInfo {
+                    id: p.id().to_string(),
+                    name: p.name().to_string(),
+                    kind: p.kind().to_string(),
+                    has_home,
+                    has_movies,
+                    has_series,
+                }
             })
             .collect()
     }

@@ -536,6 +536,181 @@ impl ConfigurableJsonProvider {
             .map(|(_, v)| v.clone())
     }
 
+    fn map_media_item(&self, entry: &Value) -> Option<ProviderMediaItem> {
+        let fm = &self.config.field_mappings;
+        let id = extract_string(entry, &fm.id)?;
+        let title = extract_string(entry, &fm.title)?;
+        let poster = extract_string(entry, &fm.poster).unwrap_or_default();
+        let media_type = extract_string(entry, &fm.media_type)
+            .map(|s| normalize_media_type(&s))
+            .unwrap_or_else(|| "movie".to_string());
+        let year = extract_i32(entry, &fm.year);
+
+        Some(ProviderMediaItem {
+            id,
+            title,
+            poster,
+            media_type,
+            year,
+        })
+    }
+
+    fn parse_captions_response(&self, json: &Value) -> Vec<ProviderSubtitleTrack> {
+        let fm = &self.config.field_mappings;
+        let mut arr_opt: Option<&Vec<Value>> = None;
+        if let Some(custom_path) = fm
+            .captions_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            arr_opt = extract_dot_path(json, custom_path).and_then(Value::as_array);
+        }
+        if arr_opt.is_none() {
+            for candidate in [
+                fm.subtitles.as_str(),
+                "captions",
+                "data.captions",
+                "subtitles",
+                "data.subtitles",
+                "data",
+            ] {
+                if let Some(found) = extract_dot_path(json, candidate).and_then(Value::as_array) {
+                    arr_opt = Some(found);
+                    break;
+                }
+            }
+        }
+        if arr_opt.is_none() {
+            arr_opt = json.as_array();
+        }
+        let Some(arr) = arr_opt else {
+            return Vec::new();
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut tracks = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let Some(url) = extract_string(entry, &fm.subtitle_url)
+                .or_else(|| extract_string(entry, "url"))
+            else {
+                continue;
+            };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let lang = extract_string(entry, &fm.subtitle_lang)
+                .or_else(|| extract_string(entry, "lanName"))
+                .or_else(|| extract_string(entry, "lang"))
+                .or_else(|| extract_string(entry, "language"))
+                .or_else(|| extract_string(entry, "label"))
+                .unwrap_or_else(|| "und".to_string());
+            tracks.push(ProviderSubtitleTrack { url, lang });
+        }
+        tracks
+    }
+
+    fn parse_feed_response(
+        &self,
+        status_code: u16,
+        json: &Value,
+    ) -> Result<Vec<ProviderMediaItem>, String> {
+        let fm = &self.config.field_mappings;
+        let mut items: Vec<ProviderMediaItem> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let push_unique = |entry: &Value,
+                           items: &mut Vec<ProviderMediaItem>,
+                           seen_ids: &mut std::collections::HashSet<String>| {
+            if let Some(item) = self.map_media_item(entry) {
+                if seen_ids.insert(item.id.clone()) {
+                    items.push(item);
+                }
+            }
+        };
+
+        // 1. Check explicit home_items path and common flat list paths
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(home_path) = fm
+            .home_items
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(home_path);
+        }
+        candidates.extend_from_slice(&[
+            fm.search_items.as_str(),
+            "results",
+            "items",
+            "movies",
+            "series",
+            "data.items",
+            "data.results",
+        ]);
+
+        for path in candidates {
+            if let Some(arr) = extract_dot_path(json, path).and_then(Value::as_array) {
+                for entry in arr {
+                    push_unique(entry, &mut items, &mut seen_ids);
+                }
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+        }
+        if let Some(arr) = json.as_array() {
+            for entry in arr {
+                push_unique(entry, &mut items, &mut seen_ids);
+            }
+            if !items.is_empty() {
+                return Ok(items);
+            }
+        }
+
+        // 2. Check sectioned home feeds (e.g. { sections: [{ items: [...] }] })
+        for sec_path in ["sections", "data.sections"] {
+            if let Some(sections) = extract_dot_path(json, sec_path).and_then(Value::as_array) {
+                for section in sections {
+                    for list_key in ["items", "subjects", "results"] {
+                        if let Some(arr) = section.get(list_key).and_then(Value::as_array) {
+                            for entry in arr {
+                                push_unique(entry, &mut items, &mut seen_ids);
+                            }
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+        }
+
+        // 3. Fallback: scan top-level object arrays (and `data` object arrays)
+        for container in [Some(json), json.get("data")].into_iter().flatten() {
+            if let Some(map) = container.as_object() {
+                for val in map.values() {
+                    if let Some(arr) = val.as_array() {
+                        for entry in arr {
+                            push_unique(entry, &mut items, &mut seen_ids);
+                        }
+                    }
+                }
+            }
+        }
+
+        if items.is_empty() {
+            let snippet = truncate_error_body(&json.to_string(), 300);
+            return Err(format!(
+                "Provider '{}' feed (HTTP {status_code}) returned 0 items. Snippet: {snippet}",
+                self.config.id
+            ));
+        }
+        Ok(items)
+    }
+
     fn parse_search_response(
         &self,
         status_code: u16,
@@ -1322,10 +1497,72 @@ impl MediaProvider for ConfigurableJsonProvider {
         let rendered_path =
             Self::render_template(self.config.endpoints.streams.path().trim(), &vars, true);
         let req_ctx = format!("{method} {rendered_path}");
-        let json = self
-            .fetch_json_with_fallback(&self.config.endpoints.streams, &vars)
-            .await?;
-        self.parse_streams_response(&json, Some(&req_ctx))
+
+        let captions_ep = self
+            .config
+            .endpoints
+            .captions
+            .as_ref()
+            .filter(|ep| !ep.path().trim().is_empty());
+
+        let (streams_res, captions_res) = if let Some(cap_ep) = captions_ep {
+            let (s, c) = tokio::join!(
+                self.fetch_json_with_fallback(&self.config.endpoints.streams, &vars),
+                self.fetch_json_with_fallback(cap_ep, &vars),
+            );
+            (s, Some(c))
+        } else {
+            (
+                self.fetch_json_with_fallback(&self.config.endpoints.streams, &vars)
+                    .await,
+                None,
+            )
+        };
+
+        let json = streams_res?;
+        let mut sources = self.parse_streams_response(&json, Some(&req_ctx))?;
+
+        if let Some(Ok(cap_json)) = captions_res {
+            let external_subs = self.parse_captions_response(&cap_json);
+            if !external_subs.is_empty() {
+                for src in &mut sources {
+                    let mut existing: std::collections::HashSet<String> =
+                        src.subtitles.iter().map(|s| s.url.clone()).collect();
+                    for sub in &external_subs {
+                        if existing.insert(sub.url.clone()) {
+                            src.subtitles.push(sub.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(sources)
+    }
+
+    fn supported_feeds(&self) -> (bool, bool, bool) {
+        let eps = &self.config.endpoints;
+        let has = |opt: &Option<EndpointSpec>| {
+            opt.as_ref().is_some_and(|e| !e.path().trim().is_empty())
+        };
+        (has(&eps.home), has(&eps.movies), has(&eps.series))
+    }
+
+    async fn get_feed(&self, feed: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        let eps = &self.config.endpoints;
+        let selected = match feed.trim().to_ascii_lowercase().as_str() {
+            "movies" => eps.movies.as_ref().or(eps.home.as_ref()),
+            "series" => eps.series.as_ref().or(eps.home.as_ref()),
+            _ => eps.home.as_ref(),
+        };
+        let Some(ep) = selected.filter(|e| !e.path().trim().is_empty()) else {
+            return Err(format!(
+                "Provider '{}' has no '{feed}' feed endpoint configured.",
+                self.config.id
+            ));
+        };
+        let (status_code, json) = self.fetch_json_with_status(ep, &[]).await?;
+        self.parse_feed_response(status_code, &json)
     }
 }
 
@@ -2236,5 +2473,104 @@ mod tests {
         });
         let err = provider.parse_streams_response(&all_filtered, None).unwrap_err();
         assert!(err.contains("2 filtered by format/size rules"));
+    }
+
+    #[test]
+    fn parses_external_captions_and_merges_without_duplicates() {
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "caps-test".to_string(),
+            name: "Captions Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: HashMap::new(),
+            field_mappings: FieldMappings::default(),
+            signing: None,
+            auth: None,
+            build_tag_prefix: None,
+            build_tag_suffix: None,
+        });
+
+        let cap_json = serde_json::json!({
+            "captions": [
+                { "url": "https://cdn.example.com/en.srt", "lanName": "English" },
+                { "url": "https://cdn.example.com/en.srt", "lanName": "English Duplicate" },
+                { "url": "https://cdn.example.com/es.vtt", "language": "Spanish" },
+                { "url": "ftp://invalid.example.com/bad.srt", "lang": "Bad" }
+            ]
+        });
+
+        let tracks = provider.parse_captions_response(&cap_json);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].url, "https://cdn.example.com/en.srt");
+        assert_eq!(tracks[0].lang, "English");
+        assert_eq!(tracks[1].url, "https://cdn.example.com/es.vtt");
+        assert_eq!(tracks[1].lang, "Spanish");
+    }
+
+    #[test]
+    fn parses_flat_and_sectioned_home_feeds() {
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "feed-test".to_string(),
+            name: "Feed Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints {
+                home: Some(EndpointSpec::Path("/home".to_string())),
+                movies: Some(EndpointSpec::Path("/movies".to_string())),
+                series: Some(EndpointSpec::Path("/tv-series".to_string())),
+                ..crate::providers::config::ProviderEndpoints::default()
+            },
+            headers: HashMap::new(),
+            field_mappings: FieldMappings {
+                id: "subject_id".to_string(),
+                title: "title".to_string(),
+                poster: "cover".to_string(),
+                media_type: "subject_type".to_string(),
+                year: "release_date".to_string(),
+                ..FieldMappings::default()
+            },
+            signing: None,
+            auth: None,
+            build_tag_prefix: None,
+            build_tag_suffix: None,
+        });
+        assert_eq!(provider.supported_feeds(), (true, true, true));
+
+        let flat = serde_json::json!({
+            "results": [
+                { "subject_id": "1", "title": "Movie One", "cover": "https://img/1.jpg", "subject_type": 1, "release_date": "2026-01-01" }
+            ]
+        });
+        let flat_items = provider.parse_feed_response(200, &flat).unwrap();
+        assert_eq!(flat_items.len(), 1);
+        assert_eq!(flat_items[0].id, "1");
+        assert_eq!(flat_items[0].media_type, "movie");
+        assert_eq!(flat_items[0].year, Some(2026));
+
+        let sectioned = serde_json::json!({
+            "sections": [
+                {
+                    "title": "Trending",
+                    "items": [
+                        { "subject_id": "10", "title": "Show A", "subject_type": 2 },
+                        { "subject_id": "10", "title": "Show A Duplicate", "subject_type": 2 }
+                    ]
+                },
+                {
+                    "title": "New Releases",
+                    "subjects": [
+                        { "subject_id": "20", "title": "Movie B", "subject_type": 1 }
+                    ]
+                }
+            ]
+        });
+        let sec_items = provider.parse_feed_response(200, &sectioned).unwrap();
+        assert_eq!(sec_items.len(), 2);
+        assert_eq!(sec_items[0].id, "10");
+        assert_eq!(sec_items[0].media_type, "series");
+        assert_eq!(sec_items[1].id, "20");
     }
 }

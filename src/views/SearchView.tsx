@@ -8,11 +8,13 @@ import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
 import {
   PROVIDERS_UPDATED_EVENT,
   getMediaDetails,
+  getProviderFeed,
   getStreams,
   listProviders,
   playProviderStream,
   searchMedia,
   type ProviderEpisode,
+  type ProviderFeedKind,
   type ProviderInfo,
   type ProviderMediaDetails,
   type ProviderMediaItem,
@@ -48,6 +50,7 @@ export function SearchView() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>("catalog");
   const [providerQuery, setProviderQuery] = useState("");
+  const [activeFeed, setActiveFeed] = useState<ProviderFeedKind>("home");
   const [providerItems, setProviderItems] = useState<ProviderMediaItem[]>([]);
   const [providerLoading, setProviderLoading] = useState(false);
   const [providerError, setProviderError] = useState<string | null>(null);
@@ -89,6 +92,22 @@ export function SearchView() {
     [providers, selectedProviderId]
   );
 
+  const availableFeeds = useMemo<ProviderFeedKind[]>(() => {
+    if (!activeProvider) return [];
+    const list: ProviderFeedKind[] = [];
+    if (activeProvider.hasHome) list.push("home");
+    if (activeProvider.hasMovies) list.push("movies");
+    if (activeProvider.hasSeries) list.push("series");
+    return list;
+  }, [activeProvider]);
+
+  useEffect(() => {
+    const first = availableFeeds[0];
+    if (first && !availableFeeds.includes(activeFeed)) {
+      setActiveFeed(first);
+    }
+  }, [availableFeeds, activeFeed]);
+
   // Sync top-bar search query into provider query when typing in top bar
   useEffect(() => {
     if (selectedProviderId !== "catalog" && debouncedQuery) {
@@ -99,10 +118,18 @@ export function SearchView() {
   useEffect(() => {
     if (!activeProvider) return;
     let active = true;
+    const trimmed = providerQuery.trim();
+    const useFeed = trimmed === "" && availableFeeds.length > 0;
+    const feedToLoad = availableFeeds.includes(activeFeed)
+      ? activeFeed
+      : availableFeeds[0] ?? "home";
     const timer = window.setTimeout(() => {
       setProviderLoading(true);
       setProviderError(null);
-      void searchMedia(activeProvider.id, providerQuery.trim())
+      const req = useFeed
+        ? getProviderFeed(activeProvider.id, feedToLoad)
+        : searchMedia(activeProvider.id, trimmed);
+      void req
         .then((res) => {
           if (active) setProviderItems(res);
         })
@@ -121,7 +148,7 @@ export function SearchView() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [activeProvider, providerQuery]);
+  }, [activeProvider, providerQuery, activeFeed, availableFeeds]);
 
   const openProviderItem = async (item: ProviderMediaItem) => {
     if (!activeProvider) return;
@@ -418,19 +445,26 @@ export function SearchView() {
                   )}
 
                   {selectedStream && (
-                    <button
-                      type="button"
-                      disabled={playingStream}
-                      onClick={() => void handlePlay(selectedStream)}
-                      className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-5 text-[13px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
-                    >
-                      <Play className="h-4 w-4 fill-current" />
-                      <span>
-                        {playingStream
-                          ? "Launching..."
-                          : `Play (${selectedStream.quality})`}
-                      </span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={playingStream}
+                        onClick={() => void handlePlay(selectedStream)}
+                        className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-5 text-[13px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                        <span>
+                          {playingStream
+                            ? "Launching..."
+                            : `Play (${selectedStream.quality})`}
+                        </span>
+                      </button>
+                      {selectedStream.subtitles.length > 0 && (
+                        <span className="inline-flex h-8 items-center rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-2.5 text-[11px] font-medium text-indigo-200">
+                          CC · {selectedStream.subtitles.length} subs
+                        </span>
+                      )}
+                    </>
                   )}
                 </div>
               ) : (
@@ -493,15 +527,41 @@ export function SearchView() {
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="relative max-w-md">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
-            <input
-              type="search"
-              value={providerQuery}
-              onChange={(e) => setProviderQuery(e.target.value)}
-              placeholder={`Search ${activeProvider.name}...`}
-              className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-3 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-            />
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative w-full max-w-md flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
+              <input
+                type="search"
+                value={providerQuery}
+                onChange={(e) => setProviderQuery(e.target.value)}
+                placeholder={`Search ${activeProvider.name}...`}
+                className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-3 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              />
+            </div>
+
+            {providerQuery.trim() === "" && availableFeeds.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                {availableFeeds.map((feed) => {
+                  const active = activeFeed === feed;
+                  const label =
+                    feed === "home" ? "Home" : feed === "movies" ? "Movies" : "Series";
+                  return (
+                    <button
+                      key={feed}
+                      type="button"
+                      onClick={() => setActiveFeed(feed)}
+                      className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors ${
+                        active
+                          ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                          : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {providerError && (
