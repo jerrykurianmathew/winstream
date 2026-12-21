@@ -1147,7 +1147,7 @@ impl MediaProvider for ConfigurableJsonProvider {
         let title = extract_string(details_obj, &fm.title)
             .ok_or_else(|| format!("Provider '{}' details response missing '{}'.", self.config.id, fm.title))?;
         let poster = extract_string(details_obj, &fm.poster).unwrap_or_default();
-        let description = extract_string(details_obj, &fm.description).unwrap_or_default();
+        let mut description = extract_string(details_obj, &fm.description).unwrap_or_default();
         let mut media_type = extract_string(details_obj, &fm.media_type)
             .map(|s| normalize_media_type(&s))
             .unwrap_or_else(|| "movie".to_string());
@@ -1180,6 +1180,31 @@ impl MediaProvider for ConfigurableJsonProvider {
 
         if !episodes.is_empty() && media_type == "movie" {
             media_type = "series".to_string();
+        }
+
+        if episodes.is_empty() && (media_type == "series" || media_type == "tv") {
+            let root_keys = json
+                .as_object()
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let data_keys = json
+                .get("data")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let resource_keys = json
+                .get("data")
+                .and_then(|d| d.get("resource"))
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let seasons_hint = fm.seasons_path.as_deref().unwrap_or("(unset)");
+            if !description.is_empty() {
+                description.push_str("\n\n");
+            }
+            description.push_str(&format!(
+                "[Debug: 0 episodes for seasons_path='{seasons_hint}' | root: [{root_keys}] | data: [{data_keys}] | data.resource: [{resource_keys}]]"
+            ));
         }
 
         Ok(ProviderMediaDetails {
