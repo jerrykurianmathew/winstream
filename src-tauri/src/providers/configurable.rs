@@ -664,9 +664,37 @@ impl ConfigurableJsonProvider {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("signCookie");
+        let headers_field = fm
+            .stream_headers
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("headers");
+        let format_field = fm
+            .stream_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("format");
+        let size_field = fm
+            .stream_size_mb
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("size_mb");
+        let excluded_formats: Vec<String> = fm
+            .exclude_formats
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let min_size_mb = fm.min_size_mb.filter(|v| v.is_finite() && *v > 0.0);
 
         let mut sources = Vec::with_capacity(arr.len());
         let mut filtered_placeholders = 0usize;
+        let mut filtered_streams = 0usize;
         for entry in arr {
             let Some(url) = extract_string(entry, &fm.stream_url) else {
                 continue;
@@ -678,9 +706,27 @@ impl ConfigurableJsonProvider {
                 filtered_placeholders += 1;
                 continue;
             }
+            if !excluded_formats.is_empty() {
+                if let Some(fmt) = extract_string(entry, format_field) {
+                    let fmt_lower = fmt.to_ascii_lowercase();
+                    if excluded_formats.iter().any(|ex| ex == &fmt_lower) {
+                        filtered_streams += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some(min_mb) = min_size_mb {
+                if let Some(sz) = extract_f64(entry, size_field) {
+                    if sz < min_mb {
+                        filtered_streams += 1;
+                        continue;
+                    }
+                }
+            }
             let quality = extract_string(entry, &fm.quality).unwrap_or_else(|| "Auto".to_string());
-            let referer = extract_string(entry, &fm.referer).or_else(|| default_referer.clone());
-            let user_agent =
+            let mut referer =
+                extract_string(entry, &fm.referer).or_else(|| default_referer.clone());
+            let mut user_agent =
                 extract_string(entry, &fm.user_agent).or_else(|| default_ua.clone());
             let cookie = extract_string(entry, cookie_field);
 
@@ -690,6 +736,30 @@ impl ConfigurableJsonProvider {
             }
             if let Some(ref ua) = user_agent {
                 headers.insert("User-Agent".to_string(), ua.clone());
+            }
+            if let Some(obj) = extract_dot_path(entry, headers_field).and_then(Value::as_object) {
+                for (k, v) in obj {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let Some(val_str) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if let Some(existing_key) = headers
+                        .keys()
+                        .find(|ek| ek.eq_ignore_ascii_case(key))
+                        .cloned()
+                    {
+                        headers.remove(&existing_key);
+                    }
+                    headers.insert(key.to_string(), val_str.to_string());
+                    if key.eq_ignore_ascii_case("referer") {
+                        referer = Some(val_str.to_string());
+                    } else if key.eq_ignore_ascii_case("user-agent") {
+                        user_agent = Some(val_str.to_string());
+                    }
+                }
             }
             if let Some(c) = cookie {
                 headers.insert("Cookie".to_string(), c);
@@ -724,10 +794,17 @@ impl ConfigurableJsonProvider {
         }
 
         if sources.is_empty() {
-            if filtered_placeholders > 0 {
+            if filtered_placeholders > 0 && filtered_streams == 0 {
                 let snippet = truncate_error_body(&json.to_string(), 300);
                 return Err(format!(
                     "Provider '{}': All returned streams were placeholder/update notices.{req_info} Response snippet: {snippet}",
+                    self.config.id
+                ));
+            }
+            if filtered_streams > 0 {
+                let snippet = truncate_error_body(&json.to_string(), 300);
+                return Err(format!(
+                    "Provider '{}': All returned streams ({filtered_streams} filtered by format/size rules, {filtered_placeholders} placeholders) were excluded.{req_info} Response snippet: {snippet}",
                     self.config.id
                 ));
             }
@@ -1045,6 +1122,15 @@ fn extract_i32(root: &Value, path: &str) -> Option<i32> {
             .collect::<String>()
             .parse::<i32>()
             .ok(),
+        _ => None,
+    }
+}
+
+fn extract_f64(root: &Value, path: &str) -> Option<f64> {
+    let val = extract_dot_path(root, path)?;
+    match val {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
     }
 }
@@ -2073,5 +2159,82 @@ mod tests {
         assert_eq!(eps[0].id, "1:1");
         assert_eq!(eps[1].id, "1:2");
         assert_eq!(eps[2].id, "2:1");
+    }
+
+    #[test]
+    fn extracts_per_stream_headers_and_filters_format_and_size() {
+        let provider = ConfigurableJsonProvider::new(ProviderConfig {
+            id: "filter-headers-test".to_string(),
+            name: "Filter Headers Test".to_string(),
+            enabled: true,
+            kind: "json_rest".to_string(),
+            hosts: vec!["https://api.example.com".to_string()],
+            endpoints: crate::providers::config::ProviderEndpoints::default(),
+            headers: HashMap::new(),
+            field_mappings: FieldMappings {
+                streams: "streams".to_string(),
+                stream_url: "url".to_string(),
+                exclude_formats: Some(vec!["DASH".to_string()]),
+                min_size_mb: Some(10.0),
+                ..FieldMappings::default()
+            },
+            signing: None,
+            auth: None,
+            build_tag_prefix: None,
+            build_tag_suffix: None,
+        });
+
+        let doc = serde_json::json!({
+            "streams": [
+                {
+                    "url": "https://cdn.example.com/manifest.mpd",
+                    "format": "DASH",
+                    "size_mb": 900.0
+                },
+                {
+                    "url": "https://cdn.example.com/dummy.mp4",
+                    "format": "MP4",
+                    "size_mb": 0.8
+                },
+                {
+                    "url": "https://cdn.example.com/movie-1080p.mp4",
+                    "format": "MP4",
+                    "quality": "1080p",
+                    "size_mb": 1450.5,
+                    "headers": {
+                        "User-Agent": "StreamUA/2.0",
+                        "Referer": "https://player.example.com/",
+                        "Origin": "https://player.example.com"
+                    }
+                }
+            ]
+        });
+
+        let sources = provider.parse_streams_response(&doc, None).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].url, "https://cdn.example.com/movie-1080p.mp4");
+        assert_eq!(sources[0].referer.as_deref(), Some("https://player.example.com/"));
+        assert_eq!(sources[0].user_agent.as_deref(), Some("StreamUA/2.0"));
+        assert_eq!(
+            sources[0].headers.get("User-Agent").map(String::as_str),
+            Some("StreamUA/2.0")
+        );
+        assert_eq!(
+            sources[0].headers.get("Referer").map(String::as_str),
+            Some("https://player.example.com/")
+        );
+        assert_eq!(
+            sources[0].headers.get("Origin").map(String::as_str),
+            Some("https://player.example.com")
+        );
+
+        let all_filtered = serde_json::json!({
+            "streams": [
+                { "url": "https://cdn.example.com/a.mpd", "format": "DASH", "size_mb": 500.0 },
+                { "url": "https://cdn.example.com/b.mp4", "format": "MP4", "size_mb": 0.8 }
+            ]
+        });
+        let err = provider.parse_streams_response(&all_filtered, None).unwrap_err();
+        assert!(err.contains("2 filtered by format/size rules"));
     }
 }

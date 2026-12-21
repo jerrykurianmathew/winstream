@@ -320,6 +320,16 @@ pub struct FieldMappings {
     pub season_max_ep_field: Option<String>,
     #[serde(default)]
     pub stream_cookie: Option<String>,
+    #[serde(default)]
+    pub stream_headers: Option<String>,
+    #[serde(default)]
+    pub stream_format: Option<String>,
+    #[serde(default)]
+    pub exclude_formats: Option<Vec<String>>,
+    #[serde(default)]
+    pub stream_size_mb: Option<String>,
+    #[serde(default)]
+    pub min_size_mb: Option<f64>,
 }
 
 impl Default for FieldMappings {
@@ -350,6 +360,11 @@ impl Default for FieldMappings {
             season_number_field: None,
             season_max_ep_field: None,
             stream_cookie: None,
+            stream_headers: None,
+            stream_format: None,
+            exclude_formats: None,
+            stream_size_mb: None,
+            min_size_mb: None,
         }
     }
 }
