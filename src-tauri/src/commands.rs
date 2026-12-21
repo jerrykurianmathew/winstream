@@ -484,9 +484,9 @@ pub fn toggle_repo(
     repo_id: String,
     enabled: bool,
 ) -> Result<(), AppError> {
-    let res = state.db.toggle_repo(&repo_id, enabled)?;
+    state.db.toggle_repo(&repo_id, enabled)?;
     state.clear_media_caches();
-    Ok(res)
+    Ok(())
 }
 
 #[tauri::command]
@@ -519,9 +519,9 @@ pub async fn refresh_repo(
 
 #[tauri::command]
 pub fn remove_repo(state: State<'_, AppState>, repo_id: String) -> Result<(), AppError> {
-    let res = state.db.remove_repo(&repo_id)?;
+    state.db.remove_repo(&repo_id)?;
     state.clear_media_caches();
-    Ok(res)
+    Ok(())
 }
 
 #[tauri::command]
@@ -878,7 +878,7 @@ pub async fn enrich_catalog_languages(
                 }
             }
         }
-        if scanned % 3 == 0 || scanned == total {
+        if scanned.is_multiple_of(3) || scanned == total {
             let _ = app.emit(
                 "catalog://language-scan-progress",
                 LanguageScanProgressEvent {

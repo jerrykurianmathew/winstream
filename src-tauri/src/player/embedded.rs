@@ -39,6 +39,7 @@ pub const PLAYER_HUD_LABEL: &str = "player-hud";
 pub const EVENT_EMBEDDED_STATE: &str = "embedded-mpv://state";
 pub const EVENT_EMBEDDED_CLOSED: &str = "embedded-mpv://closed";
 
+#[derive(Default)]
 struct EmbeddedInner {
     generation: u64,
     snapshot: Option<EmbeddedMpvSnapshot>,
@@ -46,19 +47,6 @@ struct EmbeddedInner {
     cmd_tx: Option<mpsc::UnboundedSender<String>>,
     temp_files: Vec<PathBuf>,
     host_hwnd: Option<isize>,
-}
-
-impl Default for EmbeddedInner {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            snapshot: None,
-            child: None,
-            cmd_tx: None,
-            temp_files: Vec::new(),
-            host_hwnd: None,
-        }
-    }
 }
 
 pub struct EmbeddedMpvManager {

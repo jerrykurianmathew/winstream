@@ -309,6 +309,7 @@ impl ConfigurableJsonProvider {
         Ok(targets)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_request_headers(
         &self,
         endpoint: &EndpointSpec,

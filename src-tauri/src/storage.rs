@@ -336,6 +336,7 @@ impl Database {
         self.upsert_repository(&repo, "builtin", None, DEMO_REPO_JSON, true, false, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_repository(
         &self,
         repo: &PluginRepository,
@@ -1031,6 +1032,7 @@ impl Database {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_history_launch(
         &self,
         plugin_id: &str,

@@ -482,6 +482,7 @@ pub fn prepare_mpv_spawn_args(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 async fn run_named_pipe_session(
     pipe_name: String,
     session_id: String,
@@ -581,14 +582,12 @@ async fn run_named_pipe_session(
                     }
                 }
             }
-            "eof-reached" => {
-                if data.and_then(Value::as_bool) == Some(true) {
-                    if duration_secs > 0.0 {
-                        position_secs = duration_secs;
-                    }
-                    completed = true;
-                    significant_change = true;
+            "eof-reached" if data.and_then(Value::as_bool) == Some(true) => {
+                if duration_secs > 0.0 {
+                    position_secs = duration_secs;
                 }
+                completed = true;
+                significant_change = true;
             }
             _ => {}
         }
@@ -843,9 +842,11 @@ mod tests {
 
     #[test]
     fn builds_sub_and_dub_mpv_preference_flags() {
-        let mut sub_settings = AppSettings::default();
-        sub_settings.audio_preference = AudioPreference::Sub;
-        sub_settings.preferred_subtitle_lang = "en".to_string();
+        let mut sub_settings = AppSettings {
+            audio_preference: AudioPreference::Sub,
+            preferred_subtitle_lang: "en".to_string(),
+            ..Default::default()
+        };
 
         let anime_sub = build_language_preference_args(&sub_settings, MediaCategory::Anime);
         assert_eq!(
@@ -865,9 +866,11 @@ mod tests {
             vec!["--sid=no".to_string()]
         );
 
-        let mut dub_settings = AppSettings::default();
-        dub_settings.audio_preference = AudioPreference::Dub;
-        dub_settings.preferred_audio_lang = "hi".to_string();
+        let dub_settings = AppSettings {
+            audio_preference: AudioPreference::Dub,
+            preferred_audio_lang: "hi".to_string(),
+            ..Default::default()
+        };
         assert_eq!(
             build_language_preference_args(&dub_settings, MediaCategory::Anime),
             vec!["--alang=hi,hin,hindi".to_string(), "--sid=no".to_string()]

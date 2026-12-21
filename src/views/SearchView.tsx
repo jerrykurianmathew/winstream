@@ -1,5 +1,5 @@
 import { ArrowLeft, Film, Loader2, Play, Search, Tv } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
@@ -33,6 +33,57 @@ function qualityScore(q: string): number {
   return 500;
 }
 
+interface ProviderCardGridProps {
+  items: ProviderMediaItem[];
+  keyPrefix?: string;
+  onSelect: (item: ProviderMediaItem) => void;
+}
+
+const ProviderCardGrid = memo(function ProviderCardGrid({
+  items,
+  keyPrefix = "",
+  onSelect,
+}: ProviderCardGridProps) {
+  return (
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+      {items.map((item) => (
+        <button
+          key={keyPrefix ? `${keyPrefix}-${item.id}` : item.id}
+          type="button"
+          onClick={() => onSelect(item)}
+          className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
+        >
+          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+            {item.poster ? (
+              <img
+                src={item.poster}
+                alt={item.title}
+                loading="lazy"
+                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+                {item.mediaType === "tv" || item.mediaType === "series" ? (
+                  <Tv className="h-8 w-8" />
+                ) : (
+                  <Film className="h-8 w-8" />
+                )}
+              </div>
+            )}
+          </div>
+          <div className="p-2.5">
+            <p className="truncate text-[13px] font-semibold text-[#fafafa]">{item.title}</p>
+            <p className="mt-0.5 text-[11px] text-[#71717a]">
+              {item.mediaType === "tv" || item.mediaType === "series" ? "Series" : "Movie"}
+              {item.year ? ` · ${item.year}` : ""}
+            </p>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+});
+
 export function SearchView() {
   const {
     bootstrapping,
@@ -55,10 +106,14 @@ export function SearchView() {
   const [providerLoading, setProviderLoading] = useState(false);
   const [providerError, setProviderError] = useState<string | null>(null);
 
-  const [globalProviderResults, setGlobalProviderResults] = useState<
+  const [rawGlobalProviderResults, setRawGlobalProviderResults] = useState<
     Array<{ provider: ProviderInfo; items: ProviderMediaItem[]; error: string | null }>
   >([]);
   const [globalProvidersLoading, setGlobalProvidersLoading] = useState(false);
+
+  const detailReqIdRef = useRef(0);
+  const streamReqIdRef = useRef(0);
+  const lastGlobalQueryRef = useRef(debouncedQuery.trim());
 
   const [openedProvider, setOpenedProvider] = useState<ProviderInfo | null>(null);
   const [selectedItem, setSelectedItem] = useState<ProviderMediaItem | null>(null);
@@ -162,16 +217,34 @@ export function SearchView() {
     };
   }, [activeProvider, providerQuery, activeFeed, availableFeeds]);
 
+  // Auto-close any open detail view when a new global search query arrives
+  useEffect(() => {
+    const trimmed = debouncedQuery.trim();
+    if (trimmed && trimmed !== lastGlobalQueryRef.current) {
+      detailReqIdRef.current += 1;
+      streamReqIdRef.current += 1;
+      setSelectedItem(null);
+      setOpenedProvider(null);
+      setDetails(null);
+      setDetailsError(null);
+      setDetailsLoading(false);
+      setStreams([]);
+      setStreamsLoading(false);
+      setSelectedEpisode(null);
+    }
+    lastGlobalQueryRef.current = trimmed;
+  }, [debouncedQuery]);
+
   // Unified global search across all enabled providers when on "All Sources"
   useEffect(() => {
     if (selectedProviderId !== "catalog" || providers.length === 0) {
-      setGlobalProviderResults([]);
+      setRawGlobalProviderResults([]);
       setGlobalProvidersLoading(false);
       return;
     }
     const trimmed = debouncedQuery.trim();
     if (!trimmed) {
-      setGlobalProviderResults([]);
+      setRawGlobalProviderResults([]);
       setGlobalProvidersLoading(false);
       return;
     }
@@ -185,13 +258,7 @@ export function SearchView() {
         const mapped = settled.map((res, idx) => {
           const fallbackProvider = providers[idx];
           if (res.status === "fulfilled") {
-            const filtered = res.value.items.filter((item) => {
-              const lower = item.mediaType.toLowerCase();
-              if (categoryFilter === "movies") return lower === "movie";
-              if (categoryFilter === "series") return lower === "tv" || lower === "series";
-              return true;
-            });
-            return { provider: res.value.provider, items: filtered, error: null };
+            return { provider: res.value.provider, items: res.value.items, error: null };
           }
           return {
             provider: fallbackProvider ?? { id: String(idx), name: "Provider", kind: "json_rest" },
@@ -199,7 +266,7 @@ export function SearchView() {
             error: res.reason instanceof Error ? res.reason.message : String(res.reason),
           };
         });
-        setGlobalProviderResults(mapped);
+        setRawGlobalProviderResults(mapped);
       })
       .finally(() => {
         if (active) setGlobalProvidersLoading(false);
@@ -208,7 +275,21 @@ export function SearchView() {
     return () => {
       active = false;
     };
-  }, [selectedProviderId, providers, debouncedQuery, categoryFilter]);
+  }, [selectedProviderId, providers, debouncedQuery]);
+
+  const globalProviderResults = useMemo(
+    () =>
+      rawGlobalProviderResults.map((entry) => ({
+        ...entry,
+        items: entry.items.filter((item) => {
+          const lower = item.mediaType.toLowerCase();
+          if (categoryFilter === "movies") return lower === "movie";
+          if (categoryFilter === "series") return lower === "tv" || lower === "series";
+          return true;
+        }),
+      })),
+    [rawGlobalProviderResults, categoryFilter]
+  );
 
   const detailProvider = openedProvider ?? activeProvider;
 
@@ -217,56 +298,89 @@ export function SearchView() {
     [globalProviderResults]
   );
 
-  const openProviderItem = async (item: ProviderMediaItem, providerOverride?: ProviderInfo) => {
-    const targetProvider = providerOverride ?? activeProvider;
-    if (!targetProvider) return;
-    setOpenedProvider(targetProvider);
-    setSelectedItem(item);
+  const closeDetailView = useCallback(() => {
+    detailReqIdRef.current += 1;
+    streamReqIdRef.current += 1;
+    setSelectedItem(null);
+    setOpenedProvider(null);
     setDetails(null);
     setDetailsError(null);
+    setDetailsLoading(false);
     setStreams([]);
-    setSelectedStreamUrl("");
+    setStreamsLoading(false);
     setSelectedEpisode(null);
-    setDetailsLoading(true);
-    try {
-      const res = await getMediaDetails(targetProvider.id, item.id);
-      setDetails(res);
-      if (res.episodes.length > 0) {
-        const firstSeason = res.episodes[0]?.season ?? 1;
-        setSelectedSeason(firstSeason);
-      } else {
-        setStreamsLoading(true);
-        try {
-          const found = await getStreams(targetProvider.id, item.id);
-          const sorted = [...found].sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
-          setStreams(sorted);
-          if (sorted[0]) setSelectedStreamUrl(sorted[0].url);
-        } finally {
-          setStreamsLoading(false);
+  }, []);
+
+  const openProviderItem = useCallback(
+    async (item: ProviderMediaItem, providerOverride?: ProviderInfo) => {
+      const targetProvider = providerOverride ?? activeProvider;
+      if (!targetProvider) return;
+      const reqId = ++detailReqIdRef.current;
+      streamReqIdRef.current += 1;
+      setOpenedProvider(targetProvider);
+      setSelectedItem(item);
+      setDetails(null);
+      setDetailsError(null);
+      setStreams([]);
+      setStreamsLoading(false);
+      setSelectedStreamUrl("");
+      setSelectedEpisode(null);
+      setDetailsLoading(true);
+      try {
+        const res = await getMediaDetails(targetProvider.id, item.id);
+        if (detailReqIdRef.current !== reqId) return;
+        setDetails(res);
+        if (res.episodes.length > 0) {
+          const firstSeason = res.episodes[0]?.season ?? 1;
+          setSelectedSeason(firstSeason);
+        } else {
+          setStreamsLoading(true);
+          try {
+            const found = await getStreams(targetProvider.id, item.id);
+            if (detailReqIdRef.current !== reqId) return;
+            const sorted = [...found].sort(
+              (a, b) => qualityScore(b.quality) - qualityScore(a.quality)
+            );
+            setStreams(sorted);
+            if (sorted[0]) setSelectedStreamUrl(sorted[0].url);
+          } finally {
+            if (detailReqIdRef.current === reqId) setStreamsLoading(false);
+          }
         }
+      } catch (err: unknown) {
+        if (detailReqIdRef.current === reqId) {
+          setDetailsError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (detailReqIdRef.current === reqId) setDetailsLoading(false);
       }
-    } catch (err: unknown) {
-      setDetailsError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDetailsLoading(false);
-    }
-  };
+    },
+    [activeProvider]
+  );
 
   const selectEpisode = async (ep: ProviderEpisode) => {
     if (!detailProvider || !selectedItem) return;
+    const reqId = ++streamReqIdRef.current;
     setSelectedEpisode(ep);
     setStreams([]);
     setSelectedStreamUrl("");
     setStreamsLoading(true);
     try {
       const found = await getStreams(detailProvider.id, selectedItem.id, ep.id);
+      if (streamReqIdRef.current !== reqId) return;
       const sorted = [...found].sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
       setStreams(sorted);
       if (sorted[0]) setSelectedStreamUrl(sorted[0].url);
     } catch (err: unknown) {
-      pushToast("error", "Failed to load streams", err instanceof Error ? err.message : String(err));
+      if (streamReqIdRef.current === reqId) {
+        pushToast(
+          "error",
+          "Failed to load streams",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     } finally {
-      setStreamsLoading(false);
+      if (streamReqIdRef.current === reqId) setStreamsLoading(false);
     }
   };
 
@@ -342,8 +456,7 @@ export function SearchView() {
             type="button"
             onClick={() => {
               setSelectedProviderId("catalog");
-              setOpenedProvider(null);
-              setSelectedItem(null);
+              closeDetailView();
             }}
             className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
               selectedProviderId === "catalog"
@@ -361,10 +474,7 @@ export function SearchView() {
                 type="button"
                 onClick={() => {
                   setSelectedProviderId(p.id);
-                  setOpenedProvider(null);
-                  setSelectedItem(null);
-                  setDetails(null);
-                  setStreams([]);
+                  closeDetailView();
                 }}
                 className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
                   active
@@ -383,13 +493,7 @@ export function SearchView() {
         <div className="space-y-5">
           <button
             type="button"
-            onClick={() => {
-              setSelectedItem(null);
-              setOpenedProvider(null);
-              setDetails(null);
-              setStreams([]);
-              setSelectedEpisode(null);
-            }}
+            onClick={closeDetailView}
             className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[13px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -605,46 +709,11 @@ export function SearchView() {
                     </div>
                   )}
                   {items.length > 0 && (
-                    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
-                      {items.map((item) => (
-                        <button
-                          key={`${provider.id}-${item.id}`}
-                          type="button"
-                          onClick={() => void openProviderItem(item, provider)}
-                          className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
-                        >
-                          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
-                            {item.poster ? (
-                              <img
-                                src={item.poster}
-                                alt={item.title}
-                                loading="lazy"
-                                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-                              />
-                            ) : (
-                              <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-                                {item.mediaType === "tv" || item.mediaType === "series" ? (
-                                  <Tv className="h-8 w-8" />
-                                ) : (
-                                  <Film className="h-8 w-8" />
-                                )}
-                              </div>
-                            )}
-                          </div>
-                          <div className="p-2.5">
-                            <p className="truncate text-[13px] font-semibold text-[#fafafa]">
-                              {item.title}
-                            </p>
-                            <p className="mt-0.5 text-[11px] text-[#71717a]">
-                              {item.mediaType === "tv" || item.mediaType === "series"
-                                ? "Series"
-                                : "Movie"}
-                              {item.year ? ` · ${item.year}` : ""}
-                            </p>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
+                    <ProviderCardGrid
+                      items={items}
+                      keyPrefix={provider.id}
+                      onSelect={(item) => void openProviderItem(item, provider)}
+                    />
                   )}
                 </div>
               );
@@ -747,44 +816,10 @@ export function SearchView() {
               onAction={providerQuery ? () => setProviderQuery("") : undefined}
             />
           ) : (
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
-              {providerItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => void openProviderItem(item)}
-                  className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
-                >
-                  <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
-                    {item.poster ? (
-                      <img
-                        src={item.poster}
-                        alt={item.title}
-                        loading="lazy"
-                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-                        {item.mediaType === "tv" || item.mediaType === "series" ? (
-                          <Tv className="h-8 w-8" />
-                        ) : (
-                          <Film className="h-8 w-8" />
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-2.5">
-                    <p className="line-clamp-1 text-[13px] font-semibold text-[#fafafa]">
-                      {item.title}
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-[#71717a]">
-                      {item.mediaType === "tv" || item.mediaType === "series" ? "Series" : "Movie"}
-                      {item.year ? ` · ${item.year}` : ""}
-                    </p>
-                  </div>
-                </button>
-              ))}
-            </div>
+            <ProviderCardGrid
+              items={providerItems}
+              onSelect={(item) => void openProviderItem(item)}
+            />
           )}
         </div>
       )}

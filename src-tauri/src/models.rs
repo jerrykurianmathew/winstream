@@ -53,7 +53,7 @@ impl StreamType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityBadge {
     #[serde(rename = "4K")]
     Uhd4k,
@@ -63,14 +63,9 @@ pub enum QualityBadge {
     Hd720p,
     #[serde(rename = "SD")]
     Sd,
+    #[default]
     #[serde(rename = "HLS")]
     Hls,
-}
-
-impl Default for QualityBadge {
-    fn default() -> Self {
-        Self::Hls
-    }
 }
 
 impl QualityBadge {
@@ -95,18 +90,13 @@ impl QualityBadge {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AspectRatio {
+    #[default]
     #[serde(rename = "16:9")]
     Landscape,
     #[serde(rename = "2:3")]
     Poster,
-}
-
-impl Default for AspectRatio {
-    fn default() -> Self {
-        Self::Landscape
-    }
 }
 
 impl AspectRatio {
@@ -397,30 +387,20 @@ pub struct LibrarySnapshot {
     pub simkl_items: Vec<SimklListItem>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayerMode {
+    #[default]
     Builtin,
     Mpv,
 }
 
-impl Default for PlayerMode {
-    fn default() -> Self {
-        Self::Builtin
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioPreference {
+    #[default]
     Sub,
     Dub,
-}
-
-impl Default for AudioPreference {
-    fn default() -> Self {
-        Self::Sub
-    }
 }
 
 fn default_lang_en() -> String {
