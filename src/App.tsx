@@ -1,27 +1,71 @@
 import { Loader2 } from "lucide-react";
 import { Suspense, lazy, useEffect, useRef } from "react";
-import { AddRepoModal } from "./components/AddRepoModal";
-import { MediaDetailDrawer } from "./components/MediaDetailDrawer";
 import { MobileBottomNav } from "./components/MobileBottomNav";
-import { MpvSetupDialog } from "./components/MpvSetupDialog";
 import { Sidebar } from "./components/Sidebar";
-import { SimklConnectModal } from "./components/SimklConnectModal";
 import { ToastViewport } from "./components/ToastViewport";
 import { TopBar } from "./components/TopBar";
 import { isAndroidTvPlatform, moveSpatialFocus } from "./lib/platform";
+import { AppStoreProvider, useAppStore } from "./store/useAppStore";
+import { BrowseView } from "./views/BrowseView";
 
 const VideoPlayerOverlay = lazy(() =>
   import("./components/VideoPlayerOverlay").then((m) => ({
     default: m.VideoPlayerOverlay,
   }))
 );
-import { AppStoreProvider, useAppStore } from "./store/useAppStore";
-import { BrowseView } from "./views/BrowseView";
-import { HistoryView } from "./views/HistoryView";
-import { LibraryView } from "./views/LibraryView";
-import { PluginsView } from "./views/PluginsView";
-import { SearchView } from "./views/SearchView";
-import { SettingsView } from "./views/SettingsView";
+const MediaDetailDrawer = lazy(() =>
+  import("./components/MediaDetailDrawer").then((m) => ({
+    default: m.MediaDetailDrawer,
+  }))
+);
+const AddRepoModal = lazy(() =>
+  import("./components/AddRepoModal").then((m) => ({
+    default: m.AddRepoModal,
+  }))
+);
+const MpvSetupDialog = lazy(() =>
+  import("./components/MpvSetupDialog").then((m) => ({
+    default: m.MpvSetupDialog,
+  }))
+);
+const SimklConnectModal = lazy(() =>
+  import("./components/SimklConnectModal").then((m) => ({
+    default: m.SimklConnectModal,
+  }))
+);
+const SearchView = lazy(() =>
+  import("./views/SearchView").then((m) => ({
+    default: m.SearchView,
+  }))
+);
+const LibraryView = lazy(() =>
+  import("./views/LibraryView").then((m) => ({
+    default: m.LibraryView,
+  }))
+);
+const HistoryView = lazy(() =>
+  import("./views/HistoryView").then((m) => ({
+    default: m.HistoryView,
+  }))
+);
+const PluginsView = lazy(() =>
+  import("./views/PluginsView").then((m) => ({
+    default: m.PluginsView,
+  }))
+);
+const SettingsView = lazy(() =>
+  import("./views/SettingsView").then((m) => ({
+    default: m.SettingsView,
+  }))
+);
+
+function ViewFallback() {
+  return (
+    <div className="flex items-center justify-center py-16">
+      <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
+    </div>
+  );
+}
 
 function AppShell() {
   const {
@@ -178,13 +222,19 @@ function AppShell() {
             <BrowseView />
           </div>
           <div className={activeView !== "browse" && !detailTarget ? "" : "hidden"}>
-            {activeView === "search" && <SearchView />}
-            {activeView === "library" && <LibraryView />}
-            {activeView === "history" && <HistoryView />}
-            {activeView === "plugins" && <PluginsView />}
-            {activeView === "settings" && <SettingsView />}
+            <Suspense fallback={<ViewFallback />}>
+              {activeView === "search" && <SearchView />}
+              {activeView === "library" && <LibraryView />}
+              {activeView === "history" && <HistoryView />}
+              {activeView === "plugins" && <PluginsView />}
+              {activeView === "settings" && <SettingsView />}
+            </Suspense>
           </div>
-          {detailTarget && <MediaDetailDrawer />}
+          {detailTarget && (
+            <Suspense fallback={<ViewFallback />}>
+              <MediaDetailDrawer />
+            </Suspense>
+          )}
         </main>
       </div>
 
@@ -219,9 +269,11 @@ function AppShell() {
           <VideoPlayerOverlay />
         </Suspense>
       )}
-      <MpvSetupDialog />
-      <AddRepoModal />
-      <SimklConnectModal />
+      <Suspense fallback={null}>
+        {mpvDialogOpen && <MpvSetupDialog />}
+        {addRepoModalOpen && <AddRepoModal />}
+        {simklModalOpen && <SimklConnectModal />}
+      </Suspense>
       <ToastViewport />
     </div>
   );
