@@ -31,7 +31,7 @@ export function TopBar() {
 
   const handleSearchChange = (value: string) => {
     setSearchInput(value);
-    if (activeView !== "browse" && activeView !== "search") {
+    if (value.trim() && activeView !== "search") {
       setActiveView("search");
     }
   };
