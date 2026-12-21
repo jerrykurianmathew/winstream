@@ -350,7 +350,7 @@ export function SearchView() {
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-                  {selectedItem.mediaType === "tv" ? (
+                  {selectedItem.mediaType === "tv" || selectedItem.mediaType === "series" ? (
                     <Tv className="h-8 w-8" />
                   ) : (
                     <Film className="h-8 w-8" />
@@ -365,7 +365,11 @@ export function SearchView() {
                   {details?.title ?? selectedItem.title}
                 </h2>
                 <p className="mt-1 text-[12px] text-[#a1a1aa]">
-                  {activeProvider.name} · {selectedItem.mediaType === "tv" ? "Series" : "Movie"}
+                  {activeProvider.name} ·{" "}
+                  {(details?.mediaType ?? selectedItem.mediaType) === "tv" ||
+                  (details?.mediaType ?? selectedItem.mediaType) === "series"
+                    ? "Series"
+                    : "Movie"}
                   {selectedItem.year ? ` · ${selectedItem.year}` : ""}
                 </p>
               </div>
@@ -535,7 +539,7 @@ export function SearchView() {
                       />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-                        {item.mediaType === "tv" ? (
+                        {item.mediaType === "tv" || item.mediaType === "series" ? (
                           <Tv className="h-8 w-8" />
                         ) : (
                           <Film className="h-8 w-8" />
@@ -548,7 +552,7 @@ export function SearchView() {
                       {item.title}
                     </p>
                     <p className="mt-0.5 text-[11px] text-[#71717a]">
-                      {item.mediaType === "tv" ? "Series" : "Movie"}
+                      {item.mediaType === "tv" || item.mediaType === "series" ? "Series" : "Movie"}
                       {item.year ? ` · ${item.year}` : ""}
                     </p>
                   </div>
