@@ -55,6 +55,12 @@ export function SearchView() {
   const [providerLoading, setProviderLoading] = useState(false);
   const [providerError, setProviderError] = useState<string | null>(null);
 
+  const [globalProviderResults, setGlobalProviderResults] = useState<
+    Array<{ provider: ProviderInfo; items: ProviderMediaItem[]; error: string | null }>
+  >([]);
+  const [globalProvidersLoading, setGlobalProvidersLoading] = useState(false);
+
+  const [openedProvider, setOpenedProvider] = useState<ProviderInfo | null>(null);
   const [selectedItem, setSelectedItem] = useState<ProviderMediaItem | null>(null);
   const [details, setDetails] = useState<ProviderMediaDetails | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
@@ -156,8 +162,65 @@ export function SearchView() {
     };
   }, [activeProvider, providerQuery, activeFeed, availableFeeds]);
 
-  const openProviderItem = async (item: ProviderMediaItem) => {
-    if (!activeProvider) return;
+  // Unified global search across all enabled providers when on "All Sources"
+  useEffect(() => {
+    if (selectedProviderId !== "catalog" || providers.length === 0) {
+      setGlobalProviderResults([]);
+      setGlobalProvidersLoading(false);
+      return;
+    }
+    const trimmed = debouncedQuery.trim();
+    if (!trimmed) {
+      setGlobalProviderResults([]);
+      setGlobalProvidersLoading(false);
+      return;
+    }
+    let active = true;
+    setGlobalProvidersLoading(true);
+    void Promise.allSettled(
+      providers.map((p) => searchMedia(p.id, trimmed).then((items) => ({ provider: p, items })))
+    )
+      .then((settled) => {
+        if (!active) return;
+        const mapped = settled.map((res, idx) => {
+          const fallbackProvider = providers[idx];
+          if (res.status === "fulfilled") {
+            const filtered = res.value.items.filter((item) => {
+              const lower = item.mediaType.toLowerCase();
+              if (categoryFilter === "movies") return lower === "movie";
+              if (categoryFilter === "series") return lower === "tv" || lower === "series";
+              return true;
+            });
+            return { provider: res.value.provider, items: filtered, error: null };
+          }
+          return {
+            provider: fallbackProvider ?? { id: String(idx), name: "Provider", kind: "json_rest" },
+            items: [],
+            error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+          };
+        });
+        setGlobalProviderResults(mapped);
+      })
+      .finally(() => {
+        if (active) setGlobalProvidersLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedProviderId, providers, debouncedQuery, categoryFilter]);
+
+  const detailProvider = openedProvider ?? activeProvider;
+
+  const globalProviderTotal = useMemo(
+    () => globalProviderResults.reduce((sum, entry) => sum + entry.items.length, 0),
+    [globalProviderResults]
+  );
+
+  const openProviderItem = async (item: ProviderMediaItem, providerOverride?: ProviderInfo) => {
+    const targetProvider = providerOverride ?? activeProvider;
+    if (!targetProvider) return;
+    setOpenedProvider(targetProvider);
     setSelectedItem(item);
     setDetails(null);
     setDetailsError(null);
@@ -166,7 +229,7 @@ export function SearchView() {
     setSelectedEpisode(null);
     setDetailsLoading(true);
     try {
-      const res = await getMediaDetails(activeProvider.id, item.id);
+      const res = await getMediaDetails(targetProvider.id, item.id);
       setDetails(res);
       if (res.episodes.length > 0) {
         const firstSeason = res.episodes[0]?.season ?? 1;
@@ -174,7 +237,7 @@ export function SearchView() {
       } else {
         setStreamsLoading(true);
         try {
-          const found = await getStreams(activeProvider.id, item.id);
+          const found = await getStreams(targetProvider.id, item.id);
           const sorted = [...found].sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
           setStreams(sorted);
           if (sorted[0]) setSelectedStreamUrl(sorted[0].url);
@@ -190,13 +253,13 @@ export function SearchView() {
   };
 
   const selectEpisode = async (ep: ProviderEpisode) => {
-    if (!activeProvider || !selectedItem) return;
+    if (!detailProvider || !selectedItem) return;
     setSelectedEpisode(ep);
     setStreams([]);
     setSelectedStreamUrl("");
     setStreamsLoading(true);
     try {
-      const found = await getStreams(activeProvider.id, selectedItem.id, ep.id);
+      const found = await getStreams(detailProvider.id, selectedItem.id, ep.id);
       const sorted = [...found].sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
       setStreams(sorted);
       if (sorted[0]) setSelectedStreamUrl(sorted[0].url);
@@ -208,12 +271,12 @@ export function SearchView() {
   };
 
   const handlePlay = async (source: ProviderStreamSource) => {
-    if (!activeProvider || !selectedItem) return;
+    if (!detailProvider || !selectedItem) return;
     setPlayingStream(true);
     try {
       const result = await playProviderStream(source, {
         title: details?.title ?? selectedItem.title,
-        pluginName: activeProvider.name,
+        pluginName: detailProvider.name,
         episodeKey: selectedEpisode?.id,
         episodeTitle: selectedEpisode?.title,
         allSources: streams,
@@ -257,7 +320,7 @@ export function SearchView() {
             Search
           </h1>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-            {activeProvider ? providerItems.length : catalog.length}
+            {activeProvider ? providerItems.length : catalog.length + globalProviderTotal}
           </span>
         </div>
 
@@ -279,6 +342,7 @@ export function SearchView() {
             type="button"
             onClick={() => {
               setSelectedProviderId("catalog");
+              setOpenedProvider(null);
               setSelectedItem(null);
             }}
             className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
@@ -287,7 +351,7 @@ export function SearchView() {
                 : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
             }`}
           >
-            Local Catalog
+            All Sources
           </button>
           {providers.map((p) => {
             const active = selectedProviderId === p.id;
@@ -297,6 +361,7 @@ export function SearchView() {
                 type="button"
                 onClick={() => {
                   setSelectedProviderId(p.id);
+                  setOpenedProvider(null);
                   setSelectedItem(null);
                   setDetails(null);
                   setStreams([]);
@@ -314,55 +379,13 @@ export function SearchView() {
         </div>
       )}
 
-      {!activeProvider ? (
-        <>
-          {(debouncedQuery || languageFilter !== "all") && (
-            <p className="text-[13px] text-[#a1a1aa]">
-              Showing matches
-              {debouncedQuery ? (
-                <>
-                  {" "}
-                  for <span className="font-medium text-[#fafafa]">"{debouncedQuery}"</span>
-                </>
-              ) : null}
-              {categoryFilter !== "all" ? ` in ${categoryFilter}` : ""}
-              {languageFilter === UNTAGGED_LANGUAGE_FILTER
-                ? " (Untagged)"
-                : languageFilter !== "all"
-                  ? ` (${languageFilter})`
-                  : ""}
-              .
-            </p>
-          )}
-
-          <LanguageFilterBanner />
-
-          {bootstrapping || catalogLoading ? (
-            <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
-          ) : catalog.length === 0 ? (
-            <EmptyState
-              icon={Search}
-              title="No matching streams"
-              description="No streams in your enabled repositories matched this query."
-              actionLabel={hasFilters ? "Reset Filters" : "Focus Search"}
-              onAction={() => {
-                if (hasFilters) {
-                  resetFilters();
-                } else {
-                  searchInputRef.current?.focus();
-                }
-              }}
-            />
-          ) : (
-            <MediaGrid items={catalog} />
-          )}
-        </>
-      ) : selectedItem ? (
+      {selectedItem && detailProvider ? (
         <div className="space-y-5">
           <button
             type="button"
             onClick={() => {
               setSelectedItem(null);
+              setOpenedProvider(null);
               setDetails(null);
               setStreams([]);
               setSelectedEpisode(null);
@@ -370,7 +393,7 @@ export function SearchView() {
             className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[13px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
           >
             <ArrowLeft className="h-4 w-4" />
-            <span>Back to {activeProvider.name}</span>
+            <span>Back to {activeProvider ? activeProvider.name : "All Sources"}</span>
           </button>
 
           <div className="flex flex-col gap-5 rounded-2xl border border-[#27272a] bg-[#111114] p-5 md:flex-row">
@@ -398,7 +421,7 @@ export function SearchView() {
                   {details?.title ?? selectedItem.title}
                 </h2>
                 <p className="mt-1 text-[12px] text-[#a1a1aa]">
-                  {activeProvider.name} ·{" "}
+                  {detailProvider.name} ·{" "}
                   {(details?.mediaType ?? selectedItem.mediaType) === "tv" ||
                   (details?.mediaType ?? selectedItem.mediaType) === "series"
                     ? "Series"
@@ -528,6 +551,135 @@ export function SearchView() {
                   );
                 })}
               </div>
+            </div>
+          )}
+        </div>
+      ) : !activeProvider ? (
+        <div className="space-y-6">
+          {(debouncedQuery || languageFilter !== "all") && (
+            <p className="text-[13px] text-[#a1a1aa]">
+              Showing matches
+              {debouncedQuery ? (
+                <>
+                  {" "}
+                  for <span className="font-medium text-[#fafafa]">"{debouncedQuery}"</span>
+                </>
+              ) : null}
+              {categoryFilter !== "all" ? ` in ${categoryFilter}` : ""}
+              {languageFilter === UNTAGGED_LANGUAGE_FILTER
+                ? " (Untagged)"
+                : languageFilter !== "all"
+                  ? ` (${languageFilter})`
+                  : ""}
+              .
+            </p>
+          )}
+
+          <LanguageFilterBanner />
+
+          {/* Unified Provider Results */}
+          {debouncedQuery.trim() && globalProvidersLoading && (
+            <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+              <span>Searching API providers...</span>
+            </div>
+          )}
+
+          {debouncedQuery.trim() &&
+            !globalProvidersLoading &&
+            globalProviderResults.map(({ provider, items, error }) => {
+              if (items.length === 0 && !error) return null;
+              return (
+                <div key={provider.id} className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-[14px] font-semibold text-[#fafafa]">
+                      {provider.name}
+                    </h2>
+                    <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                      {items.length}
+                    </span>
+                  </div>
+                  {error && (
+                    <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-[12px] text-red-300">
+                      {error}
+                    </div>
+                  )}
+                  {items.length > 0 && (
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+                      {items.map((item) => (
+                        <button
+                          key={`${provider.id}-${item.id}`}
+                          type="button"
+                          onClick={() => void openProviderItem(item, provider)}
+                          className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
+                        >
+                          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+                            {item.poster ? (
+                              <img
+                                src={item.poster}
+                                alt={item.title}
+                                loading="lazy"
+                                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+                                {item.mediaType === "tv" || item.mediaType === "series" ? (
+                                  <Tv className="h-8 w-8" />
+                                ) : (
+                                  <Film className="h-8 w-8" />
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          <div className="p-2.5">
+                            <p className="truncate text-[13px] font-semibold text-[#fafafa]">
+                              {item.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-[#71717a]">
+                              {item.mediaType === "tv" || item.mediaType === "series"
+                                ? "Series"
+                                : "Movie"}
+                              {item.year ? ` · ${item.year}` : ""}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+          {/* Local Catalog Results */}
+          {bootstrapping || catalogLoading ? (
+            <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
+          ) : catalog.length === 0 ? (
+            globalProviderTotal === 0 && !globalProvidersLoading ? (
+              <EmptyState
+                icon={Search}
+                title="No matching streams"
+                description="No streams in your enabled repositories or API providers matched this query."
+                actionLabel={hasFilters ? "Reset Filters" : "Focus Search"}
+                onAction={() => {
+                  if (hasFilters) {
+                    resetFilters();
+                  } else {
+                    searchInputRef.current?.focus();
+                  }
+                }}
+              />
+            ) : null
+          ) : (
+            <div className="space-y-3">
+              {globalProviderTotal > 0 && (
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[14px] font-semibold text-[#fafafa]">Local Catalog</h2>
+                  <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                    {catalog.length}
+                  </span>
+                </div>
+              )}
+              <MediaGrid items={catalog} />
             </div>
           )}
         </div>
