@@ -233,6 +233,8 @@ pub struct ProviderEndpoints {
     #[serde(default)]
     pub details: EndpointSpec,
     #[serde(default)]
+    pub seasons: Option<EndpointSpec>,
+    #[serde(default)]
     pub streams: EndpointSpec,
 }
 
@@ -395,6 +397,7 @@ pub fn default_providers_config() -> ProvidersConfigFile {
                         skip_signing: None,
                     },
                     details: EndpointSpec::Path("/api/detail?id={id}".to_string()),
+                    seasons: None,
                     streams: EndpointSpec::Path(
                         "/api/play?id={id}&episode={episode_id}".to_string(),
                     ),
