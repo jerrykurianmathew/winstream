@@ -1183,27 +1183,27 @@ impl MediaProvider for ConfigurableJsonProvider {
         }
 
         if episodes.is_empty() && (media_type == "series" || media_type == "tv") {
-            let root_keys = json
-                .as_object()
-                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            let data_keys = json
-                .get("data")
-                .and_then(Value::as_object)
-                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            let resource_keys = json
-                .get("data")
-                .and_then(|d| d.get("resource"))
-                .and_then(Value::as_object)
-                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
             let seasons_hint = fm.seasons_path.as_deref().unwrap_or("(unset)");
+            let data_node = json.get("data");
+            let detectors_preview = data_node
+                .and_then(|d| d.get("resourceDetectors"))
+                .map(|v| truncate_error_body(&v.to_string(), 300))
+                .unwrap_or_else(|| "null".to_string());
+            let field_val = |name: &str| {
+                data_node
+                    .and_then(|d| d.get(name))
+                    .map(|v| truncate_error_body(&v.to_string(), 100))
+                    .unwrap_or_else(|| "null".to_string())
+            };
             if !description.is_empty() {
                 description.push_str("\n\n");
             }
             description.push_str(&format!(
-                "[Debug: 0 episodes for seasons_path='{seasons_hint}' | root: [{root_keys}] | data: [{data_keys}] | data.resource: [{resource_keys}]]"
+                "[Debug: 0 episodes for seasons_path='{seasons_hint}' | seNum={} | season={} | hasResource={} | playUrl={} | resourceDetectors={detectors_preview}]",
+                field_val("seNum"),
+                field_val("season"),
+                field_val("hasResource"),
+                field_val("playUrl"),
             ));
         }
 
