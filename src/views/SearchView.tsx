@@ -120,6 +120,12 @@ export function SearchView() {
     let active = true;
     const trimmed = providerQuery.trim();
     const useFeed = trimmed === "" && availableFeeds.length > 0;
+    if (trimmed === "" && !useFeed) {
+      setProviderItems([]);
+      setProviderError(null);
+      setProviderLoading(false);
+      return;
+    }
     const feedToLoad = availableFeeds.includes(activeFeed)
       ? activeFeed
       : availableFeeds[0] ?? "home";
@@ -575,8 +581,16 @@ export function SearchView() {
           ) : providerItems.length === 0 ? (
             <EmptyState
               icon={Search}
-              title={`No results from ${activeProvider.name}`}
-              description="Try a different search term or check the provider endpoints in Plugins / Repos."
+              title={
+                providerQuery.trim() === "" && availableFeeds.length === 0
+                  ? `Search ${activeProvider.name}`
+                  : `No results from ${activeProvider.name}`
+              }
+              description={
+                providerQuery.trim() === "" && availableFeeds.length === 0
+                  ? "Type a title above to search, or configure a home/movies/series feed in providers.json."
+                  : "Try a different search term or check the provider endpoints in Plugins / Repos."
+              }
               actionLabel={providerQuery ? "Clear search" : undefined}
               onAction={providerQuery ? () => setProviderQuery("") : undefined}
             />

@@ -397,7 +397,7 @@ pub fn default_providers_config() -> ProvidersConfigFile {
             ProviderConfig {
                 id: "public-demo".to_string(),
                 name: "Public Demo HLS".to_string(),
-                enabled: true,
+                enabled: false,
                 kind: "demo".to_string(),
                 hosts: Vec::new(),
                 endpoints: ProviderEndpoints::default(),
