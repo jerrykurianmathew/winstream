@@ -538,13 +538,28 @@ impl ConfigurableJsonProvider {
 
     fn map_media_item(&self, entry: &Value) -> Option<ProviderMediaItem> {
         let fm = &self.config.field_mappings;
-        let id = extract_string(entry, &fm.id)?;
+        let id = extract_string(entry, &fm.id)
+            .filter(|s| s != "0")
+            .or_else(|| extract_string(entry, "subjectId").filter(|s| s != "0"))
+            .or_else(|| extract_string(entry, "subject_id").filter(|s| s != "0"))
+            .or_else(|| extract_string(entry, "id").filter(|s| s != "0"))?;
         let title = extract_string(entry, &fm.title)?;
-        let poster = extract_string(entry, &fm.poster).unwrap_or_default();
+        let poster = extract_string(entry, &fm.poster)
+            .or_else(|| extract_string(entry, "cover.url"))
+            .or_else(|| extract_string(entry, "cover"))
+            .or_else(|| extract_string(entry, "poster"))
+            .or_else(|| extract_string(entry, "image.url"))
+            .unwrap_or_default();
         let media_type = extract_string(entry, &fm.media_type)
+            .or_else(|| extract_string(entry, "subjectType"))
+            .or_else(|| extract_string(entry, "subject_type"))
+            .or_else(|| extract_string(entry, "type"))
             .map(|s| normalize_media_type(&s))
             .unwrap_or_else(|| "movie".to_string());
-        let year = extract_i32(entry, &fm.year);
+        let year = extract_i32(entry, &fm.year)
+            .or_else(|| extract_i32(entry, "releaseDate"))
+            .or_else(|| extract_i32(entry, "release_date"))
+            .or_else(|| extract_i32(entry, "year"));
 
         Some(ProviderMediaItem {
             id,
@@ -670,11 +685,11 @@ impl ConfigurableJsonProvider {
             }
         }
 
-        // 2. Check sectioned home feeds (e.g. { sections: [{ items: [...] }] })
-        for sec_path in ["sections", "data.sections"] {
+        // 2. Check sectioned home feeds (e.g. { sections: [{ items: [...] }] } or { data: { operatingList: [...] } })
+        for sec_path in ["sections", "data.sections", "data.operatingList", "operatingList"] {
             if let Some(sections) = extract_dot_path(json, sec_path).and_then(Value::as_array) {
                 for section in sections {
-                    for list_key in ["items", "subjects", "results"] {
+                    for list_key in ["items", "subjects", "results", "subjectList"] {
                         if let Some(arr) = section.get(list_key).and_then(Value::as_array) {
                             for entry in arr {
                                 push_unique(entry, &mut items, &mut seen_ids);
@@ -2572,5 +2587,38 @@ mod tests {
         assert_eq!(sec_items[0].id, "10");
         assert_eq!(sec_items[0].media_type, "series");
         assert_eq!(sec_items[1].id, "20");
+
+        let operating_list = serde_json::json!({
+            "code": 0,
+            "data": {
+                "operatingList": [
+                    {
+                        "banner": {
+                            "items": [
+                                { "id": "0", "detailPath": "ifPOvfAvfq9" }
+                            ]
+                        }
+                    },
+                    {
+                        "subjects": [
+                            {
+                                "subjectId": "99",
+                                "title": "Home Movie",
+                                "cover": { "url": "https://img/99.jpg" },
+                                "subjectType": 1,
+                                "releaseDate": "2026-02-01"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let op_items = provider.parse_feed_response(200, &operating_list).unwrap();
+        assert_eq!(op_items.len(), 1);
+        assert_eq!(op_items[0].id, "99");
+        assert_eq!(op_items[0].title, "Home Movie");
+        assert_eq!(op_items[0].poster, "https://img/99.jpg");
+        assert_eq!(op_items[0].media_type, "movie");
+        assert_eq!(op_items[0].year, Some(2026));
     }
 }
