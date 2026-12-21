@@ -599,8 +599,17 @@ impl ConfigurableJsonProvider {
         Ok(items)
     }
 
-    fn parse_streams_response(&self, json: &Value) -> Result<Vec<ProviderStreamSource>, String> {
+    fn parse_streams_response(
+        &self,
+        json: &Value,
+        request_context: Option<&str>,
+    ) -> Result<Vec<ProviderStreamSource>, String> {
         let fm = &self.config.field_mappings;
+        let req_info = request_context
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" [Request: {s}]"))
+            .unwrap_or_default();
 
         let arr = extract_dot_path(json, &fm.streams)
             .and_then(Value::as_array)
@@ -608,7 +617,7 @@ impl ConfigurableJsonProvider {
             .ok_or_else(|| {
                 let snippet = truncate_error_body(&json.to_string(), 250);
                 format!(
-                    "Provider '{}' streams response missing array at '{}'. Response snippet: {}",
+                    "Provider '{}' streams response missing array at '{}'.{req_info} Response snippet: {}",
                     self.config.id, fm.streams, snippet
                 )
             })?;
@@ -684,20 +693,20 @@ impl ConfigurableJsonProvider {
             if filtered_placeholders > 0 {
                 let snippet = truncate_error_body(&json.to_string(), 300);
                 return Err(format!(
-                    "Provider '{}': All returned streams were placeholder/update notices. Response snippet: {snippet}",
+                    "Provider '{}': All returned streams were placeholder/update notices.{req_info} Response snippet: {snippet}",
                     self.config.id
                 ));
             }
             if let Some(first) = arr.first() {
                 let first_snippet = truncate_error_body(&first.to_string(), 300);
                 return Err(format!(
-                    "Provider '{}' returned {} item(s) at '{}' but 0 playable streams (url field '{}'). First item: {}",
+                    "Provider '{}' returned {} item(s) at '{}' but 0 playable streams (url field '{}').{req_info} First item: {}",
                     self.config.id, arr.len(), fm.streams, fm.stream_url, first_snippet
                 ));
             }
             let snippet = truncate_error_body(&json.to_string(), 250);
             return Err(format!(
-                "Provider '{}' returned 0 items at '{}' (url field '{}'). Response snippet: {}",
+                "Provider '{}' returned 0 items at '{}' (url field '{}').{req_info} Response snippet: {}",
                 self.config.id, fm.streams, fm.stream_url, snippet
             ));
         }
@@ -1190,18 +1199,20 @@ impl MediaProvider for ConfigurableJsonProvider {
     ) -> Result<Vec<ProviderStreamSource>, String> {
         let ep_val = episode_id.unwrap_or("");
         let (season_s, episode_s) = parse_season_episode(episode_id);
+        let vars = [
+            ("id", media_id),
+            ("episode_id", ep_val),
+            ("season", season_s.as_str()),
+            ("episode", episode_s.as_str()),
+        ];
+        let method = self.config.endpoints.streams.method();
+        let rendered_path =
+            Self::render_template(self.config.endpoints.streams.path().trim(), &vars, true);
+        let req_ctx = format!("{method} {rendered_path}");
         let json = self
-            .fetch_json_with_fallback(
-                &self.config.endpoints.streams,
-                &[
-                    ("id", media_id),
-                    ("episode_id", ep_val),
-                    ("season", season_s.as_str()),
-                    ("episode", episode_s.as_str()),
-                ],
-            )
+            .fetch_json_with_fallback(&self.config.endpoints.streams, &vars)
             .await?;
-        self.parse_streams_response(&json)
+        self.parse_streams_response(&json, Some(&req_ctx))
     }
 }
 
@@ -1636,7 +1647,7 @@ mod tests {
         // Missing streams path with >250 char payload is truncated to 250 chars + "..."
         let long_blob = "x".repeat(300);
         let missing = serde_json::json!({ "data": { "otherField": long_blob } });
-        let missing_err = provider.parse_streams_response(&missing).unwrap_err();
+        let missing_err = provider.parse_streams_response(&missing, None).unwrap_err();
         assert!(missing_err.contains("missing array at 'data.streams'"));
         assert!(missing_err.contains("otherField"));
         let missing_snippet = missing_err.split("Response snippet: ").nth(1).unwrap();
@@ -1645,7 +1656,10 @@ mod tests {
 
         // Empty streams array returns 0 items + root snippet error
         let empty = serde_json::json!({ "code": 0, "data": { "streams": [], "note": "empty" } });
-        let empty_err = provider.parse_streams_response(&empty).unwrap_err();
+        let empty_err = provider
+            .parse_streams_response(&empty, Some("GET /api/play?subjectId=123&se=0&ep=0"))
+            .unwrap_err();
+        assert!(empty_err.contains("[Request: GET /api/play?subjectId=123&se=0&ep=0]"));
         assert!(empty_err.contains("returned 0 items at 'data.streams'"));
         assert!(empty_err.contains("url field 'url'"));
         assert!(empty_err.contains("\"note\":\"empty\""));
@@ -1660,7 +1674,7 @@ mod tests {
                 ]
             }
         });
-        let mismatch_err = provider.parse_streams_response(&mismatch).unwrap_err();
+        let mismatch_err = provider.parse_streams_response(&mismatch, None).unwrap_err();
         assert!(mismatch_err.contains("returned 2 item(s) at 'data.streams' but 0 playable streams"));
         assert!(mismatch_err.contains("url field 'url'"));
         assert!(mismatch_err.contains("playUrl"));
@@ -1674,7 +1688,7 @@ mod tests {
                 "streams": [{ "url": "https://cdn.example.com/v.m3u8", "quality": "1080p" }]
             }
         });
-        let sources = provider.parse_streams_response(&ok_doc).unwrap();
+        let sources = provider.parse_streams_response(&ok_doc, None).unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].url, "https://cdn.example.com/v.m3u8");
         assert_eq!(sources[0].quality, "1080p");
@@ -1859,7 +1873,7 @@ mod tests {
                 ]
             }
         });
-        let sources = provider.parse_streams_response(&doc).unwrap();
+        let sources = provider.parse_streams_response(&doc, None).unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(
             sources[0].headers.get("Cookie").map(String::as_str),
@@ -1905,7 +1919,7 @@ mod tests {
                 ]
             }
         });
-        let filtered = provider.parse_streams_response(&mixed).unwrap();
+        let filtered = provider.parse_streams_response(&mixed, None).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].url, "https://cdn.example.com/real/movie.mp4");
 
@@ -1918,7 +1932,7 @@ mod tests {
                 ]
             }
         });
-        let err = provider.parse_streams_response(&only_placeholders).unwrap_err();
+        let err = provider.parse_streams_response(&only_placeholders, None).unwrap_err();
         assert!(err.contains("All returned streams were placeholder/update notices"));
         assert!(err.contains("80da52722ee7de7a4303290af6783424.mp4"));
     }
