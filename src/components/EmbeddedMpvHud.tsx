@@ -1,3 +1,4 @@
+import { Window, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
   Check,
@@ -9,16 +10,19 @@ import {
   Maximize,
   Minimize,
   Pause,
+  Pin,
   Play,
   RotateCcw,
   RotateCw,
   SkipForward,
   SlidersHorizontal,
   Subtitles,
+  Upload,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fetchSkipTimes, saveTempSubtitleFile, type SkipInterval } from "../lib/features";
 import { formatSeconds } from "../lib/format";
 import {
   buildTrackDisplayLabels,
@@ -27,6 +31,8 @@ import {
   sortSourcesByAudioPreference,
   trackMatchesLanguageCode,
 } from "../lib/languages";
+import { useMediaSession } from "../lib/mediaSession";
+import { extractChapterSkipIntervals } from "../lib/subtitles";
 import {
   getEmbeddedMpvState,
   handoffEmbeddedMpvExternal,
@@ -35,9 +41,11 @@ import {
   sendEmbeddedMpvCommand,
   startEmbeddedMpv,
   stopEmbeddedMpv,
+  syncEmbeddedMpvBounds,
   toggleEmbeddedMpvFullscreen,
   updateSettings,
 } from "../lib/tauri";
+import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
 import type {
   AudioPreference,
   EmbeddedMpvSnapshot,
@@ -49,6 +57,17 @@ import { PlayerEpisodesMenu } from "./PlayerEpisodesMenu";
 type ActiveMenu = "sources" | "audio" | "subtitles" | "speed" | "episodes" | null;
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+function providerQualityRank(q: string): number {
+  const lower = q.toLowerCase();
+  if (lower.includes("2160") || lower.includes("4k")) return 2160;
+  if (lower.includes("1440") || lower.includes("2k")) return 1440;
+  if (lower.includes("1080")) return 1080;
+  if (lower.includes("720")) return 720;
+  if (lower.includes("480")) return 480;
+  if (lower.includes("360")) return 360;
+  return 500;
+}
 
 export function EmbeddedMpvHud() {
   const [snapshot, setSnapshot] = useState<EmbeddedMpvSnapshot | null>(null);
@@ -62,13 +81,22 @@ export function EmbeddedMpvHud() {
   const [switchingAction, setSwitchingAction] = useState(false);
   const [loadingEpisodeKey, setLoadingEpisodeKey] = useState<string | null>(null);
   const [audioModeOverride, setAudioModeOverride] = useState<AudioPreference | null>(null);
+  const [isPinned, setIsPinned] = useState(false);
+  const [aniskipIntervals, setAniskipIntervals] = useState<SkipInterval[]>([]);
 
   const hideTimerRef = useRef<number | null>(null);
   const osdTimerRef = useRef<number | null>(null);
   const optimisticSeekTimerRef = useRef<number | null>(null);
   const scrubBarRef = useRef<HTMLDivElement | null>(null);
+  const subFileInputRef = useRef<HTMLInputElement | null>(null);
+  const autoSkippedRef = useRef<Set<string>>(new Set());
   const autoAdvancedSessionRef = useRef<string | null>(null);
   const hadPlaybackProgressRef = useRef<boolean>(false);
+  const selectedAudioTrackRef = useRef<{ id: number; lang?: string; title?: string } | null>(null);
+  const pendingRestoreAudioRef = useRef<{
+    targetSessionPrevId: string;
+    track: { id: number; lang?: string; title?: string };
+  } | null>(null);
 
   const clearOptimisticSeek = useCallback(() => {
     if (optimisticSeekTimerRef.current) {
@@ -130,20 +158,30 @@ export function EmbeddedMpvHud() {
 
   // Hydrate initial snapshot and listen to real-time mpv IPC property updates
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let cleanup: (() => void) | undefined;
     let cancelled = false;
+    let receivedEvent = false;
 
     void (async () => {
       try {
-        const initial = await getEmbeddedMpvState();
-        if (!cancelled && initial) {
-          setSnapshot(initial);
-        }
-        unlisten = await onEmbeddedMpvState((next) => {
+        const stopListening = await onEmbeddedMpvState((next) => {
           if (!cancelled) {
+            receivedEvent = true;
             setSnapshot(next);
           }
         });
+        if (cancelled) {
+          stopListening();
+          return;
+        }
+        cleanup = stopListening;
+        const initial = await getEmbeddedMpvState();
+        if (!cancelled && initial && !receivedEvent) {
+          setSnapshot(initial);
+        }
+        if (!cancelled) {
+          void syncEmbeddedMpvBounds().catch(() => {});
+        }
       } catch {
         // Ignore if HUD closed mid-mount
       }
@@ -151,9 +189,46 @@ export function EmbeddedMpvHud() {
 
     return () => {
       cancelled = true;
-      unlisten?.();
+      cleanup?.();
     };
   }, []);
+
+  // Fallback poll while buffering or missing duration so the HUD never stays stuck if an IPC event is missed
+  const needsStatePoll =
+    !snapshot ||
+    (!snapshot.errorMsg && (snapshot.buffering || snapshot.duration <= 0));
+
+  useEffect(() => {
+    if (!needsStatePoll) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void getEmbeddedMpvState()
+        .then((next) => {
+          if (cancelled || !next) return;
+          setSnapshot((prev) => {
+            if (!prev) return next;
+            if (
+              next.sessionId !== prev.sessionId ||
+              next.buffering !== prev.buffering ||
+              next.duration !== prev.duration ||
+              next.currentTime !== prev.currentTime ||
+              next.errorMsg !== prev.errorMsg ||
+              next.playing !== prev.playing
+            ) {
+              return next;
+            }
+            return prev;
+          });
+        })
+        .catch(() => {
+          // Ignore transient poll errors while window is closing
+        });
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [needsStatePoll]);
 
   const nextEpisode = useMemo<EpisodeDetail | null>(() => {
     if (!snapshot?.request.episodeKey || snapshot.episodes.length === 0) return null;
@@ -243,8 +318,108 @@ export function EmbeddedMpvHud() {
     }
   }, []);
 
+  const handleTogglePin = useCallback(async () => {
+    const next = !isPinned;
+    try {
+      await getCurrentWindow().setAlwaysOnTop(next);
+      const mainWin = await Window.getByLabel("main");
+      if (mainWin) await mainWin.setAlwaysOnTop(next);
+      setIsPinned(next);
+      showOsd(next ? "Pinned on top" : "Unpinned");
+    } catch {
+      // Ignore outside Tauri container
+    }
+  }, [isPinned, showOsd]);
+
+  const handleLocalSubtitleFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const savedPath = await saveTempSubtitleFile(file.name, text);
+        sendCmd({ type: "addSubtitleFile", path: savedPath });
+        setActiveMenu(null);
+        showOsd(`Loaded sub: ${file.name}`);
+      } catch (err: unknown) {
+        showOsd(err instanceof Error ? err.message : "Subtitle load failed");
+      }
+    },
+    [sendCmd, showOsd]
+  );
+
+  // Fetch AniSkip intervals when MAL ID + episode number are available
+  const malId = snapshot?.request.externalIds?.malId;
+  const epNum = snapshot?.request.episodeNumber;
+  const sessionDuration = snapshot?.duration ?? 0;
+  useEffect(() => {
+    autoSkippedRef.current.clear();
+    setAniskipIntervals([]);
+    if (!malId || !epNum) return;
+    let cancelled = false;
+    void fetchSkipTimes(malId, epNum, sessionDuration > 10 ? sessionDuration : undefined)
+      .then((res) => {
+        if (!cancelled) setAniskipIntervals(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [malId, epNum, snapshot?.sessionId]);
+
+  const skipIntervals = useMemo(() => {
+    if (aniskipIntervals.length > 0) return aniskipIntervals;
+    return extractChapterSkipIntervals(snapshot?.chapters, snapshot?.duration ?? 0);
+  }, [aniskipIntervals, snapshot?.chapters, snapshot?.duration]);
+
+  const activeSkipInterval = useMemo<SkipInterval | null>(() => {
+    if (!snapshot) return null;
+    const t = snapshot.currentTime;
+    return (
+      skipIntervals.find((iv) => t >= iv.startSecs && t < iv.endSecs - 1.5) ?? null
+    );
+  }, [skipIntervals, snapshot?.currentTime]);
+
+  useEffect(() => {
+    if (!activeSkipInterval || !snapshot?.autoSkipIntro || !snapshot.playing) return;
+    const key = `${snapshot.sessionId}:${activeSkipInterval.kind}:${activeSkipInterval.startSecs}`;
+    if (autoSkippedRef.current.has(key)) return;
+    autoSkippedRef.current.add(key);
+    sendCmd({ type: "seekAbsolute", positionSecs: activeSkipInterval.endSecs });
+    applyOptimisticSeek(activeSkipInterval.endSecs);
+    showOsd(activeSkipInterval.label.replace("Skip ", "Skipped "));
+  }, [activeSkipInterval, applyOptimisticSeek, sendCmd, showOsd, snapshot?.autoSkipIntro, snapshot?.playing, snapshot?.sessionId]);
+
   const effectiveAudioMode: AudioPreference =
     audioModeOverride ?? snapshot?.audioPreference ?? "sub";
+
+  // Restore manually chosen audio track after a quality or episode switch spawns a new mpv session
+  useEffect(() => {
+    const pending = pendingRestoreAudioRef.current;
+    if (!pending || !snapshot || snapshot.audioTracks.length === 0) return;
+    if (snapshot.sessionId === pending.targetSessionPrevId) return;
+
+    const want = pending.track;
+    const byLang = want.lang
+      ? snapshot.audioTracks.find((t) => trackMatchesLanguageCode(t, want.lang!))
+      : undefined;
+    const byTitle = want.title
+      ? snapshot.audioTracks.find(
+          (t) => t.title?.trim().toLowerCase() === want.title!.trim().toLowerCase()
+        )
+      : undefined;
+    const byId = snapshot.audioTracks.find((t) => t.id === want.id);
+    const matched = byLang ?? byTitle ?? byId;
+    if (matched) {
+      selectedAudioTrackRef.current = {
+        id: matched.id,
+        lang: matched.lang,
+        title: matched.title,
+      };
+      if (!matched.selected) {
+        sendCmd({ type: "setAudioTrack", id: matched.id });
+      }
+    }
+    pendingRestoreAudioRef.current = null;
+  }, [sendCmd, snapshot]);
 
   const handleSwitchAudioMode = useCallback(
     (nextMode: AudioPreference) => {
@@ -256,20 +431,43 @@ export function EmbeddedMpvHud() {
         const dubAudio = snapshot.audioTracks.find((t) =>
           trackMatchesLanguageCode(t, snapshot.preferredAudioLang)
         );
-        if (dubAudio && !dubAudio.selected) {
-          sendCmd({ type: "setAudioTrack", id: dubAudio.id });
+        if (dubAudio) {
+          selectedAudioTrackRef.current = {
+            id: dubAudio.id,
+            lang: dubAudio.lang,
+            title: dubAudio.title,
+          };
+          if (!dubAudio.selected) {
+            sendCmd({ type: "setAudioTrack", id: dubAudio.id });
+          }
+          sendCmd({ type: "setSubtitleTrack", id: null });
+          showOsd("Mode: Dub");
+        } else {
+          sendCmd({ type: "setSubtitleTrack", id: null });
+          showOsd(`Dub (${snapshot.preferredAudioLang.toUpperCase()}) not found · Subtitles Off`);
         }
-        sendCmd({ type: "setSubtitleTrack", id: null });
-        showOsd("Mode: Dub");
       } else {
         if (snapshot.audioTracks.length > 1) {
-          const jaAudio = snapshot.audioTracks.find((t) => trackMatchesLanguageCode(t, "ja"));
+          const isAnime = snapshot.request.category === "anime";
+          const jaAudio = isAnime
+            ? snapshot.audioTracks.find((t) => trackMatchesLanguageCode(t, "ja"))
+            : undefined;
+          const originalTagged = snapshot.audioTracks.find((t) =>
+            /\borig(?:inal)?\b/i.test(t.title ?? "")
+          );
           const nonDubAudio = snapshot.audioTracks.find(
             (t) => !trackMatchesLanguageCode(t, snapshot.preferredAudioLang)
           );
-          const targetAudio = jaAudio ?? nonDubAudio;
-          if (targetAudio && !targetAudio.selected) {
-            sendCmd({ type: "setAudioTrack", id: targetAudio.id });
+          const targetAudio = jaAudio ?? originalTagged ?? nonDubAudio ?? snapshot.audioTracks[0];
+          if (targetAudio) {
+            selectedAudioTrackRef.current = {
+              id: targetAudio.id,
+              lang: targetAudio.lang,
+              title: targetAudio.title,
+            };
+            if (!targetAudio.selected) {
+              sendCmd({ type: "setAudioTrack", id: targetAudio.id });
+            }
           }
         }
         if (
@@ -294,6 +492,16 @@ export function EmbeddedMpvHud() {
   const handleSelectSource = useCallback(
     async (src: StreamSource) => {
       if (!snapshot || switchingAction) return;
+      const activeAudio =
+        selectedAudioTrackRef.current ??
+        snapshot.audioTracks.find((t) => t.selected) ??
+        null;
+      if (activeAudio) {
+        pendingRestoreAudioRef.current = {
+          targetSessionPrevId: snapshot.sessionId,
+          track: { id: activeAudio.id, lang: activeAudio.lang, title: activeAudio.title },
+        };
+      }
       setActiveMenu(null);
       setSwitchingAction(true);
       try {
@@ -331,14 +539,26 @@ export function EmbeddedMpvHud() {
       try {
         let epSources = ep.sources;
         if (epSources.length === 0) {
-          const res = await resolveMediaStreams(
-            snapshot.request.pluginId,
-            snapshot.request.itemId,
-            snapshot.request.category,
-            ep.stremioVideoId,
-            snapshot.stremioType
-          );
-          epSources = res.sources;
+          if (snapshot.request.pluginId.startsWith("provider:")) {
+            const providerId = snapshot.request.pluginId.slice("provider:".length);
+            const found = await getStreams(
+              providerId,
+              snapshot.request.itemId,
+              ep.episodeKey
+            );
+            epSources = [...found]
+              .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
+              .map((s) => mapProviderStreamToStreamSource(s, snapshot.request.pluginName));
+          } else {
+            const res = await resolveMediaStreams(
+              snapshot.request.pluginId,
+              snapshot.request.itemId,
+              snapshot.request.category,
+              ep.stremioVideoId,
+              snapshot.stremioType
+            );
+            epSources = res.sources;
+          }
         }
         epSources = sortSourcesByAudioPreference(
           epSources,
@@ -349,6 +569,16 @@ export function EmbeddedMpvHud() {
         if (!src) {
           showOsd(`No playable stream for ${ep.episodeKey}`);
           return;
+        }
+        const activeAudio =
+          selectedAudioTrackRef.current ??
+          snapshot.audioTracks.find((t) => t.selected) ??
+          null;
+        if (activeAudio) {
+          pendingRestoreAudioRef.current = {
+            targetSessionPrevId: snapshot.sessionId,
+            track: { id: activeAudio.id, lang: activeAudio.lang, title: activeAudio.title },
+          };
         }
         setActiveMenu(null);
         await startEmbeddedMpv({
@@ -384,6 +614,29 @@ export function EmbeddedMpvHud() {
     if (!nextEpisode) return;
     await handleSelectEpisode(nextEpisode);
   }, [handleSelectEpisode, nextEpisode]);
+
+  useMediaSession({
+    active: Boolean(snapshot?.active),
+    title: snapshot?.request.title ?? "WinStream",
+    artist: snapshot?.request.episodeTitle
+      ? `${snapshot.request.episodeTitle} · ${snapshot.request.pluginName}`
+      : snapshot?.request.pluginName,
+    artworkUrl: snapshot?.request.posterUrl,
+    playing: Boolean(snapshot?.playing),
+    onPlay: () => {
+      if (snapshot && !snapshot.playing) togglePlayPause();
+    },
+    onPause: () => {
+      if (snapshot && snapshot.playing) togglePlayPause();
+    },
+    onSeekBackward: () => seekRelative(-10),
+    onSeekForward: () => seekRelative(10),
+    onNextTrack: nextEpisode ? () => void handlePlayNextEpisode() : undefined,
+    onSeekTo: (secs) => {
+      sendCmd({ type: "seekAbsolute", positionSecs: secs });
+      applyOptimisticSeek(secs);
+    },
+  });
 
   // Track episode auto-advance on EOF cleanly
   useEffect(() => {
@@ -537,7 +790,11 @@ export function EmbeddedMpvHud() {
   }
 
   const isInitialLoad =
-    (snapshot.buffering && snapshot.duration <= 0 && !snapshot.errorMsg) || switchingAction;
+    (snapshot.buffering &&
+      snapshot.duration <= 0 &&
+      snapshot.currentTime <= 0 &&
+      !snapshot.errorMsg) ||
+    switchingAction;
 
   const displayTime =
     isScrubbing && scrubPreviewSecs !== null
@@ -706,6 +963,11 @@ export function EmbeddedMpvHud() {
                         key={`aid-${trk.id}`}
                         type="button"
                         onClick={() => {
+                          selectedAudioTrackRef.current = {
+                            id: trk.id,
+                            lang: trk.lang,
+                            title: trk.title,
+                          };
                           sendCmd({ type: "setAudioTrack", id: trk.id });
                           setActiveMenu(null);
                           showOsd(`Audio: ${trackLabel}`);
@@ -724,71 +986,163 @@ export function EmbeddedMpvHud() {
             </div>
           )}
 
-          {snapshot.subtitleTracks.length > 0 && (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveMenu((prev) => (prev === "subtitles" ? null : "subtitles"))
-                }
-                aria-label="Subtitles"
-                title={
-                  selectedSub
-                    ? `Subtitles: ${subtitleLabels.get(selectedSub.id) ?? formatTrackLabel(selectedSub, "Subtitle")}`
-                    : "Subtitles"
-                }
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium ${
-                  selectedSub
-                    ? "border-indigo-400/50 bg-indigo-500/30 text-white"
-                    : "border-white/15 bg-black/60 text-white hover:bg-white/15"
-                }`}
-              >
-                <Subtitles className="h-3.5 w-3.5" />
-                <span>CC</span>
-              </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() =>
+                setActiveMenu((prev) => (prev === "subtitles" ? null : "subtitles"))
+              }
+              aria-label="Subtitles"
+              title={
+                selectedSub
+                  ? `Subtitles: ${subtitleLabels.get(selectedSub.id) ?? formatTrackLabel(selectedSub, "Subtitle")}`
+                  : "Subtitles"
+              }
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium ${
+                selectedSub
+                  ? "border-indigo-400/50 bg-indigo-500/30 text-white"
+                  : "border-white/15 bg-black/60 text-white hover:bg-white/15"
+              }`}
+            >
+              <Subtitles className="h-3.5 w-3.5" />
+              <span>CC</span>
+            </button>
 
-              {activeMenu === "subtitles" && (
-                <div className="absolute top-11 right-0 z-30 max-h-72 w-56 overflow-y-auto rounded-xl border border-[#27272a] bg-[#18181b]/95 p-2 shadow-2xl backdrop-blur-md">
-                  <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
-                    Subtitles
-                  </p>
+            <input
+              ref={subFileInputRef}
+              type="file"
+              accept=".srt,.vtt,.ass,.ssa,.sub"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void handleLocalSubtitleFile(file);
+              }}
+            />
+
+            {activeMenu === "subtitles" && (
+              <div className="absolute top-11 right-0 z-30 max-h-96 w-60 overflow-y-auto rounded-xl border border-[#27272a] bg-[#18181b]/95 p-2 shadow-2xl backdrop-blur-md">
+                <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
+                  Subtitles
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sendCmd({ type: "setSubtitleTrack", id: null });
+                    setActiveMenu(null);
+                    showOsd("Subtitles: Off");
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                >
+                  <span>Off</span>
+                  {!selectedSub && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                </button>
+                {snapshot.subtitleTracks.map((trk) => {
+                  const subLabel =
+                    subtitleLabels.get(trk.id) ?? formatTrackLabel(trk, "Subtitle");
+                  return (
+                    <button
+                      key={`sid-${trk.id}`}
+                      type="button"
+                      onClick={() => {
+                        sendCmd({ type: "setSubtitleTrack", id: trk.id });
+                        setActiveMenu(null);
+                        showOsd(`Subtitles: ${subLabel}`);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                    >
+                      <span className="truncate">{subLabel}</span>
+                      {trk.selected && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                      )}
+                    </button>
+                  );
+                })}
+
+                <div className="mt-2 space-y-2 border-t border-[#27272a] pt-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      sendCmd({ type: "setSubtitleTrack", id: null });
-                      setActiveMenu(null);
-                      showOsd("Subtitles: Off");
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                    onClick={() => subFileInputRef.current?.click()}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-indigo-300 hover:bg-[#27272a]"
                   >
-                    <span>Off</span>
-                    {!selectedSub && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Load Local .srt / .vtt</span>
                   </button>
-                  {snapshot.subtitleTracks.map((trk) => {
-                    const subLabel =
-                      subtitleLabels.get(trk.id) ?? formatTrackLabel(trk, "Subtitle");
-                    return (
+
+                  <div className="px-2">
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-[#71717a]">
+                      <span>Timing Delay</span>
+                      <span className="font-mono text-[#d4d4d8] tabular-nums">
+                        {(snapshot.subtitleDelay ?? 0).toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="flex gap-1">
                       <button
-                        key={`sid-${trk.id}`}
                         type="button"
                         onClick={() => {
-                          sendCmd({ type: "setSubtitleTrack", id: trk.id });
-                          setActiveMenu(null);
-                          showOsd(`Subtitles: ${subLabel}`);
+                          const next = (snapshot.subtitleDelay ?? 0) - 0.5;
+                          sendCmd({ type: "setSubtitleDelay", delaySecs: next });
+                          showOsd(`Sub delay: ${next.toFixed(1)}s`);
                         }}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#fafafa] hover:bg-[#27272a]"
                       >
-                        <span className="truncate">{subLabel}</span>
-                        {trk.selected && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                        )}
+                        -0.5s
                       </button>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sendCmd({ type: "setSubtitleDelay", delaySecs: 0 });
+                          showOsd("Sub delay: 0.0s");
+                        }}
+                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#a1a1aa] hover:bg-[#27272a] hover:text-[#fafafa]"
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = (snapshot.subtitleDelay ?? 0) + 0.5;
+                          sendCmd({ type: "setSubtitleDelay", delaySecs: next });
+                          showOsd(`Sub delay: ${next.toFixed(1)}s`);
+                        }}
+                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#fafafa] hover:bg-[#27272a]"
+                      >
+                        +0.5s
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="px-2 pb-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Size</span>
+                    <div className="flex gap-1">
+                      {[
+                        { label: "S", val: 0.8 },
+                        { label: "M", val: 1.0 },
+                        { label: "L", val: 1.25 },
+                        { label: "XL", val: 1.5 },
+                      ].map((sz) => (
+                        <button
+                          key={sz.label}
+                          type="button"
+                          onClick={() => {
+                            sendCmd({ type: "setSubtitleScale", scale: sz.val });
+                            showOsd(`Sub size: ${sz.label}`);
+                          }}
+                          className={`h-7 flex-1 rounded text-[11px] font-medium ${
+                            Math.abs((snapshot.subtitleScale ?? 1.0) - sz.val) < 0.08
+                              ? "bg-[#6366f1] text-white"
+                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                          }`}
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
+          </div>
 
           <div className="relative">
             <button
@@ -822,6 +1176,20 @@ export function EmbeddedMpvHud() {
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => void handleTogglePin()}
+            title={isPinned ? "Unpin always-on-top" : "Pin window always on top"}
+            aria-label="Toggle always on top"
+            className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${
+              isPinned
+                ? "border-indigo-400/50 bg-indigo-500/30 text-white"
+                : "border-white/15 bg-black/60 text-zinc-200 hover:bg-white/15"
+            }`}
+          >
+            <Pin className="h-3.5 w-3.5" />
+          </button>
 
           <button
             type="button"
@@ -953,6 +1321,23 @@ export function EmbeddedMpvHud() {
           <div className="absolute top-6 rounded-lg border border-white/15 bg-black/80 px-4 py-1.5 text-[13px] font-medium text-white shadow-lg backdrop-blur-sm">
             {osdText}
           </div>
+        )}
+
+        {activeSkipInterval && !snapshot.errorMsg && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              sendCmd({ type: "seekAbsolute", positionSecs: activeSkipInterval.endSecs });
+              applyOptimisticSeek(activeSkipInterval.endSecs);
+              showOsd(activeSkipInterval.label);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="pointer-events-auto absolute right-6 bottom-4 inline-flex h-10 items-center gap-2 rounded-lg border border-white/25 bg-black/80 px-4 text-[13px] font-semibold text-white shadow-xl backdrop-blur-sm transition-colors hover:bg-[#6366f1]"
+          >
+            <SkipForward className="h-4 w-4" />
+            <span>{activeSkipInterval.label}</span>
+          </button>
         )}
       </div>
 

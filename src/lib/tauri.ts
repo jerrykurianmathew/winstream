@@ -153,10 +153,6 @@ export function removeRepo(repoId: string): Promise<void> {
   return callCommand<void>("remove_repo", { repoId });
 }
 
-export function restoreDemoRepo(): Promise<RepositorySummary> {
-  return callCommand<RepositorySummary>("restore_demo_repo");
-}
-
 export function checkMpvStatus(customPath?: string): Promise<MpvStatus> {
   return callCommand<MpvStatus>("check_mpv_status", { customPath });
 }
@@ -280,6 +276,10 @@ export function getEmbeddedMpvState(): Promise<EmbeddedMpvSnapshot | null> {
 
 export function toggleEmbeddedMpvFullscreen(): Promise<boolean> {
   return callCommand<boolean>("embedded_mpv_toggle_fullscreen");
+}
+
+export function syncEmbeddedMpvBounds(): Promise<void> {
+  return callCommand<void>("embedded_mpv_sync_bounds");
 }
 
 export function stopEmbeddedMpv(): Promise<number> {

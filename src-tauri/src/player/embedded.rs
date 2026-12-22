@@ -3,7 +3,7 @@
 use crate::error::AppError;
 use crate::models::{
     AppSettings, AudioPreference, EmbeddedMpvCommand, EmbeddedMpvSnapshot, EmbeddedMpvStartPayload,
-    LaunchResult, MpvProgressEvent, MpvTrackInfo, PlayRequest, SubtitleTrack,
+    LaunchResult, MpvChapterInfo, MpvProgressEvent, MpvTrackInfo, PlayRequest, SubtitleTrack,
 };
 use crate::player::mpv::{
     build_language_preference_args, cleanup_temp_files, compute_pct, detect_mpv,
@@ -240,6 +240,10 @@ impl EmbeddedMpvManager {
             is_fullscreen,
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
+            chapters: Vec::new(),
+            subtitle_delay: 0.0,
+            subtitle_scale: 1.0,
+            auto_skip_intro: settings.auto_skip_intro,
             audio_preference: settings.audio_preference,
             preferred_audio_lang: settings.preferred_audio_lang.clone(),
             preferred_subtitle_lang: settings.preferred_subtitle_lang.clone(),
@@ -287,20 +291,24 @@ impl EmbeddedMpvManager {
         let db_clone = db.clone();
         let tracker_clone = tracker.clone();
 
+        let req_scrobble = req_clone.clone();
+        let tracker_scrobble = tracker_clone.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = tracker_clone
+            let _ = tracker_scrobble
                 .scrobble(ScrobbleEvent {
                     action: ScrobbleAction::Start,
-                    title: req_clone.title.clone(),
-                    category: req_clone.category,
-                    season_number: req_clone.season_number,
-                    episode_number: req_clone.episode_number,
+                    title: req_scrobble.title,
+                    category: req_scrobble.category,
+                    season_number: req_scrobble.season_number,
+                    episode_number: req_scrobble.episode_number,
                     progress_pct: 0.0,
-                    external_ids: req_clone.external_ids.clone(),
+                    external_ids: req_scrobble.external_ids,
                     completed: false,
                 })
                 .await;
+        });
 
+        tauri::async_runtime::spawn(async move {
             run_embedded_pipe_loop(
                 app_clone,
                 inner_clone,
@@ -360,9 +368,7 @@ impl EmbeddedMpvManager {
         tracker: &Arc<dyn TrackerProvider>,
     ) -> Result<f64, AppError> {
         let (final_pos, duration, session_id_opt, request_opt) = {
-            let mut guard = self.inner.lock().map_err(|e| AppError::StorageError {
-                message: format!("Embedded player lock poisoned: {e}"),
-            })?;
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation = guard.generation.saturating_add(1);
             if let Some(tx) = guard.cmd_tx.take() {
                 let _ = tx.send("{\"command\":[\"quit\"]}\n".to_string());
@@ -434,7 +440,8 @@ impl EmbeddedMpvManager {
     }
 
     pub fn stop_sync(&self, app: &AppHandle) {
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation = guard.generation.saturating_add(1);
             if let Some(tx) = guard.cmd_tx.take() {
                 let _ = tx.send("{\"command\":[\"quit\"]}\n".to_string());
@@ -573,6 +580,15 @@ fn serialize_ipc_command(cmd: &EmbeddedMpvCommand) -> String {
             Some(sid) => json!({ "command": ["set_property", "sid", sid] }),
             None => json!({ "command": ["set_property", "sid", "no"] }),
         },
+        EmbeddedMpvCommand::SetSubtitleDelay { delay_secs } => {
+            json!({ "command": ["set_property", "sub-delay", delay_secs.clamp(-60.0, 60.0)] })
+        }
+        EmbeddedMpvCommand::SetSubtitleScale { scale } => {
+            json!({ "command": ["set_property", "sub-scale", scale.clamp(0.5, 2.5)] })
+        }
+        EmbeddedMpvCommand::AddSubtitleFile { path } => {
+            json!({ "command": ["sub-add", path, "select"] })
+        }
     };
     format!("{val}\n")
 }
@@ -747,9 +763,12 @@ pub fn is_opaque_track_title(raw: &str) -> bool {
 
     let mut stem = trimmed;
     for ext in [".vtt", ".srt", ".ass", ".ssa", ".sub", ".m3u8", ".txt", ".sup"] {
-        if stem.len() > ext.len() && stem[stem.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            stem = &stem[..stem.len() - ext.len()];
-            break;
+        if stem.len() > ext.len() {
+            let split_at = stem.len() - ext.len();
+            if stem.is_char_boundary(split_at) && stem[split_at..].eq_ignore_ascii_case(ext) {
+                stem = &stem[..split_at];
+                break;
+            }
         }
     }
 
@@ -920,7 +939,7 @@ async fn run_embedded_pipe_loop(
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let mut client = None;
-    for _ in 0..50 {
+    for _ in 0..100 {
         {
             if let Ok(g) = inner.lock() {
                 if g.generation != my_generation {
@@ -940,6 +959,7 @@ async fn run_embedded_pipe_loop(
     }
 
     let Some(pipe) = client else {
+        eprintln!("[WinStream embedded-mpv] Failed to connect to IPC pipe '{pipe_name}' after 8s");
         let should_emit = inner
             .lock()
             .ok()
@@ -986,13 +1006,22 @@ async fn run_embedded_pipe_loop(
         r#"{"command":["observe_property",10,"track-list"]}"#,
         "\n",
         r#"{"command":["observe_property",11,"eof-reached"]}"#,
+        "\n",
+        r#"{"command":["observe_property",12,"chapter-list"]}"#,
+        "\n",
+        r#"{"command":["observe_property",13,"sub-delay"]}"#,
+        "\n",
+        r#"{"command":["observe_property",14,"sub-scale"]}"#,
         "\n"
     );
-    if writer.write_all(observe_cmds.as_bytes()).await.is_err() {
+    if let Err(e) = writer.write_all(observe_cmds.as_bytes()).await {
+        eprintln!("[WinStream embedded-mpv] Failed to write observe_property commands: {e}");
         return;
     }
+    let _ = writer.flush().await;
 
-    let mut lines = BufReader::new(reader).lines();
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw_line = Vec::<u8>::with_capacity(4096);
     let mut last_flush = Instant::now();
     let mut last_emit = Instant::now();
     let mut last_paused = false;
@@ -1023,21 +1052,54 @@ async fn run_embedded_pipe_loop(
                 let Some(cmd_line) = maybe_cmd else {
                     break;
                 };
-                if writer.write_all(cmd_line.as_bytes()).await.is_err() {
+                if let Err(e) = writer.write_all(cmd_line.as_bytes()).await {
+                    eprintln!("[WinStream embedded-mpv] Failed to write command to IPC pipe: {e}");
                     break;
                 }
                 let _ = writer.flush().await;
             }
-            line_res = lines.next_line() => {
-                let Ok(Some(line)) = line_res else {
-                    break;
-                };
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            read_res = buf_reader.read_until(b'\n', &mut raw_line) => {
+                match read_res {
+                    Ok(0) => {
+                        eprintln!("[WinStream embedded-mpv] IPC pipe EOF");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[WinStream embedded-mpv] IPC pipe read error: {e}");
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&raw_line);
+                let parsed = serde_json::from_str::<Value>(line.trim_end());
+                raw_line.clear();
+                let Ok(msg) = parsed else {
                     continue;
                 };
                 let event = msg.get("event").and_then(Value::as_str).unwrap_or("");
-                if event == "seek" || event == "playback-restart" {
+                if event == "seek" {
                     force_time_emit = true;
+                    continue;
+                }
+                if event == "playback-restart" {
+                    force_time_emit = true;
+                    core_idle = false;
+                    let snap_opt = inner.lock().ok().and_then(|mut g| {
+                        if g.generation != my_generation {
+                            return None;
+                        }
+                        let snap = g.snapshot.as_mut()?;
+                        let next_buffering = !eof_reached && paused_for_cache;
+                        if snap.buffering && !next_buffering {
+                            snap.buffering = false;
+                            return Some(snap.clone());
+                        }
+                        None
+                    });
+                    if let Some(snap) = snap_opt {
+                        last_emit = Instant::now();
+                        emit_state(&app, &snap);
+                    }
                     continue;
                 }
                 if event == "end-file" {
@@ -1084,10 +1146,16 @@ async fn run_embedded_pipe_loop(
                     }
                     let snap = g.snapshot.as_mut()?;
 
+                    let prev_buffering = snap.buffering;
+
                     match prop {
                         "time-pos" => {
                             if let Some(pos) = data.and_then(Value::as_f64) {
-                                snap.current_time = pos.max(0.0);
+                                let clamped = pos.max(0.0);
+                                if clamped > snap.current_time && snap.playing && !paused_for_cache && !eof_reached {
+                                    core_idle = false;
+                                }
+                                snap.current_time = clamped;
                                 if force_time_emit {
                                     immediate_emit = true;
                                     force_time_emit = false;
@@ -1223,11 +1291,48 @@ async fn run_embedded_pipe_loop(
                                 eof_reached = false;
                             }
                         }
+                        "chapter-list" => {
+                            let mut chapters = Vec::new();
+                            if let Some(arr) = data.and_then(Value::as_array) {
+                                for entry in arr {
+                                    let title = entry
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let time_secs = entry
+                                        .get("time")
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(-1.0);
+                                    if time_secs >= 0.0 && time_secs.is_finite() {
+                                        chapters.push(MpvChapterInfo { title, time_secs });
+                                    }
+                                }
+                            }
+                            snap.chapters = chapters;
+                            immediate_emit = true;
+                        }
+                        "sub-delay" => {
+                            if let Some(d) = data.and_then(Value::as_f64) {
+                                snap.subtitle_delay = d;
+                                immediate_emit = true;
+                            }
+                        }
+                        "sub-scale" => {
+                            if let Some(sc) = data.and_then(Value::as_f64) {
+                                snap.subtitle_scale = sc;
+                                immediate_emit = true;
+                            }
+                        }
                         _ => {}
                     }
 
                     let prev_completed = completed;
                     snap.buffering = !eof_reached && (paused_for_cache || (core_idle && snap.playing));
+                    if snap.buffering != prev_buffering {
+                        immediate_emit = true;
+                    }
                     if snap.duration > 0.0 && compute_pct(snap.current_time, snap.duration) >= threshold_pct {
                         completed = true;
                     }
@@ -1556,8 +1661,8 @@ fn sync_windows_geometry(app: &AppHandle, raw_host: isize) {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, IsIconic, MoveWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SW_HIDE,
+        GetClientRect, IsIconic, MoveWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     };
 
     let app_ui = app.clone();
@@ -1618,7 +1723,7 @@ fn sync_windows_geometry(app: &AppHandle, raw_host: isize) {
                     pt.y,
                     width,
                     height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
                 );
             }
         }
@@ -1764,5 +1869,43 @@ mod tests {
         // Embedded subtitle with hex hash title -> stripped hash title while preserving lang
         assert_eq!(subs[2].title, None);
         assert_eq!(subs[2].lang.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_track_titles_without_panicking() {
+        let titles = [
+            "Español",
+            "日本語",
+            "العربية",
+            "한국어",
+            "中文",
+            "Français",
+            "café.srt",
+        ];
+
+        for title in titles {
+            assert!(!is_opaque_track_title(title), "unexpected opaque for {title}");
+        }
+
+        let track_json = json!(titles
+            .iter()
+            .enumerate()
+            .map(|(i, title)| {
+                json!({
+                    "id": (i + 1) as i64,
+                    "type": "sub",
+                    "title": title,
+                    "lang": "und",
+                    "selected": i == 0,
+                    "external": false
+                })
+            })
+            .collect::<Vec<_>>());
+
+        let (_, subs) = parse_mpv_tracks(Some(&track_json), None);
+        assert_eq!(subs.len(), titles.len());
+        for (sub, expected) in subs.iter().zip(titles.iter()) {
+            assert_eq!(sub.title.as_deref(), Some(*expected));
+        }
     }
 }

@@ -1,6 +1,7 @@
-import { Code2, FolderGit2, Plus, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
+import { Activity, Code2, FolderGit2, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
+import { testProviderHealth, type ProviderHealthReport } from "../lib/features";
 import { formatRelativeTime } from "../lib/format";
 import {
   getProvidersConfigJson,
@@ -20,7 +21,6 @@ export function PluginsView() {
     toggleRepository,
     refreshRepository,
     removeRepository,
-    restoreDemo,
     pushToast,
   } = useAppStore();
 
@@ -32,7 +32,30 @@ export function PluginsView() {
   const [editorJson, setEditorJson] = useState("");
   const [editorError, setEditorError] = useState<string | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
-  const hasDemo = repositories.some((r) => r.id === "winstream-demo");
+  const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
+  const [healthReports, setHealthReports] = useState<Record<string, ProviderHealthReport>>({});
+
+  const handleTestProvider = async (providerId: string) => {
+    setTestingProviderId(providerId);
+    try {
+      const report = await testProviderHealth(providerId);
+      setHealthReports((prev) => ({ ...prev, [providerId]: report }));
+      const failed = report.results.filter((r) => !r.ok).length;
+      if (failed === 0) {
+        pushToast("success", `${report.providerName}: all endpoints healthy`);
+      } else {
+        pushToast("info", `${report.providerName}: ${failed} endpoint check(s) flagged`);
+      }
+    } catch (err: unknown) {
+      pushToast(
+        "error",
+        "Health check failed",
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setTestingProviderId(null);
+    }
+  };
 
   const loadNativeProviders = useCallback(async () => {
     try {
@@ -111,16 +134,6 @@ export function PluginsView() {
         </div>
 
         <div className="flex items-center gap-2.5">
-          {!hasDemo && (
-            <button
-              type="button"
-              onClick={() => void restoreDemo()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Restore Demo Streams</span>
-            </button>
-          )}
           <button
             type="button"
             onClick={() => setAddRepoModalOpen(true)}
@@ -167,19 +180,52 @@ export function PluginsView() {
             </button>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="space-y-2">
           {nativeProviders.length === 0 ? (
             <span className="text-[12px] text-[#71717a]">No enabled native providers.</span>
           ) : (
-            nativeProviders.map((p) => (
-              <span
-                key={p.id}
-                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-200"
-              >
-                <span>{p.name}</span>
-                <span className="font-mono text-[10px] text-indigo-300/75">{p.kind}</span>
-              </span>
-            ))
+            nativeProviders.map((p) => {
+              const report = healthReports[p.id];
+              const isTesting = testingProviderId === p.id;
+              return (
+                <div
+                  key={p.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12px] font-medium text-[#fafafa]">{p.name}</span>
+                    <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                      {p.kind}
+                    </span>
+                    {report &&
+                      report.results.map((r) => (
+                        <span
+                          key={`${p.id}-${r.endpoint}`}
+                          title={r.error ?? `${r.itemCount} items in ${r.latencyMs}ms`}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                            r.ok
+                              ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                              : "border border-rose-500/30 bg-rose-500/10 text-rose-300"
+                          }`}
+                        >
+                          {r.endpoint}: {r.ok ? `${r.itemCount} (${r.latencyMs}ms)` : "err"}
+                        </span>
+                      ))}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isTesting}
+                    onClick={() => void handleTestProvider(p.id)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+                  >
+                    <Activity
+                      className={`h-3 w-3 ${isTesting ? "animate-pulse text-indigo-400" : "text-indigo-400"}`}
+                    />
+                    <span>{isTesting ? "Testing..." : "Test"}</span>
+                  </button>
+                </div>
+              );
+            })
           )}
         </div>
       </div>
@@ -188,11 +234,9 @@ export function PluginsView() {
         <EmptyState
           icon={FolderGit2}
           title="No repositories installed"
-          description="Add a WinStream JSON repository URL, import a local manifest, or restore the built-in demo streams."
+          description="Add a WinStream JSON repository URL or import a local manifest."
           actionLabel="Add Repository"
           onAction={() => setAddRepoModalOpen(true)}
-          secondaryLabel="Restore Demo Streams"
-          onSecondary={() => void restoreDemo()}
         />
       ) : (
         <div className="space-y-3">

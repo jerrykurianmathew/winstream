@@ -214,6 +214,8 @@ export interface AppSettings {
   audioPreference: AudioPreference;
   preferredAudioLang: string;
   preferredSubtitleLang: string;
+  preferredQuality: string;
+  autoSkipIntro: boolean;
 }
 
 export type AppSettingsPatch = Partial<AppSettings>;
@@ -379,6 +381,11 @@ export interface MpvTrackInfo {
   external: boolean;
 }
 
+export interface MpvChapterInfo {
+  title: string;
+  timeSecs: number;
+}
+
 export interface EmbeddedMpvStartPayload {
   request: PlayRequest;
   sources: StreamSource[];
@@ -404,6 +411,10 @@ export interface EmbeddedMpvSnapshot {
   isFullscreen: boolean;
   audioTracks: MpvTrackInfo[];
   subtitleTracks: MpvTrackInfo[];
+  chapters?: MpvChapterInfo[];
+  subtitleDelay?: number;
+  subtitleScale?: number;
+  autoSkipIntro?: boolean;
   audioPreference: AudioPreference;
   preferredAudioLang: string;
   preferredSubtitleLang: string;
@@ -418,7 +429,10 @@ export type EmbeddedMpvCommand =
   | { type: "toggleMute" }
   | { type: "setSpeed"; rate: number }
   | { type: "setAudioTrack"; id: number }
-  | { type: "setSubtitleTrack"; id: number | null };
+  | { type: "setSubtitleTrack"; id: number | null }
+  | { type: "setSubtitleDelay"; delaySecs: number }
+  | { type: "setSubtitleScale"; scale: number }
+  | { type: "addSubtitleFile"; path: string };
 
 export interface LanguageScanProgressEvent {
   scanned: number;

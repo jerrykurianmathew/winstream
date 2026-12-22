@@ -1,5 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { hasNativeAndroidPlayer, launchNativeAndroidPlayer } from "./androidPlayer";
+import type {
+  ExternalIds,
+  PlayRequest,
+  QualityBadge,
+  StreamSource,
+  StreamType,
+} from "../types/media";
 
 export interface ProviderInfo {
   id: string;
@@ -18,6 +24,9 @@ export interface ProviderMediaItem {
   poster: string;
   mediaType: "movie" | "tv" | string;
   year?: number | null;
+  genres?: string[];
+  section?: string | null;
+  language?: string | null;
 }
 
 export interface ProviderEpisode {
@@ -27,6 +36,11 @@ export interface ProviderEpisode {
   title: string;
 }
 
+export interface ProviderDubVariant {
+  id: string;
+  label: string;
+}
+
 export interface ProviderMediaDetails {
   id: string;
   title: string;
@@ -34,6 +48,7 @@ export interface ProviderMediaDetails {
   description: string;
   mediaType: "movie" | "tv" | string;
   episodes: ProviderEpisode[];
+  dubs?: ProviderDubVariant[];
 }
 
 export interface ProviderSubtitleTrack {
@@ -115,64 +130,73 @@ export function playStream(source: ProviderStreamSource): Promise<PlayStreamResu
   return invoke<PlayStreamResult>("play_stream", { source });
 }
 
-export async function playProviderStream(
+export function mapProviderQualityToBadge(quality: string): QualityBadge {
+  const lower = quality.toLowerCase();
+  if (lower.includes("2160") || lower.includes("4k")) return "4K";
+  if (lower.includes("1440") || lower.includes("1080") || lower.includes("2k")) return "1080p";
+  if (lower.includes("720")) return "720p";
+  if (lower.includes("480") || lower.includes("360") || lower.includes("sd")) return "SD";
+  return "HLS";
+}
+
+export function mapProviderStreamToStreamSource(
   source: ProviderStreamSource,
-  meta: {
-    title: string;
-    pluginName: string;
-    episodeKey?: string;
-    episodeTitle?: string;
-    allSources?: ProviderStreamSource[];
-    scrobbleThreshold?: number;
-    preferredAudioLang?: string;
-    preferredSubtitleLang?: string;
-    audioPreference?: "sub" | "dub";
+  pluginName: string
+): StreamSource {
+  const headers: Record<string, string> = { ...(source.headers ?? {}) };
+  if (source.referer && !headers["Referer"] && !headers["referer"]) {
+    headers["Referer"] = source.referer;
   }
-): Promise<PlayStreamResult> {
-  const result = await playStream(source);
-
-  if (result.mode === "mobile-handoff" && hasNativeAndroidPlayer()) {
-    const sourceList = meta.allSources && meta.allSources.length > 0 ? meta.allSources : [result.source];
-    const mapped = sourceList.map((src) => {
-      const headers: Record<string, string> = { ...(src.headers ?? {}) };
-      if (src.referer && !headers["Referer"] && !headers["referer"]) {
-        headers["Referer"] = src.referer;
-      }
-      if (src.userAgent && !headers["User-Agent"] && !headers["user-agent"]) {
-        headers["User-Agent"] = src.userAgent;
-      }
-      return {
-        url: src.url,
-        label: `${meta.pluginName} · ${src.quality}`,
-        quality: src.quality,
-        streamType: (src.url.toLowerCase().includes(".m3u8") ? "hls" : "auto") as "hls" | "auto",
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
-        subtitles: src.subtitles.map((s) => ({
-          url: s.url,
-          label: s.lang || "Subtitle",
-          lang: s.lang || "und",
-        })),
-      };
-    });
-    const selectedIdx = Math.max(
-      0,
-      mapped.findIndex((s) => s.url === result.source.url)
-    );
-
-    await launchNativeAndroidPlayer({
-      title: meta.title,
-      episodeKey: meta.episodeKey,
-      episodeTitle: meta.episodeTitle,
-      pluginName: meta.pluginName,
-      scrobbleThreshold: meta.scrobbleThreshold ?? 85,
-      hasNextEpisode: false,
-      selectedSourceIndex: selectedIdx,
-      preferredAudioLang: meta.preferredAudioLang ?? "en",
-      preferredSubtitleLang: meta.preferredSubtitleLang ?? "en",
-      audioPreference: meta.audioPreference ?? "sub",
-      sources: mapped,
-    });
+  if (source.userAgent && !headers["User-Agent"] && !headers["user-agent"]) {
+    headers["User-Agent"] = source.userAgent;
   }
+  const streamType: StreamType = source.url.toLowerCase().includes(".m3u8") ? "hls" : "mp4";
+  return {
+    label: `${pluginName} · ${source.quality}`,
+    url: source.url,
+    streamType,
+    quality: mapProviderQualityToBadge(source.quality),
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
+    subtitles: source.subtitles.map((s) => ({
+      url: s.url,
+      label: s.lang || "Subtitle",
+      lang: s.lang || undefined,
+    })),
+  };
+}
 
-  return result;
+export function buildProviderPlayRequest(params: {
+  provider: ProviderInfo;
+  item: ProviderMediaItem;
+  source: ProviderStreamSource;
+  title?: string;
+  posterUrl?: string;
+  episode?: ProviderEpisode | null;
+  resumeSecs?: number;
+  externalIds?: ExternalIds;
+}): { request: PlayRequest; mappedSource: StreamSource } {
+  const { provider, item, source, episode } = params;
+  const lowerType = item.mediaType.toLowerCase();
+  const isSeries = lowerType === "tv" || lowerType === "series" || Boolean(episode);
+  const mappedSource = mapProviderStreamToStreamSource(source, provider.name);
+  const request: PlayRequest = {
+    pluginId: `provider:${provider.id}`,
+    pluginName: provider.name,
+    itemId: item.id,
+    title: params.title ?? item.title,
+    episodeKey: episode?.id,
+    episodeTitle: episode?.title,
+    seasonNumber: episode?.season,
+    episodeNumber: episode?.episode,
+    category: isSeries ? "series" : "movies",
+    streamUrl: mappedSource.url,
+    streamType: mappedSource.streamType,
+    quality: mappedSource.quality,
+    posterUrl: params.posterUrl || item.poster || undefined,
+    headers: mappedSource.headers,
+    subtitles: mappedSource.subtitles,
+    resumeSecs: params.resumeSecs,
+    externalIds: params.externalIds ?? {},
+  };
+  return { request, mappedSource };
 }

@@ -407,6 +407,10 @@ fn default_lang_en() -> String {
     "en".to_string()
 }
 
+fn default_quality_auto() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -423,6 +427,10 @@ pub struct AppSettings {
     pub preferred_audio_lang: String,
     #[serde(default = "default_lang_en")]
     pub preferred_subtitle_lang: String,
+    #[serde(default = "default_quality_auto")]
+    pub preferred_quality: String,
+    #[serde(default)]
+    pub auto_skip_intro: bool,
 }
 
 impl Default for AppSettings {
@@ -437,6 +445,8 @@ impl Default for AppSettings {
             audio_preference: AudioPreference::Sub,
             preferred_audio_lang: default_lang_en(),
             preferred_subtitle_lang: default_lang_en(),
+            preferred_quality: default_quality_auto(),
+            auto_skip_intro: false,
         }
     }
 }
@@ -453,6 +463,8 @@ pub struct AppSettingsPatch {
     pub audio_preference: Option<AudioPreference>,
     pub preferred_audio_lang: Option<String>,
     pub preferred_subtitle_lang: Option<String>,
+    pub preferred_quality: Option<String>,
+    pub auto_skip_intro: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,6 +632,13 @@ pub struct MpvTrackInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MpvChapterInfo {
+    pub title: String,
+    pub time_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EmbeddedMpvStartPayload {
     pub request: PlayRequest,
     pub sources: Vec<StreamSource>,
@@ -647,10 +666,22 @@ pub struct EmbeddedMpvSnapshot {
     pub is_fullscreen: bool,
     pub audio_tracks: Vec<MpvTrackInfo>,
     pub subtitle_tracks: Vec<MpvTrackInfo>,
+    #[serde(default)]
+    pub chapters: Vec<MpvChapterInfo>,
+    #[serde(default)]
+    pub subtitle_delay: f64,
+    #[serde(default = "default_sub_scale")]
+    pub subtitle_scale: f64,
+    #[serde(default)]
+    pub auto_skip_intro: bool,
     pub audio_preference: AudioPreference,
     pub preferred_audio_lang: String,
     pub preferred_subtitle_lang: String,
     pub error_msg: Option<String>,
+}
+
+fn default_sub_scale() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,6 +695,9 @@ pub enum EmbeddedMpvCommand {
     SetSpeed { rate: f64 },
     SetAudioTrack { id: i64 },
     SetSubtitleTrack { id: Option<i64> },
+    SetSubtitleDelay { delay_secs: f64 },
+    SetSubtitleScale { scale: f64 },
+    AddSubtitleFile { path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

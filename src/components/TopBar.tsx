@@ -128,7 +128,7 @@ export function TopBar() {
             aria-label="Filter by language"
             value={languageFilter}
             onChange={(e) => handleLanguageChange(e.target.value)}
-            className={`h-8 max-w-[175px] appearance-none rounded-lg border pr-7 pl-8 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+            className={`h-8 max-w-[175px] appearance-none rounded-lg border pr-7 pl-8 text-[12px] font-medium [color-scheme:dark] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
               languageFilter !== "all"
                 ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/20"
                 : "border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"

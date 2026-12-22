@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Bookmark,
   Check,
+  Download,
   ExternalLink,
   Film,
   Loader2,
@@ -17,7 +18,9 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { sortStreamSourcesByPreferredQuality, startDownload } from "../lib/features";
 import { formatProgressPct, formatSeconds, formatSimklStatusLabel } from "../lib/format";
+import { PlaylistPickerButton } from "./PlaylistPickerButton";
 import {
   classifyStreamSubDub,
   extractAudioLanguagesFromSourceLabel,
@@ -129,17 +132,23 @@ export function MediaDetailDrawer() {
     };
   }, [detailTarget, patchCatalogItemAudio]);
 
-  const orderedSources = useMemo(
-    () =>
-      detail?.sources
-        ? sortSourcesByAudioPreference(
-            detail.sources,
-            settings.audioPreference,
-            settings.preferredAudioLang
-          )
-        : [],
-    [detail?.sources, settings.audioPreference, settings.preferredAudioLang]
-  );
+  const orderedSources = useMemo(() => {
+    if (!detail?.sources) return [];
+    const byAudio = sortSourcesByAudioPreference(
+      detail.sources,
+      settings.audioPreference,
+      settings.preferredAudioLang
+    );
+    return sortStreamSourcesByPreferredQuality(
+      byAudio,
+      settings.preferredQuality ?? "auto"
+    );
+  }, [
+    detail?.sources,
+    settings.audioPreference,
+    settings.preferredAudioLang,
+    settings.preferredQuality,
+  ]);
 
   const sourceLangMeta = useMemo(() => {
     const counts = new Map<string, number>();
@@ -845,6 +854,53 @@ export function MediaDetailDrawer() {
                     />
                     <span>{item.isFavorite ? "Favorited" : "Favorite"}</span>
                   </button>
+
+                  <PlaylistPickerButton
+                    providerId={item.pluginId}
+                    mediaId={item.itemId}
+                    title={item.title}
+                    posterUrl={item.posterUrl ?? null}
+                    mediaType={item.category}
+                  />
+
+                  {(activeSource?.url ?? item.streamUrl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = activeSource?.url ?? item.streamUrl;
+                        if (!url) return;
+                        void startDownload({
+                          pluginId: item.pluginId,
+                          pluginName: item.pluginName,
+                          itemId: item.itemId,
+                          title: item.title,
+                          category: item.category,
+                          posterUrl: item.posterUrl,
+                          sourceUrl: url,
+                          headers: activeSource?.headers,
+                        })
+                          .then(() =>
+                            pushToast(
+                              "success",
+                              "Download started",
+                              "Track progress in Library → Downloads"
+                            )
+                          )
+                          .catch((err: unknown) =>
+                            pushToast(
+                              "error",
+                              "Download failed",
+                              err instanceof Error ? err.message : String(err)
+                            )
+                          );
+                      }}
+                      title="Download direct MP4/MKV for offline viewing"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181b]/85 px-3.5 text-[12px] font-medium text-[#fafafa] backdrop-blur-sm hover:border-white/30 hover:bg-[#27272a]"
+                    >
+                      <Download className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>Download</span>
+                    </button>
+                  )}
 
                   <div
                     role="group"

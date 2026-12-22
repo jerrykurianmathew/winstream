@@ -413,71 +413,55 @@ pub fn default_providers_config() -> ProvidersConfigFile {
 
     ProvidersConfigFile {
         version: 1,
-        providers: vec![
-            ProviderConfig {
-                id: "public-demo".to_string(),
-                name: "Public Demo HLS".to_string(),
-                enabled: false,
-                kind: "demo".to_string(),
-                hosts: Vec::new(),
-                endpoints: ProviderEndpoints::default(),
-                headers: HashMap::new(),
-                field_mappings: FieldMappings::default(),
-                signing: None,
-                auth: None,
-                build_tag_prefix: None,
-                build_tag_suffix: None,
-            },
-            ProviderConfig {
-                id: "custom-json-template".to_string(),
-                name: "Custom REST API (Template)".to_string(),
-                enabled: false,
-                kind: "json_rest".to_string(),
-                hosts: vec![
-                    "https://api-primary.example.com".to_string(),
-                    "https://api-backup.example.com".to_string(),
-                ],
-                endpoints: ProviderEndpoints {
-                    search: EndpointSpec::Detailed {
-                        path: "/api/search".to_string(),
-                        method: Some("POST".to_string()),
-                        body_template: Some(r#"{"keyword":"{query}","page":1}"#.to_string()),
-                        headers: None,
-                        skip_signing: None,
-                    },
-                    details: EndpointSpec::Path("/api/detail?id={id}".to_string()),
-                    seasons: None,
-                    streams: EndpointSpec::Path(
-                        "/api/play?id={id}&episode={episode_id}".to_string(),
-                    ),
-                    home: None,
-                    movies: None,
-                    series: None,
-                    captions: None,
+        providers: vec![ProviderConfig {
+            id: "custom-json-template".to_string(),
+            name: "Custom REST API (Template)".to_string(),
+            enabled: false,
+            kind: "json_rest".to_string(),
+            hosts: vec![
+                "https://api-primary.example.com".to_string(),
+                "https://api-backup.example.com".to_string(),
+            ],
+            endpoints: ProviderEndpoints {
+                search: EndpointSpec::Detailed {
+                    path: "/api/search".to_string(),
+                    method: Some("POST".to_string()),
+                    body_template: Some(r#"{"keyword":"{query}","page":1}"#.to_string()),
+                    headers: None,
+                    skip_signing: None,
                 },
-                headers: template_headers,
-                field_mappings: FieldMappings {
-                    search_items: "data.items".to_string(),
-                    streams: "data.streams".to_string(),
-                    ..FieldMappings::default()
-                },
-                signing: Some(SigningConfig {
-                    algorithm: "hmac-sha256".to_string(),
-                    encoding: "hex".to_string(),
-                    header_name: "X-Signature".to_string(),
-                    timestamp_header: Some("X-Timestamp".to_string()),
-                    secret_key: "replace-with-your-api-secret".to_string(),
-                    secret_key_encoding: None,
-                    mode: None,
-                    header_format: None,
-                    body_hash_max_bytes: None,
-                    format: "{method}:{path}:{timestamp}:{body}".to_string(),
-                }),
-                auth: None,
-                build_tag_prefix: None,
-                build_tag_suffix: None,
+                details: EndpointSpec::Path("/api/detail?id={id}".to_string()),
+                seasons: None,
+                streams: EndpointSpec::Path(
+                    "/api/play?id={id}&episode={episode_id}".to_string(),
+                ),
+                home: None,
+                movies: None,
+                series: None,
+                captions: None,
             },
-        ],
+            headers: template_headers,
+            field_mappings: FieldMappings {
+                search_items: "data.items".to_string(),
+                streams: "data.streams".to_string(),
+                ..FieldMappings::default()
+            },
+            signing: Some(SigningConfig {
+                algorithm: "hmac-sha256".to_string(),
+                encoding: "hex".to_string(),
+                header_name: "X-Signature".to_string(),
+                timestamp_header: Some("X-Timestamp".to_string()),
+                secret_key: "replace-with-your-api-secret".to_string(),
+                secret_key_encoding: None,
+                mode: None,
+                header_format: None,
+                body_hash_max_bytes: None,
+                format: "{method}:{path}:{timestamp}:{body}".to_string(),
+            }),
+            auth: None,
+            build_tag_prefix: None,
+            build_tag_suffix: None,
+        }],
     }
 }
 

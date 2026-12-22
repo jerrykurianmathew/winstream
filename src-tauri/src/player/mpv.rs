@@ -26,7 +26,12 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
 pub const INSTALL_COMMAND: &str = "winget install --id shinchiro.mpv -e";
+#[cfg(target_os = "macos")]
+pub const INSTALL_COMMAND: &str = "brew install mpv";
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub const INSTALL_COMMAND: &str = "mpv";
 
 pub struct WindowsMpvPlayer;
 
@@ -160,7 +165,11 @@ pub fn detect_mpv(custom_path: Option<&str>) -> MpvStatus {
 
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
-            for candidate in ["mpv.exe", "mpv.com"] {
+            #[cfg(windows)]
+            let candidates: &[&str] = &["mpv.exe", "mpv.com"];
+            #[cfg(not(windows))]
+            let candidates: &[&str] = &["mpv"];
+            for candidate in candidates {
                 let full = dir.join(candidate);
                 if full.is_file() {
                     return MpvStatus {
@@ -170,6 +179,25 @@ pub fn detect_mpv(custom_path: Option<&str>) -> MpvStatus {
                         install_command: INSTALL_COMMAND.to_string(),
                     };
                 }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for mac_path in [
+            "/opt/homebrew/bin/mpv",
+            "/usr/local/bin/mpv",
+            "/Applications/mpv.app/Contents/MacOS/mpv",
+        ] {
+            let p = Path::new(mac_path);
+            if p.is_file() {
+                return MpvStatus {
+                    found: true,
+                    executable_path: Some(mac_path.to_string()),
+                    custom_path_invalid: false,
+                    install_command: INSTALL_COMMAND.to_string(),
+                };
             }
         }
     }
@@ -700,7 +728,7 @@ mod tests {
         let status = detect_mpv(Some(r"C:\nonexistent-winstream-dir\mpv.exe"));
         assert!(!status.found);
         assert!(status.custom_path_invalid);
-        assert_eq!(status.install_command, "winget install --id shinchiro.mpv -e");
+        assert_eq!(status.install_command, INSTALL_COMMAND);
     }
 
     #[test]

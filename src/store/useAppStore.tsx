@@ -1,4 +1,4 @@
-import {
+﻿import {
   createContext,
   startTransition,
   useCallback,
@@ -13,6 +13,8 @@ import {
   hasNativeAndroidPlayer,
   launchNativeAndroidPlayer,
 } from "../lib/androidPlayer";
+import { isWindowsPlatform } from "../lib/platform";
+import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
 import {
   addRepoFromJson,
   addRepoFromUrl,
@@ -36,7 +38,6 @@ import {
   removeRepo,
   reportPlaybackProgress,
   resolveMediaStreams,
-  restoreDemoRepo,
   simklDisconnect,
   simklSyncNow,
   simklUpdateListStatus,
@@ -126,6 +127,7 @@ interface AppStoreValue {
   setCategoryFilter: (cat: CategoryFilter) => void;
   setLanguageFilter: (lang: string) => void;
   setIncludeUntaggedInLanguageFilter: (include: boolean) => void;
+  setProviderLanguageItems: (items: CatalogItem[]) => void;
   setLaunchingPlayback: (state: LaunchingPlaybackState | null) => void;
   resetFilters: () => void;
   detectCatalogLanguages: () => Promise<void>;
@@ -154,7 +156,6 @@ interface AppStoreValue {
   toggleRepository: (repoId: string, enabled: boolean) => Promise<void>;
   refreshRepository: (repoId: string) => Promise<void>;
   removeRepository: (repoId: string) => Promise<void>;
-  restoreDemo: () => Promise<void>;
 
   recheckMpv: (customPath?: string) => Promise<MpvStatus>;
   saveSettings: (patch: AppSettingsPatch) => Promise<AppSettings>;
@@ -179,6 +180,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   audioPreference: "sub",
   preferredAudioLang: "en",
   preferredSubtitleLang: "en",
+  preferredQuality: "auto",
+  autoSkipIntro: false,
 };
 
 const DEFAULT_MPV: MpvStatus = {
@@ -218,6 +221,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const [repositories, setRepositories] = useState<RepositorySummary[]>([]);
   const [rawCatalog, setRawCatalog] = useState<CatalogItem[]>([]);
+  const [providerLanguageItems, setProviderLanguageItems] = useState<CatalogItem[]>([]);
   const [history, setHistory] = useState<WatchHistoryEntry[]>([]);
   const [library, setLibrary] = useState<LibrarySnapshot>({ favorites: [], simklItems: [] });
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -243,9 +247,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const queryRef = useRef(debouncedQuery);
   const categoryRef = useRef(categoryFilter);
   const historyRef = useRef(history);
+  const rawCatalogRef = useRef(rawCatalog);
+  const libraryRef = useRef(library);
   queryRef.current = debouncedQuery;
   categoryRef.current = categoryFilter;
   historyRef.current = history;
+  rawCatalogRef.current = rawCatalog;
+  libraryRef.current = library;
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -431,8 +439,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     };
   }, [refreshAll]);
 
-  const availableLanguages = useMemo(() => collectAvailableLanguages(rawCatalog), [rawCatalog]);
-  const untaggedLanguageCount = useMemo(() => countUntaggedItems(rawCatalog), [rawCatalog]);
+  const languageCatalogPool = useMemo(
+    () => (providerLanguageItems.length > 0 ? [...rawCatalog, ...providerLanguageItems] : rawCatalog),
+    [providerLanguageItems, rawCatalog]
+  );
+  const availableLanguages = useMemo(
+    () => collectAvailableLanguages(languageCatalogPool),
+    [languageCatalogPool]
+  );
+  const untaggedLanguageCount = useMemo(
+    () => countUntaggedItems(languageCatalogPool),
+    [languageCatalogPool]
+  );
 
   const catalog = useMemo(
     () => filterItemsByLanguage(rawCatalog, languageFilter, includeUntaggedInLanguageFilter),
@@ -526,9 +544,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       try {
         await launchMpv(request);
         const label = request.episodeTitle
-          ? `${request.title} — ${request.episodeTitle}`
+          ? `${request.title} â€” ${request.episodeTitle}`
           : request.title;
-        pushToast("success", `Launched in mpv — ${label}`);
+        pushToast("success", `Launched in mpv â€” ${label}`);
         await refreshAll();
         return true;
       } catch (err) {
@@ -574,7 +592,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     async (request: PlayRequest, options?: PlayOptions) => {
       const useExternal = Boolean(options?.forceExternal || settings.defaultPlayer === "mpv");
       const subtitle = request.episodeKey
-        ? `${request.episodeKey}${request.episodeTitle ? ` · ${request.episodeTitle}` : ""}`
+        ? `${request.episodeKey}${request.episodeTitle ? ` Â· ${request.episodeTitle}` : ""}`
         : request.pluginName;
 
       setPlayingItemId(request.itemId);
@@ -693,20 +711,32 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           if (requestedEp) {
             setLaunchingPlayback({
               title: request.title,
-              subtitle: `${requestedEp.episodeKey} · ${requestedEp.title}`,
+              subtitle: `${requestedEp.episodeKey} Â· ${requestedEp.title}`,
               stage: "Resolving episode...",
             });
             try {
               let nextSources = requestedEp.sources;
               if (nextSources.length === 0) {
-                const resolved = await resolveMediaStreams(
-                  request.pluginId,
-                  request.itemId,
-                  request.category,
-                  requestedEp.stremioVideoId,
-                  options?.stremioType
-                );
-                nextSources = resolved.sources;
+                if (request.pluginId.startsWith("provider:")) {
+                  const providerId = request.pluginId.slice("provider:".length);
+                  const found = await getStreams(
+                    providerId,
+                    request.itemId,
+                    requestedEp.episodeKey
+                  );
+                  nextSources = found.map((s) =>
+                    mapProviderStreamToStreamSource(s, request.pluginName)
+                  );
+                } else {
+                  const resolved = await resolveMediaStreams(
+                    request.pluginId,
+                    request.itemId,
+                    request.category,
+                    requestedEp.stremioVideoId,
+                    options?.stremioType
+                  );
+                  nextSources = resolved.sources;
+                }
               }
               nextSources = sortSourcesByAudioPreference(
                 nextSources,
@@ -750,7 +780,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        if (mpvStatus.found) {
+        if (isWindowsPlatform() && mpvStatus.found) {
           try {
             await startEmbeddedMpv({
               request,
@@ -764,7 +794,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             const parsed = parseIpcError(err);
             pushToast(
               "info",
-              "Falling back to WebView2 player",
+              "Falling back to built-in player",
               parsed.message
             );
           }
@@ -959,42 +989,49 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       });
 
       try {
-        const detail = await getMediaDetail(entry.pluginId, entry.itemId);
-        stremioType = detail.stremioType;
-        posterUrl = detail.item.posterUrl ?? entry.posterUrl;
-        episodes = detail.seasons.flatMap((s) => s.episodes);
-        if (entry.episodeKey) {
-          const ep = episodes.find((e) => e.episodeKey === entry.episodeKey);
-          sources = ep?.sources ?? [];
-          if (sources.length === 0) {
-            const resolved = await resolveMediaStreams(
-              entry.pluginId,
-              entry.itemId,
-              detail.item.category,
-              ep?.stremioVideoId,
-              detail.stremioType
-            );
-            sources = resolved.sources;
-          }
+        if (entry.pluginId.startsWith("provider:")) {
+          const providerId = entry.pluginId.slice("provider:".length);
+          const resolved = await getStreams(providerId, entry.itemId, entry.episodeKey);
+          sources = resolved.map((s) => mapProviderStreamToStreamSource(s, entry.pluginName));
+          matchedSource = sources.find((s) => s.url === entry.streamUrl) ?? sources[0];
         } else {
-          sources = detail.sources;
-          if (sources.length === 0) {
-            const resolved = await resolveMediaStreams(
-              entry.pluginId,
-              entry.itemId,
-              detail.item.category,
-              undefined,
-              detail.stremioType
-            );
-            sources = resolved.sources;
+          const detail = await getMediaDetail(entry.pluginId, entry.itemId);
+          stremioType = detail.stremioType;
+          posterUrl = detail.item.posterUrl ?? entry.posterUrl;
+          episodes = detail.seasons.flatMap((s) => s.episodes);
+          if (entry.episodeKey) {
+            const ep = episodes.find((e) => e.episodeKey === entry.episodeKey);
+            sources = ep?.sources ?? [];
+            if (sources.length === 0) {
+              const resolved = await resolveMediaStreams(
+                entry.pluginId,
+                entry.itemId,
+                detail.item.category,
+                ep?.stremioVideoId,
+                detail.stremioType
+              );
+              sources = resolved.sources;
+            }
+          } else {
+            sources = detail.sources;
+            if (sources.length === 0) {
+              const resolved = await resolveMediaStreams(
+                entry.pluginId,
+                entry.itemId,
+                detail.item.category,
+                undefined,
+                detail.stremioType
+              );
+              sources = resolved.sources;
+            }
           }
+          sources = sortSourcesByAudioPreference(
+            sources,
+            settings.audioPreference,
+            settings.preferredAudioLang
+          );
+          matchedSource = sources.find((s) => s.url === entry.streamUrl) ?? sources[0];
         }
-        sources = sortSourcesByAudioPreference(
-          sources,
-          settings.audioPreference,
-          settings.preferredAudioLang
-        );
-        matchedSource = sources.find((s) => s.url === entry.streamUrl) ?? sources[0];
       } catch {
         // Entry may belong to a removed repo; fall back directly to saved streamUrl
       }
@@ -1069,6 +1106,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           )
         );
       });
+
+      const item =
+        rawCatalogRef.current.find((c) => c.pluginId === pluginId && c.itemId === itemId) ??
+        libraryRef.current.favorites.find((c) => c.pluginId === pluginId && c.itemId === itemId);
+      window.dispatchEvent(
+        new CustomEvent("winstream:favorite-toggled", {
+          detail: {
+            pluginId,
+            itemId,
+            nowFav,
+            title: item?.title,
+            posterUrl: item?.posterUrl ?? null,
+            mediaType: item?.category,
+          },
+        })
+      );
+
       void getLibrarySnapshot()
         .then((snap) => setLibrary(snap))
         .catch(() => {});
@@ -1136,16 +1190,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     },
     [pushToast, refreshAll]
   );
-
-  const restoreDemo = useCallback(async () => {
-    try {
-      const summary = await restoreDemoRepo();
-      await refreshAll();
-      pushToast("success", "Restored demo streams", `${summary.itemCount} verified HLS streams`);
-    } catch (err) {
-      pushToast("error", "Failed to restore demo streams", parseIpcError(err).message);
-    }
-  }, [pushToast, refreshAll]);
 
   const recheckMpv = useCallback(
     async (customPath?: string) => {
@@ -1258,6 +1302,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setCategoryFilter,
       setLanguageFilter,
       setIncludeUntaggedInLanguageFilter,
+      setProviderLanguageItems,
       setLaunchingPlayback,
       resetFilters,
       detectCatalogLanguages,
@@ -1286,7 +1331,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       toggleRepository,
       refreshRepository,
       removeRepository,
-      restoreDemo,
 
       recheckMpv,
       saveSettings,
@@ -1350,7 +1394,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       toggleRepository,
       refreshRepository,
       removeRepository,
-      restoreDemo,
       recheckMpv,
       saveSettings,
       syncSimkl,

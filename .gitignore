@@ -12,6 +12,7 @@ src-tauri/gen/
 .env
 .env.local
 .env.*.local
+providers.local.json
 secrets.json
 *.db
 *.db-shm

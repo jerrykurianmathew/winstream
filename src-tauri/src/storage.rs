@@ -1,4 +1,3 @@
-use crate::demo::{DEMO_REPO_ID, DEMO_REPO_JSON};
 use crate::error::AppError;
 use crate::models::{
     AppSettings, AppSettingsPatch, AspectRatio, CatalogItem, CatalogPage, EpisodeDetail,
@@ -6,7 +5,7 @@ use crate::models::{
     RepositorySummary, SeasonDetail, SimklListItem, SimklStatus, StorageDiagnostics, StreamSource,
     StreamType, SubtitleTrack, WatchHistoryEntry,
 };
-use crate::repo::{validate_repository, validate_repository_with_options};
+use crate::repo::validate_repository_with_options;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -45,7 +44,7 @@ impl Database {
             portable_mode,
         };
         db.init_schema()?;
-        db.seed_demo_if_first_run()?;
+        let _ = db.remove_repo("winstream-demo");
         Ok(db)
     }
 
@@ -58,7 +57,6 @@ impl Database {
             portable_mode: false,
         };
         db.init_schema()?;
-        db.seed_demo_if_first_run()?;
         Ok(db)
     }
 
@@ -206,19 +204,58 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS synced_playlists (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                playlist_name TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                media_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                poster_url TEXT,
+                media_type TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                deleted_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_synced_playlists_profile
+                ON synced_playlists(profile_id, updated_at);
+
+            CREATE TABLE IF NOT EXISTS sync_profiles_cache (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                avatar_color TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                deleted_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS external_id_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                plugin_id TEXT NOT NULL,
+                plugin_name TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                episode_key TEXT,
+                title TEXT NOT NULL,
+                episode_title TEXT,
+                category TEXT NOT NULL,
+                poster_url TEXT,
+                source_url TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_msg TEXT,
+                headers_json TEXT,
+                created_at INTEGER NOT NULL
+            );
             ",
         )?;
         ensure_media_items_columns(&conn)?;
-        Ok(())
-    }
-
-    fn seed_demo_if_first_run(&self) -> Result<(), AppError> {
-        let already_seeded = self.get_setting_raw("demo_seeded")?.is_some();
-        if already_seeded {
-            return Ok(());
-        }
-        self.restore_demo_repo()?;
-        self.set_setting_raw("demo_seeded", "true")?;
         Ok(())
     }
 
@@ -328,12 +365,6 @@ impl Database {
             map.insert(k, v);
         }
         Ok(map)
-    }
-
-    pub fn restore_demo_repo(&self) -> Result<RepositorySummary, AppError> {
-        let repo: PluginRepository = serde_json::from_str(DEMO_REPO_JSON)?;
-        validate_repository(&repo)?;
-        self.upsert_repository(&repo, "builtin", None, DEMO_REPO_JSON, true, false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -655,10 +686,10 @@ impl Database {
                     r.enabled, r.updated_at, r.last_synced_at,
                     (SELECT COUNT(*) FROM media_items m WHERE m.plugin_id = r.id) AS item_count
              FROM repositories r
-             ORDER BY CASE WHEN r.id = ?1 THEN 0 ELSE 1 END, r.name COLLATE NOCASE ASC",
+             ORDER BY r.name COLLATE NOCASE ASC",
         )?;
 
-        let rows = stmt.query_map(params![DEMO_REPO_ID], |row| {
+        let rows = stmt.query_map([], |row| {
             Ok(RepositorySummary {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -742,7 +773,7 @@ impl Database {
                  WHERE r.enabled = 1
                    AND (?1 IS NULL OR m.category = ?1)
                    AND (?2 = 0 OR m.category = 'anime' OR lower(coalesce(m.genres_json, '')) LIKE '%anime%' OR lower(coalesce(m.section, '')) LIKE '%anime%' OR m.mal_id IS NOT NULL)
-                 ORDER BY CASE WHEN m.plugin_id = 'winstream-demo' THEN 1 ELSE 0 END, r.name COLLATE NOCASE ASC, m.sort_order ASC
+                 ORDER BY r.name COLLATE NOCASE ASC, m.sort_order ASC
                  LIMIT ?3 OFFSET ?4",
             )?;
             let rows = stmt.query_map(
@@ -862,7 +893,7 @@ impl Database {
              WHERE r.enabled = 1
                AND m.category != 'live'
                AND (m.audio_languages_json IS NULL OR m.audio_languages_json = '' OR m.audio_languages_json = '[]')
-             ORDER BY CASE WHEN m.plugin_id = 'winstream-demo' THEN 1 ELSE 0 END, m.sort_order ASC",
+             ORDER BY m.sort_order ASC",
         )?;
         let rows = stmt.query_map([], map_catalog_row)?;
         let mut items = Vec::new();
@@ -1451,6 +1482,16 @@ impl Database {
                 clean.chars().take(16).collect()
             };
         }
+        if let Some(q) = patch.preferred_quality {
+            let clean = q.trim().to_ascii_lowercase();
+            current.preferred_quality = match clean.as_str() {
+                "4k" | "1080p" | "720p" | "sd" | "auto" => clean,
+                _ => "auto".to_string(),
+            };
+        }
+        if let Some(skip) = patch.auto_skip_intro {
+            current.auto_skip_intro = skip;
+        }
         let json = serde_json::to_string(&current)?;
         self.set_setting_raw("app_settings", &json)?;
         Ok(current)
@@ -1474,6 +1515,152 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![key, value_json],
         )?;
+        Ok(())
+    }
+
+    pub fn get_external_cache(&self, cache_key: &str) -> Result<Option<(String, i64)>, AppError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT payload_json, updated_at FROM external_id_cache WHERE cache_key = ?1",
+            params![cache_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(AppError::from)
+    }
+
+    pub fn set_external_cache(
+        &self,
+        cache_key: &str,
+        payload_json: &str,
+        updated_at: i64,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO external_id_cache (cache_key, payload_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at",
+            params![cache_key, payload_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<crate::downloads::DownloadItem>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, plugin_id, plugin_name, item_id, episode_key, title, episode_title,
+                    category, poster_url, source_url, file_path, total_bytes, downloaded_bytes,
+                    status, error_msg, headers_json, created_at
+             FROM downloads
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(crate::downloads::DownloadItem {
+                id: row.get(0)?,
+                plugin_id: row.get(1)?,
+                plugin_name: row.get(2)?,
+                item_id: row.get(3)?,
+                episode_key: row.get(4)?,
+                title: row.get(5)?,
+                episode_title: row.get(6)?,
+                category: row.get(7)?,
+                poster_url: row.get(8)?,
+                source_url: row.get(9)?,
+                file_path: row.get(10)?,
+                total_bytes: row.get::<_, i64>(11)?.max(0) as u64,
+                downloaded_bytes: row.get::<_, i64>(12)?.max(0) as u64,
+                status: row.get(13)?,
+                error_msg: row.get(14)?,
+                headers_json: row.get(15)?,
+                created_at: row.get(16)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_download(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::downloads::DownloadItem>, AppError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, plugin_id, plugin_name, item_id, episode_key, title, episode_title,
+                    category, poster_url, source_url, file_path, total_bytes, downloaded_bytes,
+                    status, error_msg, headers_json, created_at
+             FROM downloads
+             WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(crate::downloads::DownloadItem {
+                    id: row.get(0)?,
+                    plugin_id: row.get(1)?,
+                    plugin_name: row.get(2)?,
+                    item_id: row.get(3)?,
+                    episode_key: row.get(4)?,
+                    title: row.get(5)?,
+                    episode_title: row.get(6)?,
+                    category: row.get(7)?,
+                    poster_url: row.get(8)?,
+                    source_url: row.get(9)?,
+                    file_path: row.get(10)?,
+                    total_bytes: row.get::<_, i64>(11)?.max(0) as u64,
+                    downloaded_bytes: row.get::<_, i64>(12)?.max(0) as u64,
+                    status: row.get(13)?,
+                    error_msg: row.get(14)?,
+                    headers_json: row.get(15)?,
+                    created_at: row.get(16)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(AppError::from)
+    }
+
+    pub fn upsert_download(&self, item: &crate::downloads::DownloadItem) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO downloads (
+                id, plugin_id, plugin_name, item_id, episode_key, title, episode_title,
+                category, poster_url, source_url, file_path, total_bytes, downloaded_bytes,
+                status, error_msg, headers_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+                total_bytes = excluded.total_bytes,
+                downloaded_bytes = excluded.downloaded_bytes,
+                status = excluded.status,
+                error_msg = excluded.error_msg",
+            params![
+                item.id,
+                item.plugin_id,
+                item.plugin_name,
+                item.item_id,
+                item.episode_key,
+                item.title,
+                item.episode_title,
+                item.category,
+                item.poster_url,
+                item.source_url,
+                item.file_path,
+                item.total_bytes as i64,
+                item.downloaded_bytes as i64,
+                item.status,
+                item.error_msg,
+                item.headers_json,
+                item.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, id: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1521,6 +1708,128 @@ impl Database {
             catalog_count: catalog_count as usize,
             history_count: history_count as usize,
         })
+    }
+
+    pub fn list_synced_playlists(&self) -> Result<Vec<crate::sync::SyncPlaylistItem>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, playlist_name, provider_id, media_id, title, poster_url, media_type, updated_at, deleted_at
+             FROM synced_playlists
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(crate::sync::SyncPlaylistItem {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                playlist_name: row.get(2)?,
+                provider_id: row.get(3)?,
+                media_id: row.get(4)?,
+                title: row.get(5)?,
+                poster_url: row.get(6)?,
+                media_type: row.get(7)?,
+                updated_at: row.get(8)?,
+                deleted_at: row.get(9)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r?);
+        }
+        Ok(items)
+    }
+
+    pub fn upsert_synced_playlists(
+        &self,
+        items: &[crate::sync::SyncPlaylistItem],
+    ) -> Result<(), AppError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO synced_playlists (
+                    id, profile_id, playlist_name, provider_id, media_id, title, poster_url, media_type, updated_at, deleted_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    profile_id = excluded.profile_id,
+                    playlist_name = excluded.playlist_name,
+                    provider_id = excluded.provider_id,
+                    media_id = excluded.media_id,
+                    title = excluded.title,
+                    poster_url = excluded.poster_url,
+                    media_type = excluded.media_type,
+                    updated_at = excluded.updated_at,
+                    deleted_at = excluded.deleted_at
+                 WHERE excluded.updated_at >= synced_playlists.updated_at",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    item.id,
+                    item.profile_id,
+                    item.playlist_name,
+                    item.provider_id,
+                    item.media_id,
+                    item.title,
+                    item.poster_url,
+                    item.media_type,
+                    item.updated_at,
+                    item.deleted_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_sync_profiles(&self) -> Result<Vec<crate::sync::SyncProfile>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, avatar_color, updated_at, deleted_at
+             FROM sync_profiles_cache
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(crate::sync::SyncProfile {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                avatar_color: row.get(2)?,
+                updated_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn replace_sync_profiles(
+        &self,
+        profiles: &[crate::sync::SyncProfile],
+    ) -> Result<(), AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sync_profiles_cache", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO sync_profiles_cache (id, name, avatar_color, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for p in profiles {
+                stmt.execute(params![
+                    p.id,
+                    p.name,
+                    p.avatar_color,
+                    p.updated_at,
+                    p.deleted_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -1894,12 +2203,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seeds_demo_fts5_search_and_persists_history() {
+    fn fts5_search_and_history_persistence() {
         let db = Database::open_in_memory().expect("open in-memory db");
+        let test_repo_json = r#"{
+          "repoVersion": 1,
+          "id": "test-hls-repo",
+          "name": "Test HLS Repo",
+          "description": "Local unit test repository",
+          "items": [
+            {
+              "id": "bbb-mux-hls",
+              "title": "Big Buck Bunny",
+              "category": "movies",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls",
+              "quality": "1080p",
+              "aspectRatio": "16:9"
+            }
+          ]
+        }"#;
+        let parsed: PluginRepository = serde_json::from_str(test_repo_json).expect("parse repo");
+        db.add_parsed_repository(&parsed, "inline", None, test_repo_json)
+            .expect("add test repo");
+
         let repos = db.list_repositories().expect("list repos");
         assert_eq!(repos.len(), 1);
-        assert_eq!(repos[0].id, DEMO_REPO_ID);
-        assert_eq!(repos[0].item_count, 3);
+        assert_eq!(repos[0].id, "test-hls-repo");
+        assert_eq!(repos[0].item_count, 1);
 
         let search_res = db.query_catalog("Bunny", "all", 50, 0).expect("fts5 search");
         assert_eq!(search_res.items.len(), 1);
@@ -1907,7 +2237,7 @@ mod tests {
 
         let entry = db
             .record_history_launch(
-                DEMO_REPO_ID,
+                "test-hls-repo",
                 "bbb-mux-hls",
                 None,
                 "Big Buck Bunny",
@@ -1922,7 +2252,7 @@ mod tests {
             .expect("record launch");
         assert_eq!(entry.title, "Big Buck Bunny");
 
-        db.update_watch_progress(DEMO_REPO_ID, "bbb-mux-hls", None, 120.0, 600.0, false)
+        db.update_watch_progress("test-hls-repo", "bbb-mux-hls", None, 120.0, 600.0, false)
             .expect("update progress");
 
         let hist = db.list_history(20).expect("list history");
@@ -1930,14 +2260,10 @@ mod tests {
         assert_eq!(hist[0].position_secs, 120.0);
         assert!(!hist[0].completed);
 
-        // Removing demo repo drops catalog cleanly
-        db.remove_repo(DEMO_REPO_ID).expect("remove repo");
+        // Removing repo drops catalog cleanly
+        db.remove_repo("test-hls-repo").expect("remove repo");
         let after = db.query_catalog("", "all", 50, 0).expect("empty catalog");
         assert!(after.items.is_empty());
-
-        // Restore demo repo
-        let restored = db.restore_demo_repo().expect("restore demo");
-        assert_eq!(restored.item_count, 3);
     }
 
     #[test]

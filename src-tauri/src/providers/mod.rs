@@ -1,11 +1,9 @@
 pub mod config;
 pub mod configurable;
-pub mod demo;
 
 use async_trait::async_trait;
 use config::{default_providers_config, validate_providers_config, ProvidersConfigFile};
 use configurable::ConfigurableJsonProvider;
-use demo::PublicDemoProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +31,12 @@ pub struct ProviderMediaItem {
     pub poster: String,
     pub media_type: String,
     pub year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +50,13 @@ pub struct ProviderEpisode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderDubVariant {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderMediaDetails {
     pub id: String,
     pub title: String,
@@ -53,6 +64,8 @@ pub struct ProviderMediaDetails {
     pub description: String,
     pub media_type: String,
     pub episodes: Vec<ProviderEpisode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dubs: Vec<ProviderDubVariant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,16 +182,12 @@ impl ProviderRegistry {
                 continue;
             }
             match entry.kind.trim().to_ascii_lowercase().as_str() {
-                "demo" => {
-                    let demo = PublicDemoProvider::new(entry.id.clone(), entry.name.clone())?;
-                    loaded.push(Arc::new(demo));
-                }
                 "json_rest" => {
                     loaded.push(Arc::new(ConfigurableJsonProvider::new(entry.clone())));
                 }
                 other => {
                     return Err(format!(
-                        "Provider '{}' has unsupported kind '{other}' (expected 'demo' or 'json_rest').",
+                        "Provider '{}' has unsupported kind '{other}' (expected 'json_rest').",
                         entry.id
                     ));
                 }

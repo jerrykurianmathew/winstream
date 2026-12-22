@@ -623,6 +623,39 @@ export function filterItemsByLanguage(
   return includeUntagged && untagged.length > 0 ? [...matched, ...untagged] : matched;
 }
 
+/**
+ * Checks whether a native API provider item matches the active language filter,
+ * reusing `resolveItemFilterLanguages` for consistent normalization.
+ */
+export function providerItemMatchesLanguage(
+  item: {
+    title: string;
+    language?: string | null;
+    genres?: string[];
+    section?: string | null;
+  },
+  languageFilter: string,
+  includeUntagged = false
+): boolean {
+  const target = languageFilter.trim().toLowerCase();
+  if (!target || target === "all") {
+    return true;
+  }
+  const langs = resolveItemFilterLanguages({
+    title: item.title,
+    audioLanguages: item.language ? [item.language] : undefined,
+    genres: item.genres,
+    section: item.section ?? undefined,
+  });
+  if (target === UNTAGGED_LANGUAGE_FILTER) {
+    return langs.length === 0;
+  }
+  if (langs.some((lang) => lang.toLowerCase() === target)) {
+    return true;
+  }
+  return includeUntagged && langs.length === 0;
+}
+
 export const LANGUAGE_PREFERENCE_OPTIONS: { code: string; label: string }[] = [
   { code: "en", label: "English" },
   { code: "hi", label: "Hindi" },

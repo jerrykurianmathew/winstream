@@ -9,9 +9,11 @@ import {
   RefreshCw,
   Search,
   Settings,
+  User,
 } from "lucide-react";
 import { isAndroidPlatform } from "../lib/platform";
 import { useAppStore } from "../store/useAppStore";
+import { useSyncStore } from "../store/useSyncStore";
 import type { NavView } from "../types/media";
 
 interface NavItem {
@@ -44,6 +46,12 @@ export function Sidebar() {
     setSimklModalOpen,
     syncSimkl,
   } = useAppStore();
+  const {
+    syncSession,
+    activeSyncProfile,
+    syncStatus,
+    setSyncModalOpen,
+  } = useSyncStore();
 
   return (
     <aside
@@ -114,8 +122,57 @@ export function Sidebar() {
         })}
       </nav>
 
-      {/* Engine & Simkl footer pills */}
+      {/* Profile, Engine & Simkl footer pills */}
       <div className="space-y-1.5 border-t border-[#27272a] p-2.5">
+        <button
+          type="button"
+          onClick={() => setSyncModalOpen(true)}
+          title={
+            syncSession
+              ? `${activeSyncProfile ? activeSyncProfile.name : syncSession.email} (${syncStatus}) — click to manage profiles & sync`
+              : "Sign in to sync profiles and playlists"
+          }
+          className={`relative flex h-9 w-full items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[12px] font-medium text-[#a1a1aa] transition-colors duration-150 hover:border-[#3f3f46] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+            sidebarCollapsed ? "justify-center px-0" : ""
+          }`}
+        >
+          {activeSyncProfile ? (
+            <span
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+              style={{ backgroundColor: activeSyncProfile.avatar_color }}
+            >
+              {activeSyncProfile.name.trim().charAt(0).toUpperCase() || "?"}
+            </span>
+          ) : (
+            <User className="h-4 w-4 shrink-0 text-[#a1a1aa]" />
+          )}
+          {!sidebarCollapsed && (
+            <span className="min-w-0 flex-1 truncate text-left">
+              {activeSyncProfile
+                ? activeSyncProfile.name
+                : syncSession
+                  ? syncSession.email
+                  : "Sign In / Profile"}
+            </span>
+          )}
+          <span
+            aria-label={`Sync status: ${syncStatus}`}
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              sidebarCollapsed ? "absolute top-1.5 right-1.5" : ""
+            } ${
+              syncStatus === "syncing"
+                ? "animate-pulse bg-indigo-400"
+                : syncStatus === "synced"
+                  ? "bg-emerald-500"
+                  : syncStatus === "expired"
+                    ? "bg-rose-500"
+                    : syncStatus === "offline"
+                      ? "bg-amber-400"
+                      : "bg-[#52525b]"
+            }`}
+          />
+        </button>
+
         {!isAndroidPlatform() && (
           <button
             type="button"

@@ -6,6 +6,7 @@ import { ToastViewport } from "./components/ToastViewport";
 import { TopBar } from "./components/TopBar";
 import { isAndroidTvPlatform, moveSpatialFocus } from "./lib/platform";
 import { AppStoreProvider, useAppStore } from "./store/useAppStore";
+import { SyncStoreProvider, useSyncStore } from "./store/useSyncStore";
 import { BrowseView } from "./views/BrowseView";
 
 const VideoPlayerOverlay = lazy(() =>
@@ -31,6 +32,11 @@ const MpvSetupDialog = lazy(() =>
 const SimklConnectModal = lazy(() =>
   import("./components/SimklConnectModal").then((m) => ({
     default: m.SimklConnectModal,
+  }))
+);
+const ProfileSyncModal = lazy(() =>
+  import("./components/ProfileSyncModal").then((m) => ({
+    default: m.ProfileSyncModal,
   }))
 );
 const SearchView = lazy(() =>
@@ -83,6 +89,7 @@ function AppShell() {
     simklModalOpen,
     setSimklModalOpen,
   } = useAppStore();
+  const { syncModalOpen, setSyncModalOpen } = useSyncStore();
 
   const isTv = isAndroidTvPlatform();
   const mainRef = useRef<HTMLElement | null>(null);
@@ -145,6 +152,11 @@ function AppShell() {
           setSimklModalOpen(false);
           return;
         }
+        if (syncModalOpen) {
+          e.preventDefault();
+          setSyncModalOpen(false);
+          return;
+        }
         if (detailTarget) {
           e.preventDefault();
           closeDetail();
@@ -202,7 +214,9 @@ function AppShell() {
     setAddRepoModalOpen,
     setMpvDialogOpen,
     setSimklModalOpen,
+    setSyncModalOpen,
     simklModalOpen,
+    syncModalOpen,
   ]);
 
   return (
@@ -273,6 +287,7 @@ function AppShell() {
         {mpvDialogOpen && <MpvSetupDialog />}
         {addRepoModalOpen && <AddRepoModal />}
         {simklModalOpen && <SimklConnectModal />}
+        {syncModalOpen && <ProfileSyncModal />}
       </Suspense>
       <ToastViewport />
     </div>
@@ -282,7 +297,9 @@ function AppShell() {
 export default function App() {
   return (
     <AppStoreProvider>
-      <AppShell />
+      <SyncStoreProvider>
+        <AppShell />
+      </SyncStoreProvider>
     </AppStoreProvider>
   );
 }

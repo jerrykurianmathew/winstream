@@ -16,6 +16,7 @@ use crate::providers::{
 };
 use crate::proxy::StreamProxy;
 use crate::repo::{fetch_remote_repo_json, validate_http_url};
+use crate::secrets::SecretStore;
 use crate::stremio::{
     enrich_item_language_from_metadata, extract_audio_languages_from_source_label,
     extract_audio_languages_from_title_or_label, fetch_stremio_addon,
@@ -97,11 +98,13 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
 
 pub struct AppState {
     pub db: Database,
+    pub secrets: Arc<dyn SecretStore>,
     pub player: Arc<dyn PlayerBackend>,
     pub embedded: Arc<EmbeddedMpvManager>,
     pub simkl: Arc<SimklProvider>,
     pub proxy: Arc<StreamProxy>,
     pub providers: Arc<ProviderRegistry>,
+    pub downloads: crate::downloads::DownloadManager,
     pub detail_cache: Arc<TtlCache<(String, String), MediaDetail>>,
     pub stream_cache: Arc<TtlCache<(String, String, String), ResolvedStreamsResult>>,
 }
@@ -525,13 +528,6 @@ pub fn remove_repo(state: State<'_, AppState>, repo_id: String) -> Result<(), Ap
 }
 
 #[tauri::command]
-pub fn restore_demo_repo(state: State<'_, AppState>) -> Result<RepositorySummary, AppError> {
-    let res = state.db.restore_demo_repo()?;
-    state.clear_media_caches();
-    Ok(res)
-}
-
-#[tauri::command]
 pub fn check_mpv_status(
     state: State<'_, AppState>,
     custom_path: Option<String>,
@@ -792,6 +788,11 @@ pub fn embedded_mpv_toggle_fullscreen(
 }
 
 #[tauri::command]
+pub fn embedded_mpv_sync_bounds(app: AppHandle, state: State<'_, AppState>) {
+    state.embedded.sync_bounds(&app);
+}
+
+#[tauri::command]
 pub async fn embedded_mpv_stop(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -985,6 +986,53 @@ pub fn play_stream(
         .map(|s| s.custom_mpv_path)
         .filter(|s| !s.trim().is_empty());
     dispatch_play_stream(source, custom_path.as_deref())
+}
+
+#[tauri::command]
+pub fn save_temp_subtitle_file(
+    app: AppHandle,
+    filename: String,
+    content: String,
+) -> Result<String, String> {
+    use tauri::Manager;
+    if content.len() > 5 * 1024 * 1024 {
+        return Err("Subtitle file exceeds 5 MB limit".to_string());
+    }
+    let ext = std::path::Path::new(&filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "srt" | "vtt" | "ass" | "ssa" | "sub"))
+        .ok_or_else(|| "Only .srt, .vtt, .ass, .ssa, or .sub files are supported".to_string())?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app_data_dir: {e}"))?
+        .join("temp_subs");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create subtitle temp dir: {e}"))?;
+    let out_path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&out_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write subtitle file: {e}"))?;
+    Ok(out_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn export_full_backup(state: State<'_, AppState>) -> Result<String, AppError> {
+    let repos = state.db.export_repos_backup()?;
+    let repos_val: serde_json::Value = serde_json::from_str(&repos).unwrap_or(serde_json::json!([]));
+    let history = state.db.list_history(500)?;
+    let playlists = state.db.list_synced_playlists()?;
+    let settings = state.db.get_settings()?;
+    let payload = serde_json::json!({
+        "backupVersion": 1,
+        "exportedAt": chrono::Utc::now().to_rfc3339(),
+        "repositories": repos_val,
+        "history": history,
+        "syncedPlaylists": playlists,
+        "settings": settings,
+    });
+    serde_json::to_string_pretty(&payload).map_err(AppError::from)
 }
 
 #[cfg(test)]

@@ -1,16 +1,99 @@
-import { ArrowLeft, Compass, Film, Languages, Loader2, RefreshCw } from "lucide-react";
+import { ArrowLeft, Compass, Film, Languages, Loader2, RefreshCw, Tv } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { HomeHeroBanner } from "../components/HomeHeroBanner";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
 import { ContinueWatchingRail, MediaRail } from "../components/MediaRail";
+import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
 import { MediaGridSkeleton } from "../components/Skeletons";
 import { buildGenreRails } from "../lib/genres";
-import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
+import {
+  UNTAGGED_LANGUAGE_FILTER,
+  providerItemMatchesLanguage,
+} from "../lib/languages";
 import { parseIpcError } from "../lib/tauri";
+import {
+  PROVIDERS_UPDATED_EVENT,
+  getProviderFeed,
+  listProviders,
+  type ProviderInfo,
+  type ProviderMediaItem,
+} from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
+import { useSyncStore } from "../store/useSyncStore";
 import type { CatalogItem } from "../types/media";
+
+interface ProviderFeedBundle {
+  provider: ProviderInfo;
+  home: ProviderMediaItem[];
+  movies: ProviderMediaItem[];
+  series: ProviderMediaItem[];
+}
+
+function isSeriesProviderItem(item: ProviderMediaItem): boolean {
+  const lower = item.mediaType.toLowerCase();
+  return lower === "tv" || lower === "series";
+}
+
+function isAnimeProviderItem(item: ProviderMediaItem): boolean {
+  if (item.mediaType.toLowerCase() === "anime") return true;
+  if (item.genres?.some((g) => g.toLowerCase().includes("anime"))) return true;
+  return item.section?.toLowerCase().includes("anime") ?? false;
+}
+
+function isLiveProviderItem(item: ProviderMediaItem): boolean {
+  if (item.mediaType.toLowerCase() === "live") return true;
+  return item.section?.toLowerCase().includes("live") ?? false;
+}
+
+function parseProviderYear(value?: number | string | null): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (!value) return undefined;
+  const match = /\b(19|20)\d{2}\b/.exec(value);
+  return match ? Number(match[0]) : undefined;
+}
+
+interface ProviderFeedCardProps {
+  item: ProviderMediaItem;
+  onSelect: () => void;
+  className?: string;
+}
+
+function ProviderFeedCard({ item, onSelect, className = "" }: ProviderFeedCardProps) {
+  const isSeries = isSeriesProviderItem(item);
+  const year = parseProviderYear(item.year);
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={`group flex flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${className}`}
+    >
+      <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+        {item.poster ? (
+          <img
+            src={item.poster}
+            alt={item.title}
+            loading="lazy"
+            decoding="async"
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+            {isSeries ? <Tv className="h-8 w-8" /> : <Film className="h-8 w-8" />}
+          </div>
+        )}
+      </div>
+      <div className="p-2.5">
+        <p className="truncate text-[13px] font-semibold text-[#fafafa]">{item.title}</p>
+        <p className="mt-0.5 text-[11px] text-[#71717a]">
+          {isSeries ? "Series" : "Movie"}
+          {year ? ` · ${year}` : ""}
+        </p>
+      </div>
+    </button>
+  );
+}
 
 export function BrowseView() {
   const {
@@ -23,6 +106,7 @@ export function BrowseView() {
     debouncedQuery,
     categoryFilter,
     languageFilter,
+    includeUntaggedInLanguageFilter,
     untaggedLanguageCount,
     languageScanProgress,
     openDetail,
@@ -30,29 +114,261 @@ export function BrowseView() {
     refreshRepository,
     setCategoryFilter,
     setIncludeUntaggedInLanguageFilter,
+    setProviderLanguageItems,
     detectCatalogLanguages,
     resetFilters,
     setActiveView,
-    restoreDemo,
     pushToast,
   } = useAppStore();
+  const {
+    activeSyncProfile,
+    activeProfilePlaylists,
+    upsertSyncedPlaylistItem,
+    softDeleteSyncedPlaylistItem,
+    setSyncModalOpen,
+  } = useSyncStore();
 
   const [activeSection, setActiveSection] = useState<string | null>(null);
   const [refreshingRows, setRefreshingRows] = useState(false);
   const [visibleRailCount, setVisibleRailCount] = useState(4);
+  const [visibleApiRailCount, setVisibleApiRailCount] = useState(4);
   const railSentinelRef = useRef<HTMLDivElement | null>(null);
+  const apiRailSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const [feedBundles, setFeedBundles] = useState<ProviderFeedBundle[]>([]);
+  const [hasFeedProviders, setHasFeedProviders] = useState(false);
+  const [apiFeedError, setApiFeedError] = useState<string | null>(null);
+  const [apiFeedsLoading, setApiFeedsLoading] = useState(true);
+  const [selectedProviderDetail, setSelectedProviderDetail] = useState<{
+    provider: ProviderInfo;
+    item: ProviderMediaItem;
+  } | null>(null);
+
+  const loadApiFeeds = useCallback(async () => {
+    setApiFeedsLoading(true);
+    setApiFeedError(null);
+    try {
+      const providers = await listProviders();
+      const feedProviders = providers.filter(
+        (p) => p.hasHome || p.hasMovies || p.hasSeries
+      );
+      setHasFeedProviders(feedProviders.length > 0);
+      if (feedProviders.length === 0) {
+        setFeedBundles([]);
+        return;
+      }
+      const errors: string[] = [];
+      const results = await Promise.allSettled(
+        feedProviders.map(async (provider): Promise<ProviderFeedBundle> => {
+          const [homeRes, moviesRes, seriesRes] = await Promise.allSettled([
+            provider.hasHome ? getProviderFeed(provider.id, "home") : Promise.resolve([]),
+            provider.hasMovies ? getProviderFeed(provider.id, "movies") : Promise.resolve([]),
+            provider.hasSeries ? getProviderFeed(provider.id, "series") : Promise.resolve([]),
+          ]);
+          const collectErr = (label: string, r: PromiseSettledResult<ProviderMediaItem[]>) => {
+            if (r.status === "rejected") {
+              errors.push(`${provider.name} ${label}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+            }
+          };
+          collectErr("home", homeRes);
+          collectErr("movies", moviesRes);
+          collectErr("series", seriesRes);
+          return {
+            provider,
+            home: homeRes.status === "fulfilled" ? homeRes.value : [],
+            movies: moviesRes.status === "fulfilled" ? moviesRes.value : [],
+            series: seriesRes.status === "fulfilled" ? seriesRes.value : [],
+          };
+        })
+      );
+      const nextBundles: ProviderFeedBundle[] = [];
+      for (const res of results) {
+        if (res.status === "fulfilled") {
+          nextBundles.push(res.value);
+        }
+      }
+      setFeedBundles(nextBundles);
+      if (errors.length > 0) {
+        setApiFeedError(errors[0] ?? null);
+      }
+    } catch (err: unknown) {
+      setFeedBundles([]);
+      setApiFeedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApiFeedsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadApiFeeds();
+    const onUpdated = () => {
+      void loadApiFeeds();
+    };
+    window.addEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
+  }, [loadApiFeeds]);
+
+  // Publish deduplicated native API feed items to the store so the TopBar language dropdown populates
+  useEffect(() => {
+    const items: CatalogItem[] = [];
+    const seen = new Set<string>();
+    for (const bundle of feedBundles) {
+      for (const item of [...bundle.home, ...bundle.movies, ...bundle.series]) {
+        const key = `${bundle.provider.id}:${item.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({
+          pluginId: `provider:${bundle.provider.id}`,
+          pluginName: bundle.provider.name,
+          itemId: item.id,
+          title: item.title,
+          category: isSeriesProviderItem(item) ? "series" : "movies",
+          posterUrl: item.poster,
+          aspectRatio: "2:3",
+          quality: "HLS",
+          streamType: "hls",
+          year: parseProviderYear(item.year),
+          externalIds: {},
+          genres: item.genres,
+          section: item.section ?? undefined,
+          audioLanguages: item.language ? [item.language] : undefined,
+          isFavorite: false,
+          completed: false,
+        });
+      }
+    }
+    setProviderLanguageItems(items);
+  }, [feedBundles, setProviderLanguageItems]);
+
+  useEffect(() => {
+    return () => {
+      setProviderLanguageItems([]);
+    };
+  }, [setProviderLanguageItems]);
+
+  const apiHeroData = useMemo(() => {
+    const lookup = new Map<string, { provider: ProviderInfo; item: ProviderMediaItem }>();
+    const candidates: Array<{ provider: ProviderInfo; item: ProviderMediaItem }> = [];
+    const seen = new Set<string>();
+
+    const pushList = (provider: ProviderInfo, list: ProviderMediaItem[]) => {
+      for (const item of list) {
+        const key = `${provider.id}:${item.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push({ provider, item });
+      }
+    };
+
+    for (const bundle of feedBundles) {
+      pushList(bundle.provider, bundle.home);
+    }
+    for (const bundle of feedBundles) {
+      pushList(bundle.provider, bundle.movies);
+      pushList(bundle.provider, bundle.series);
+    }
+
+    const withPoster = candidates.filter((entry) => Boolean(entry.item.poster));
+    const pool = (withPoster.length > 0 ? withPoster : candidates).slice(0, 6);
+
+    const catalogItems: CatalogItem[] = pool.map(({ provider, item }) => {
+      const pluginId = `provider:${provider.id}`;
+      lookup.set(`${pluginId}:${item.id}`, { provider, item });
+      const isSeries = isSeriesProviderItem(item);
+      const isFav = activeProfilePlaylists.some(
+        (entry) =>
+          entry.playlist_name === "Favorites" &&
+          entry.provider_id === provider.id &&
+          entry.media_id === item.id
+      );
+      return {
+        pluginId,
+        pluginName: provider.name,
+        itemId: item.id,
+        title: item.title,
+        category: isSeries ? "series" : "movies",
+        posterUrl: item.poster,
+        backdropUrl: item.poster,
+        aspectRatio: "2:3",
+        quality: "HLS",
+        streamType: "hls",
+        year: parseProviderYear(item.year),
+        externalIds: {},
+        genres: item.genres,
+        section: item.section ?? undefined,
+        audioLanguages: item.language ? [item.language] : undefined,
+        isFavorite: isFav,
+        completed: false,
+      };
+    });
+
+    return { catalogItems, lookup };
+  }, [activeProfilePlaylists, feedBundles]);
 
   const handleOpenDetail = useCallback(
     (item: CatalogItem) => {
+      const apiMatch = apiHeroData.lookup.get(`${item.pluginId}:${item.itemId}`);
+      if (apiMatch) {
+        setSelectedProviderDetail(apiMatch);
+        return;
+      }
       openDetail(item.pluginId, item.itemId);
     },
-    [openDetail]
+    [apiHeroData.lookup, openDetail]
+  );
+
+  const handleHeroToggleFavorite = useCallback(
+    (item: CatalogItem) => {
+      const apiMatch = apiHeroData.lookup.get(`${item.pluginId}:${item.itemId}`);
+      if (apiMatch) {
+        if (!activeSyncProfile) {
+          pushToast("info", "Sign in to save favorites from API feeds");
+          setSyncModalOpen(true);
+          return;
+        }
+        const existing = activeProfilePlaylists.find(
+          (entry) =>
+            entry.playlist_name === "Favorites" &&
+            entry.provider_id === apiMatch.provider.id &&
+            entry.media_id === apiMatch.item.id
+        );
+        if (existing) {
+          softDeleteSyncedPlaylistItem(existing.id);
+          pushToast("info", "Removed from Favorites");
+        } else {
+          upsertSyncedPlaylistItem({
+            playlist_name: "Favorites",
+            provider_id: apiMatch.provider.id,
+            media_id: apiMatch.item.id,
+            title: apiMatch.item.title,
+            poster_url: apiMatch.item.poster ?? null,
+            media_type: isSeriesProviderItem(apiMatch.item) ? "series" : "movies",
+          });
+          pushToast("info", "Saved to Favorites");
+        }
+        return;
+      }
+      void toggleItemFavorite(item.pluginId, item.itemId).catch((err) =>
+        pushToast("error", "Favorite update failed", parseIpcError(err).message)
+      );
+    },
+    [
+      activeProfilePlaylists,
+      activeSyncProfile,
+      apiHeroData.lookup,
+      pushToast,
+      setSyncModalOpen,
+      softDeleteSyncedPlaylistItem,
+      toggleItemFavorite,
+      upsertSyncedPlaylistItem,
+    ]
   );
 
   useEffect(() => {
     if (debouncedQuery || categoryFilter !== "all" || languageFilter !== "all") {
       setActiveSection(null);
       setVisibleRailCount(4);
+      setVisibleApiRailCount(4);
     }
   }, [debouncedQuery, categoryFilter, languageFilter]);
 
@@ -75,13 +391,7 @@ export function BrowseView() {
     const nonLive = catalog.filter((c) => c.category !== "live");
     const candidates = nonLive.length > 0 ? nonLive : catalog;
     const withArtwork = candidates.filter((c) => Boolean(c.backdropUrl || c.posterUrl));
-    const nonDemoWithArtwork = withArtwork.filter((c) => c.pluginId !== "winstream-demo");
-    const pool =
-      nonDemoWithArtwork.length > 0
-        ? nonDemoWithArtwork
-        : withArtwork.length > 0
-          ? withArtwork
-          : candidates;
+    const pool = withArtwork.length > 0 ? withArtwork : candidates;
     return pool.slice(0, 6);
   }, [catalog]);
 
@@ -108,6 +418,119 @@ export function BrowseView() {
     [activeSection, sectionRails]
   );
 
+  const apiRails = useMemo(() => {
+    const rails: Array<{
+      key: string;
+      title: string;
+      provider: ProviderInfo;
+      items: ProviderMediaItem[];
+    }> = [];
+    for (const bundle of feedBundles) {
+      if (bundle.home.length > 0) {
+        const sections = new Map<string, ProviderMediaItem[]>();
+        const fallbackTitle = `Trending · ${bundle.provider.name}`;
+        for (const item of bundle.home) {
+          const sectionTitle = item.section?.trim() || fallbackTitle;
+          let bucket = sections.get(sectionTitle);
+          if (!bucket) {
+            bucket = [];
+            sections.set(sectionTitle, bucket);
+          }
+          bucket.push(item);
+        }
+        let secIdx = 0;
+        for (const [sectionTitle, items] of sections.entries()) {
+          rails.push({
+            key: `api-${bundle.provider.id}-home-${secIdx++}-${sectionTitle}`,
+            title: sectionTitle,
+            provider: bundle.provider,
+            items,
+          });
+        }
+      }
+      if (bundle.movies.length > 0) {
+        rails.push({
+          key: `api-${bundle.provider.id}-movies`,
+          title: `Movies · ${bundle.provider.name}`,
+          provider: bundle.provider,
+          items: bundle.movies,
+        });
+      }
+      if (bundle.series.length > 0) {
+        rails.push({
+          key: `api-${bundle.provider.id}-series`,
+          title: `Series · ${bundle.provider.name}`,
+          provider: bundle.provider,
+          items: bundle.series,
+        });
+      }
+    }
+    return rails;
+  }, [feedBundles]);
+
+  const totalApiFeedItems = useMemo(
+    () =>
+      feedBundles.reduce(
+        (sum, bundle) => sum + bundle.home.length + bundle.movies.length + bundle.series.length,
+        0
+      ),
+    [feedBundles]
+  );
+
+  const filteredApiCategoryGroups = useMemo(() => {
+    if (categoryFilter === "all" && languageFilter === "all") return [];
+    const groups: Array<{
+      provider: ProviderInfo;
+      items: ProviderMediaItem[];
+    }> = [];
+    for (const bundle of feedBundles) {
+      let candidates: ProviderMediaItem[];
+      if (categoryFilter === "movies") {
+        const fromHome = bundle.home.filter(
+          (item) => !isSeriesProviderItem(item) && !isLiveProviderItem(item)
+        );
+        candidates = [...bundle.movies, ...fromHome];
+      } else if (categoryFilter === "series") {
+        const fromHome = bundle.home.filter((item) => isSeriesProviderItem(item));
+        candidates = [...bundle.series, ...fromHome];
+      } else if (categoryFilter === "anime") {
+        candidates = [...bundle.home, ...bundle.series, ...bundle.movies].filter(
+          isAnimeProviderItem
+        );
+      } else if (categoryFilter === "live") {
+        candidates = [...bundle.home, ...bundle.movies, ...bundle.series].filter(
+          isLiveProviderItem
+        );
+      } else {
+        candidates = [...bundle.home, ...bundle.movies, ...bundle.series];
+      }
+      const seen = new Set<string>();
+      const merged: ProviderMediaItem[] = [];
+      for (const item of candidates) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (
+          languageFilter !== "all" &&
+          !providerItemMatchesLanguage(item, languageFilter, includeUntaggedInLanguageFilter)
+        ) {
+          continue;
+        }
+        merged.push(item);
+      }
+      if (merged.length > 0) {
+        groups.push({ provider: bundle.provider, items: merged });
+      }
+    }
+    return groups;
+  }, [categoryFilter, feedBundles, includeUntaggedInLanguageFilter, languageFilter]);
+
+  const filteredApiTotal = useMemo(
+    () => filteredApiCategoryGroups.reduce((sum, g) => sum + g.items.length, 0),
+    [filteredApiCategoryGroups]
+  );
+
+  const effectiveHeroItems = heroItems.length > 0 ? heroItems : apiHeroData.catalogItems;
+
   const hasEnabledRepo = repositories.some((r) => r.enabled);
   const isDiscoveryMode =
     !debouncedQuery &&
@@ -129,6 +552,21 @@ export function BrowseView() {
     observer.observe(el);
     return () => observer.disconnect();
   }, [isDiscoveryMode, sectionRails.length, visibleRailCount]);
+
+  useEffect(() => {
+    const el = apiRailSentinelRef.current;
+    if (!el || !isDiscoveryMode || visibleApiRailCount >= apiRails.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleApiRailCount((prev) => Math.min(apiRails.length, prev + 4));
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [apiRails.length, isDiscoveryMode, visibleApiRailCount]);
 
   const gridItems = activeSectionGroup ? activeSectionGroup.items : catalog;
   const categoryTitle =
@@ -169,7 +607,34 @@ export function BrowseView() {
     }
   };
 
-  if (bootstrapping || catalogLoading) {
+  if (selectedProviderDetail) {
+    const bundle = feedBundles.find(
+      (b) => b.provider.id === selectedProviderDetail.provider.id
+    );
+    const pool = bundle ? [...bundle.home, ...bundle.movies, ...bundle.series] : [];
+    const seen = new Set<string>();
+    const related = pool.filter((p) => {
+      if (seen.has(p.id)) return false;
+      seen.add(p.id);
+      return true;
+    });
+    return (
+      <ProviderDetailPanel
+        provider={selectedProviderDetail.provider}
+        item={selectedProviderDetail.item}
+        relatedItems={related}
+        onSelectRelated={(rel) =>
+          setSelectedProviderDetail({
+            provider: selectedProviderDetail.provider,
+            item: rel,
+          })
+        }
+        onBack={() => setSelectedProviderDetail(null)}
+      />
+    );
+  }
+
+  if (bootstrapping || catalogLoading || (catalog.length === 0 && apiFeedsLoading)) {
     return (
       <div className="space-y-6">
         <div className="h-[300px] w-full animate-pulse rounded-2xl border border-[#27272a] bg-[#18181b]" />
@@ -178,17 +643,28 @@ export function BrowseView() {
     );
   }
 
-  if (catalog.length === 0) {
+  if (catalog.length === 0 && totalApiFeedItems === 0) {
+    if (hasFeedProviders) {
+      return (
+        <EmptyState
+          icon={Film}
+          title="Unable to load API feeds"
+          description={apiFeedError ?? "API providers returned 0 items."}
+          actionLabel="Retry API Feeds"
+          onAction={() => void loadApiFeeds()}
+          secondaryLabel="Manage Plugins"
+          onSecondary={() => setActiveView("plugins")}
+        />
+      );
+    }
     if (!hasEnabledRepo) {
       return (
         <EmptyState
           icon={Film}
           title="No active catalog items"
-          description="Enable an installed repository or restore the verified public HLS demo streams."
+          description="Enable an installed repository or configure a native API provider in Plugins."
           actionLabel="Manage Plugins"
           onAction={() => setActiveView("plugins")}
-          secondaryLabel="Restore Demo Streams"
-          onSecondary={() => void restoreDemo()}
         />
       );
     }
@@ -230,13 +706,9 @@ export function BrowseView() {
         <h1 className="sr-only">Home / Browse</h1>
 
         <HomeHeroBanner
-          items={heroItems}
+          items={effectiveHeroItems}
           onOpenDetail={handleOpenDetail}
-          onToggleFavorite={(item) =>
-            void toggleItemFavorite(item.pluginId, item.itemId).catch((err) =>
-              pushToast("error", "Favorite update failed", parseIpcError(err).message)
-            )
-          }
+          onToggleFavorite={handleHeroToggleFavorite}
         />
 
         {/* Horizontal Genre Quick-Jump Bar */}
@@ -324,9 +796,57 @@ export function BrowseView() {
         {continueItems.length > 0 && (
           <ContinueWatchingRail
             items={continueItems}
-            onOpenDetail={(entry) => openDetail(entry.pluginId, entry.itemId)}
+            onOpenDetail={(entry) => {
+              if (entry.pluginId.startsWith("provider:")) {
+                const providerId = entry.pluginId.slice("provider:".length);
+                const provider =
+                  feedBundles.find((b) => b.provider.id === providerId)?.provider ?? {
+                    id: providerId,
+                    name: entry.pluginName,
+                    kind: "json_rest",
+                  };
+                setSelectedProviderDetail({
+                  provider,
+                  item: {
+                    id: entry.itemId,
+                    title: entry.title,
+                    poster: entry.posterUrl ?? "",
+                    mediaType: entry.category === "series" ? "tv" : "movie",
+                  },
+                });
+                return;
+              }
+              openDetail(entry.pluginId, entry.itemId);
+            }}
             onSeeAll={() => setActiveView("history")}
           />
+        )}
+
+        {apiRails.slice(0, visibleApiRailCount).map((rail) => (
+          <section key={rail.key} className="rail-auto space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[16px] font-semibold text-[#fafafa]">{rail.title}</h2>
+              <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                {rail.items.length}
+              </span>
+            </div>
+            <div className="scrollbar-none flex gap-3 overflow-x-auto pb-2 pt-0.5">
+              {rail.items.map((item) => (
+                <ProviderFeedCard
+                  key={`${rail.key}-${item.id}`}
+                  item={item}
+                  className="w-[152px] shrink-0 sm:w-[168px]"
+                  onSelect={() =>
+                    setSelectedProviderDetail({ provider: rail.provider, item })
+                  }
+                />
+              ))}
+            </div>
+          </section>
+        ))}
+
+        {visibleApiRailCount < apiRails.length && (
+          <div ref={apiRailSentinelRef} className="h-4" aria-hidden="true" />
         )}
 
         {liveItems.length > 0 && (
@@ -377,7 +897,7 @@ export function BrowseView() {
             {gridTitle}
           </h1>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-            {gridItems.length}
+            {gridItems.length + (!activeSectionGroup ? filteredApiTotal : 0)}
           </span>
         </div>
 
@@ -395,10 +915,57 @@ export function BrowseView() {
 
       {!activeSectionGroup && <LanguageFilterBanner />}
 
-      <MediaGrid
-        items={gridItems}
-        aspectRatio={activeSectionGroup?.aspectRatio}
-      />
+      {!activeSectionGroup &&
+        filteredApiCategoryGroups.map(({ provider, items }) => (
+          <div key={`cat-${provider.id}`} className="space-y-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-[14px] font-semibold text-[#fafafa]">
+                {provider.name}
+              </h2>
+              <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                {items.length}
+              </span>
+            </div>
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+              {items.map((item) => (
+                <ProviderFeedCard
+                  key={`cat-${provider.id}-${item.id}`}
+                  item={item}
+                  onSelect={() => setSelectedProviderDetail({ provider, item })}
+                />
+              ))}
+            </div>
+          </div>
+        ))}
+
+      {!activeSectionGroup && filteredApiTotal > 0 && gridItems.length > 0 && (
+        <div className="flex items-center gap-2 pt-2">
+          <h2 className="text-[14px] font-semibold text-[#fafafa]">Local Catalog</h2>
+          <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+            {gridItems.length}
+          </span>
+        </div>
+      )}
+
+      {gridItems.length > 0 ? (
+        <MediaGrid
+          items={gridItems}
+          aspectRatio={activeSectionGroup?.aspectRatio}
+        />
+      ) : (
+        filteredApiTotal === 0 && (
+          <EmptyState
+            icon={Compass}
+            title="No matching streams"
+            description="Try clearing your search query, category, or language filter."
+            actionLabel="Reset Filters"
+            onAction={() => {
+              setActiveSection(null);
+              resetFilters();
+            }}
+          />
+        )
+      )}
     </section>
   );
 }

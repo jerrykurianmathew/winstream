@@ -5,6 +5,27 @@ export function isAndroidPlatform(): boolean {
   return /android/i.test(navigator.userAgent);
 }
 
+export function isIosPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  if (/iphone|ipad|ipod/i.test(ua)) return true;
+  return /macintosh/i.test(ua) && navigator.maxTouchPoints > 1;
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /macintosh|mac os x/i.test(navigator.userAgent) && !isIosPlatform();
+}
+
+export function isWindowsPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /windows/i.test(navigator.userAgent);
+}
+
+export function isMobilePlatform(): boolean {
+  return isAndroidPlatform() || isIosPlatform();
+}
+
 export function isAndroidTvPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent;

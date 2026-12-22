@@ -154,6 +154,7 @@ fn validate_sources(sources: &[StreamSource], ctx: &str) -> Result<(), AppError>
     Ok(())
 }
 
+#[cfg(test)]
 pub fn validate_repository(repo: &PluginRepository) -> Result<(), AppError> {
     validate_repository_with_options(repo, false)
 }
@@ -396,15 +397,31 @@ pub async fn fetch_remote_repo_json(url: &str) -> Result<String, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo::DEMO_REPO_JSON;
 
     #[test]
-    fn validates_verified_demo_streams_manifest() {
+    fn validates_hls_manifest() {
+        let manifest_json = r#"{
+          "repoVersion": 1,
+          "id": "sample-hls-repo",
+          "name": "Sample HLS Repo",
+          "description": "Test HLS manifest",
+          "items": [
+            {
+              "id": "bbb-hls",
+              "title": "Big Buck Bunny",
+              "category": "movies",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls",
+              "quality": "1080p",
+              "aspectRatio": "16:9"
+            }
+          ]
+        }"#;
         let repo: PluginRepository =
-            serde_json::from_str(DEMO_REPO_JSON).expect("demo JSON must parse");
-        validate_repository(&repo).expect("demo repo must pass strict validation");
-        assert_eq!(repo.id, "winstream-demo");
-        assert_eq!(repo.items.len(), 3);
+            serde_json::from_str(manifest_json).expect("manifest JSON must parse");
+        validate_repository(&repo).expect("repo must pass strict validation");
+        assert_eq!(repo.id, "sample-hls-repo");
+        assert_eq!(repo.items.len(), 1);
     }
 
     #[test]

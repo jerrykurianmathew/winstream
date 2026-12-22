@@ -2,6 +2,8 @@ use crate::error::AppError;
 use crate::repo::{sanitize_headers, validate_http_url};
 use reqwest::Client;
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,6 +28,7 @@ struct ProxySession {
 
 pub struct StreamProxy {
     sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
+    local_files: Arc<RwLock<HashMap<String, PathBuf>>>,
     port: Arc<OnceCell<u16>>,
 }
 
@@ -58,8 +61,27 @@ impl StreamProxy {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            local_files: Arc::new(RwLock::new(HashMap::new())),
             port: Arc::new(OnceCell::new()),
         }
+    }
+
+    pub async fn register_local_file(&self, path: &std::path::Path) -> Result<String, AppError> {
+        let port = self.ensure_running().await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "m4v"))
+            .unwrap_or("mp4");
+        {
+            let mut guard = self.local_files.write().await;
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(token.clone(), path.to_path_buf());
+        }
+        Ok(format!("http://127.0.0.1:{port}/f/{token}.{ext}"))
     }
 
     async fn ensure_running(&self) -> Result<u16, AppError> {
@@ -79,14 +101,16 @@ impl StreamProxy {
                     .port();
 
                 let sessions = self.sessions.clone();
+                let local_files = self.local_files.clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
                         let Ok((stream, _)) = listener.accept().await else {
                             continue;
                         };
                         let sess = sessions.clone();
+                        let files = local_files.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = handle_connection(stream, local_port, sess).await;
+                            let _ = handle_connection(stream, local_port, sess, files).await;
                         });
                     }
                 });
@@ -165,6 +189,94 @@ pub fn parse_short_proxy_token(raw_path: &str) -> Option<&str> {
     }
 }
 
+async fn serve_local_file(
+    writer: &mut tokio::io::WriteHalf<TcpStream>,
+    file_path: &PathBuf,
+    is_head: bool,
+    range_header: Option<&str>,
+) -> std::io::Result<()> {
+    let meta = match std::fs::metadata(file_path) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            write_simple_response(writer, 404, "Not Found", "Local media file missing").await?;
+            return Ok(());
+        }
+    };
+    let total_len = meta.len();
+    let content_type = match file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("m4v") => "video/mp4",
+        _ => "video/mp4",
+    };
+
+    let (status_line, start, end) = if let Some(rh) = range_header {
+        if let Some(spec) = rh.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let s_str = parts.next().unwrap_or("").trim();
+            let e_str = parts.next().unwrap_or("").trim();
+            let parsed_start = s_str.parse::<u64>().ok();
+            let parsed_end = e_str.parse::<u64>().ok();
+            let (s, e) = match (parsed_start, parsed_end) {
+                (Some(s), Some(e)) => (s, e.min(total_len.saturating_sub(1))),
+                (Some(s), None) => (s, total_len.saturating_sub(1)),
+                (None, Some(suffix)) => {
+                    (total_len.saturating_sub(suffix), total_len.saturating_sub(1))
+                }
+                _ => (0, total_len.saturating_sub(1)),
+            };
+            if total_len == 0 || s >= total_len || s > e {
+                let header = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                );
+                writer.write_all(header.as_bytes()).await?;
+                finish_writer(writer).await?;
+                return Ok(());
+            }
+            ("206 Partial Content", s, e)
+        } else {
+            ("200 OK", 0, total_len.saturating_sub(1))
+        }
+    } else {
+        ("200 OK", 0, total_len.saturating_sub(1))
+    };
+
+    let content_len = if total_len == 0 { 0 } else { end - start + 1 };
+    let mut header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n"
+    );
+    if status_line.starts_with("206") {
+        header.push_str(&format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"));
+    }
+    header.push_str("\r\n");
+    writer.write_all(header.as_bytes()).await?;
+
+    if !is_head && content_len > 0 {
+        let mut file = std::fs::File::open(file_path)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut remaining = content_len;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let read = file.read(&mut buf[..want])?;
+            if read == 0 {
+                break;
+            }
+            if writer.write_all(&buf[..read]).await.is_err() {
+                break;
+            }
+            remaining -= read as u64;
+        }
+    }
+    finish_writer(writer).await?;
+    Ok(())
+}
+
 pub fn build_proxy_url(port: u16, token: &str, target_url: &str, convert_srt: bool) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
     if convert_srt {
@@ -178,6 +290,7 @@ async fn handle_connection(
     stream: TcpStream,
     port: u16,
     sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
+    local_files: Arc<RwLock<HashMap<String, PathBuf>>>,
 ) -> std::io::Result<()> {
     let (read_half, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
@@ -225,6 +338,20 @@ async fn handle_connection(
     if !method.eq_ignore_ascii_case("GET") && !is_head {
         write_simple_response(&mut writer, 405, "Method Not Allowed", "Method Not Allowed").await?;
         return Ok(());
+    }
+
+    if let Some(rest) = raw_path.split('?').next().unwrap_or(raw_path).strip_prefix("/f/") {
+        let token = rest.split(['.', '/']).next().unwrap_or("").trim();
+        let file_opt = {
+            let guard = local_files.read().await;
+            guard.get(token).cloned()
+        };
+        let Some(file_path) = file_opt else {
+            write_simple_response(&mut writer, 404, "Not Found", "Local media token not found")
+                .await?;
+            return Ok(());
+        };
+        return serve_local_file(&mut writer, &file_path, is_head, range_header.as_deref()).await;
     }
 
     let (token_val, session, valid_target, convert_srt) =

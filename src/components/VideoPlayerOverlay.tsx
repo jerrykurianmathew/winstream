@@ -1,28 +1,40 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import Hls, { type ErrorData, type Level } from "hls.js";
+import type Hls from "hls.js";
+import type { ErrorData, Level } from "hls.js";
 import {
   ArrowLeft,
   Check,
   ExternalLink,
   Gauge,
+  Languages,
   ListVideo,
   Loader2,
   Maximize,
   Minimize,
   Pause,
+  Pin,
   Play,
   RotateCcw,
   RotateCw,
   SkipForward,
   SlidersHorizontal,
   Subtitles,
+  Upload,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fetchSkipTimes, type SkipInterval } from "../lib/features";
 import { formatSeconds } from "../lib/format";
 import { sortSourcesByAudioPreference } from "../lib/languages";
-import { isAndroidPlatform } from "../lib/platform";
+import { useMediaSession } from "../lib/mediaSession";
+import {
+  isAndroidPlatform,
+  isIosPlatform,
+  isMacPlatform,
+  isMobilePlatform,
+} from "../lib/platform";
+import { convertSrtToVtt } from "../lib/subtitles";
 import {
   createStreamProxy,
   parseIpcError,
@@ -30,11 +42,12 @@ import {
   reportPlaybackProgress,
   resolveMediaStreams,
 } from "../lib/tauri";
+import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import type { EpisodeDetail, PlayRequest, StreamSource } from "../types/media";
 import { PlayerEpisodesMenu } from "./PlayerEpisodesMenu";
 
-type ActiveMenu = "quality" | "subtitles" | "speed" | "episodes" | null;
+type ActiveMenu = "quality" | "audio" | "subtitles" | "speed" | "episodes" | null;
 
 interface ResolvedTrack {
   id: string;
@@ -44,6 +57,17 @@ interface ResolvedTrack {
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+function providerQualityRank(q: string): number {
+  const lower = q.toLowerCase();
+  if (lower.includes("2160") || lower.includes("4k")) return 2160;
+  if (lower.includes("1440") || lower.includes("2k")) return 1440;
+  if (lower.includes("1080")) return 1080;
+  if (lower.includes("720")) return 720;
+  if (lower.includes("480")) return 480;
+  if (lower.includes("360")) return 360;
+  return 500;
+}
 
 export function VideoPlayerOverlay() {
   const {
@@ -76,6 +100,8 @@ export function VideoPlayerOverlay() {
   const [activeExtSubIdx, setActiveExtSubIdx] = useState<number>(-1);
   const [hlsSubTracks, setHlsSubTracks] = useState<{ id: number; name: string }[]>([]);
   const [activeHlsSubIdx, setActiveHlsSubIdx] = useState<number>(-1);
+  const [hlsAudioTracks, setHlsAudioTracks] = useState<{ id: number; name: string }[]>([]);
+  const [activeHlsAudioIdx, setActiveHlsAudioIdx] = useState<number>(-1);
 
   const [hlsLevels, setHlsLevels] = useState<{ index: number; label: string; height: number }[]>([]);
   const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1); // -1 = Auto
@@ -97,6 +123,14 @@ export function VideoPlayerOverlay() {
   const [hoverTime, setHoverTime] = useState<{ pct: number; secs: number } | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [loadingEpisodeKey, setLoadingEpisodeKey] = useState<string | null>(null);
+  const [isPinned, setIsPinned] = useState(false);
+  const [subDelaySecs, setSubDelaySecs] = useState(0);
+  const [subScale, setSubScale] = useState(1);
+  const [aniskipIntervals, setAniskipIntervals] = useState<SkipInterval[]>([]);
+  const subFileInputRef = useRef<HTMLInputElement | null>(null);
+  const appliedSubDelayRef = useRef(0);
+  const autoSkippedRef = useRef<Set<string>>(new Set());
+  const localBlobUrlsRef = useRef<string[]>([]);
   const [liveEpProgress, setLiveEpProgress] = useState<
     Record<string, { positionSecs: number; durationSecs: number; completed: boolean }>
   >({});
@@ -266,6 +300,8 @@ export function VideoPlayerOverlay() {
     setActiveAbrHeight(null);
     setHlsSubTracks([]);
     setActiveHlsSubIdx(-1);
+    setHlsAudioTracks([]);
+    setActiveHlsAudioIdx(-1);
     setActiveExtSubIdx(-1);
     setCurrentTime(request?.resumeSecs ?? 0);
     setDuration(0);
@@ -374,93 +410,10 @@ export function VideoPlayerOverlay() {
     }
 
     const startPos = request.resumeSecs && request.resumeSecs >= 10 ? request.resumeSecs : -1;
+    let cancelled = false;
 
-    if (isHls && Hls.isSupported()) {
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: request.category === "live",
-        startPosition: startPos,
-        backBufferLength: 30,
-        maxBufferLength: 30,
-      });
-      hlsRef.current = hls;
-
-      hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
-        const uniqueHeights = new Map<number, { index: number; label: string; height: number }>();
-        data.levels.forEach((lvl: Level, idx: number) => {
-          const h = lvl.height || Math.round((lvl.bitrate || 0) / 1000);
-          const label = lvl.height ? `${lvl.height}p` : `${Math.round(lvl.bitrate / 1000)} kbps`;
-          uniqueHeights.set(h, { index: idx, label, height: lvl.height || 0 });
-        });
-        const sorted = Array.from(uniqueHeights.values()).sort((a, b) => b.height - a.height);
-        setHlsLevels(sorted);
-        setHlsSubTracks(
-          hls.subtitleTracks.map((t, idx) => ({
-            id: idx,
-            name: t.name || t.lang || `Subtitle ${idx + 1}`,
-          }))
-        );
-        void video.play().catch(() => {
-          setBuffering(false);
-        });
-      });
-
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
-        const lvl = hls.levels[data.level];
-        if (lvl?.height) {
-          setActiveAbrHeight(lvl.height);
-        }
-      });
-
-      hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_evt, data) => {
-        setHlsSubTracks(
-          data.subtitleTracks.map((t, idx) => ({
-            id: idx,
-            name: t.name || t.lang || `Subtitle ${idx + 1}`,
-          }))
-        );
-      });
-
-      hls.on(Hls.Events.ERROR, (_evt, data: ErrorData) => {
-        if (!data.fatal) return;
-        const looksLikeExtensionlessNonM3u8 =
-          !/\.m3u8?($|\?)/i.test(request.streamUrl) &&
-          (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
-            data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR);
-        if (looksLikeExtensionlessNonM3u8 && engineOverride === "auto") {
-          setEngineOverride("native");
-          return;
-        }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-          return;
-        }
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !resolvedSource.viaProxy) {
-          setUseProxyFallback(true);
-          return;
-        }
-        setBuffering(false);
-        const statusHint = data.response?.code ? `, HTTP ${data.response.code}` : "";
-        const modeHint = resolvedSource.viaProxy ? " via local proxy" : "";
-        const rawDiag =
-          resolvedSource.viaProxy && data.networkDetails instanceof XMLHttpRequest
-            ? data.networkDetails.responseText.replace(/\s+/g, " ").trim()
-            : "";
-        const diagHint =
-          rawDiag && !rawDiag.startsWith("<")
-            ? ` — ${rawDiag.slice(0, 180)}.`
-            : ".";
-        const retryHint = isAndroidPlatform()
-          ? "Try another source or Retry Stream."
-          : "Try Open in mpv for native codec support.";
-        setErrorMsg(
-          `Stream error (${data.details}${statusHint}${modeHint})${diagHint} ${retryHint}`
-        );
-      });
-
-      hls.loadSource(resolvedSource.url);
-      hls.attachMedia(video);
-    } else {
+    const mountNative = () => {
+      if (cancelled) return;
       video.src = resolvedSource.url;
       if (startPos > 0) {
         const onMeta = () => {
@@ -474,9 +427,137 @@ export function VideoPlayerOverlay() {
       void video.play().catch(() => {
         setBuffering(false);
       });
+    };
+
+    if (isHls) {
+      void (async () => {
+        try {
+          const { default: HlsCtor } = await import("hls.js");
+          if (cancelled) return;
+          if (!HlsCtor.isSupported()) {
+            mountNative();
+            return;
+          }
+          const hls = new HlsCtor({
+            enableWorker: true,
+            lowLatencyMode: request.category === "live",
+            startPosition: startPos,
+            backBufferLength: 30,
+            maxBufferLength: 30,
+          });
+          hlsRef.current = hls;
+
+          hls.on(HlsCtor.Events.MANIFEST_PARSED, (_evt, data) => {
+            const uniqueHeights = new Map<
+              number,
+              { index: number; label: string; height: number }
+            >();
+            data.levels.forEach((lvl: Level, idx: number) => {
+              const h = lvl.height || Math.round((lvl.bitrate || 0) / 1000);
+              const label = lvl.height
+                ? `${lvl.height}p`
+                : `${Math.round(lvl.bitrate / 1000)} kbps`;
+              uniqueHeights.set(h, { index: idx, label, height: lvl.height || 0 });
+            });
+            const sorted = Array.from(uniqueHeights.values()).sort(
+              (a, b) => b.height - a.height
+            );
+            setHlsLevels(sorted);
+            setHlsSubTracks(
+              hls.subtitleTracks.map((t, idx) => ({
+                id: idx,
+                name: t.name || t.lang || `Subtitle ${idx + 1}`,
+              }))
+            );
+            setHlsAudioTracks(
+              hls.audioTracks.map((t, idx) => ({
+                id: idx,
+                name: t.name || t.lang || `Audio ${idx + 1}`,
+              }))
+            );
+            setActiveHlsAudioIdx(hls.audioTrack);
+            void video.play().catch(() => {
+              setBuffering(false);
+            });
+          });
+
+          hls.on(HlsCtor.Events.LEVEL_SWITCHED, (_evt, data) => {
+            const lvl = hls.levels[data.level];
+            if (lvl?.height) {
+              setActiveAbrHeight(lvl.height);
+            }
+          });
+
+          hls.on(HlsCtor.Events.SUBTITLE_TRACKS_UPDATED, (_evt, data) => {
+            setHlsSubTracks(
+              data.subtitleTracks.map((t, idx) => ({
+                id: idx,
+                name: t.name || t.lang || `Subtitle ${idx + 1}`,
+              }))
+            );
+          });
+
+          hls.on(HlsCtor.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
+            setHlsAudioTracks(
+              data.audioTracks.map((t, idx) => ({
+                id: idx,
+                name: t.name || t.lang || `Audio ${idx + 1}`,
+              }))
+            );
+            setActiveHlsAudioIdx(hls.audioTrack);
+          });
+
+          hls.on(HlsCtor.Events.AUDIO_TRACK_SWITCHED, (_evt, data) => {
+            setActiveHlsAudioIdx(data.id);
+          });
+
+          hls.on(HlsCtor.Events.ERROR, (_evt, data: ErrorData) => {
+            if (!data.fatal) return;
+            const looksLikeExtensionlessNonM3u8 =
+              !/\.m3u8?($|\?)/i.test(request.streamUrl) &&
+              (data.details === HlsCtor.ErrorDetails.MANIFEST_PARSING_ERROR ||
+                data.details === HlsCtor.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR);
+            if (looksLikeExtensionlessNonM3u8 && engineOverride === "auto") {
+              setEngineOverride("native");
+              return;
+            }
+            if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+              hls.recoverMediaError();
+              return;
+            }
+            if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR && !resolvedSource.viaProxy) {
+              setUseProxyFallback(true);
+              return;
+            }
+            setBuffering(false);
+            const statusHint = data.response?.code ? `, HTTP ${data.response.code}` : "";
+            const modeHint = resolvedSource.viaProxy ? " via local proxy" : "";
+            const rawDiag =
+              resolvedSource.viaProxy && data.networkDetails instanceof XMLHttpRequest
+                ? data.networkDetails.responseText.replace(/\s+/g, " ").trim()
+                : "";
+            const diagHint =
+              rawDiag && !rawDiag.startsWith("<") ? ` — ${rawDiag.slice(0, 180)}.` : ".";
+            const retryHint = isMobilePlatform()
+              ? "Try another source or Retry Stream."
+              : "Try Open in mpv for native codec support.";
+            setErrorMsg(
+              `Stream error (${data.details}${statusHint}${modeHint})${diagHint} ${retryHint}`
+            );
+          });
+
+          hls.loadSource(resolvedSource.url);
+          hls.attachMedia(video);
+        } catch {
+          if (!cancelled) mountNative();
+        }
+      })();
+    } else {
+      mountNative();
     }
 
     return () => {
+      cancelled = true;
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -502,6 +583,118 @@ export function VideoPlayerOverlay() {
       }
     }
   }, [activeExtSubIdx, activeHlsSubIdx, resolvedSubs]);
+
+  // Cleanup any created local subtitle blob URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const u of localBlobUrlsRef.current) {
+        URL.revokeObjectURL(u);
+      }
+      localBlobUrlsRef.current = [];
+    };
+  }, []);
+
+  // Reset subtitle timing offset on stream change
+  useEffect(() => {
+    setSubDelaySecs(0);
+    appliedSubDelayRef.current = 0;
+    autoSkippedRef.current.clear();
+  }, [request?.streamUrl, request?.episodeKey]);
+
+  // Apply live cue time shift when user adjusts subtitle delay
+  useEffect(() => {
+    const delta = subDelaySecs - appliedSubDelayRef.current;
+    if (Math.abs(delta) < 0.001) return;
+    const video = videoRef.current;
+    if (!video) return;
+    for (let i = 0; i < video.textTracks.length; i++) {
+      const cues = video.textTracks[i]?.cues;
+      if (!cues) continue;
+      for (let j = 0; j < cues.length; j++) {
+        const cue = cues[j];
+        if (cue) {
+          cue.startTime = Math.max(0, cue.startTime + delta);
+          cue.endTime = Math.max(0, cue.endTime + delta);
+        }
+      }
+    }
+    appliedSubDelayRef.current = subDelaySecs;
+  }, [subDelaySecs, resolvedSubs]);
+
+  // Fetch AniSkip intervals when MAL ID + episode number exist
+  const reqMalId = request?.externalIds?.malId;
+  const reqEpNum = request?.episodeNumber;
+  useEffect(() => {
+    setAniskipIntervals([]);
+    if (!reqMalId || !reqEpNum) return;
+    let cancelled = false;
+    void fetchSkipTimes(reqMalId, reqEpNum, duration > 10 ? duration : undefined)
+      .then((res) => {
+        if (!cancelled) setAniskipIntervals(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [reqMalId, reqEpNum, request?.streamUrl]);
+
+  const activeSkipInterval = useMemo<SkipInterval | null>(() => {
+    return (
+      aniskipIntervals.find(
+        (iv) => currentTime >= iv.startSecs && currentTime < iv.endSecs - 1.5
+      ) ?? null
+    );
+  }, [aniskipIntervals, currentTime]);
+
+  useEffect(() => {
+    if (!activeSkipInterval || !settings.autoSkipIntro || !playing || !request) return;
+    const key = `${request.streamUrl}:${activeSkipInterval.kind}:${activeSkipInterval.startSecs}`;
+    if (autoSkippedRef.current.has(key)) return;
+    autoSkippedRef.current.add(key);
+    const v = videoRef.current;
+    if (v) {
+      v.currentTime = activeSkipInterval.endSecs;
+      setCurrentTime(activeSkipInterval.endSecs);
+      showOsd(activeSkipInterval.label.replace("Skip ", "Skipped "));
+    }
+  }, [activeSkipInterval, playing, request, settings.autoSkipIntro, showOsd]);
+
+  const handleTogglePin = useCallback(async () => {
+    if (isMobilePlatform()) return;
+    try {
+      const next = !isPinned;
+      await getCurrentWindow().setAlwaysOnTop(next);
+      setIsPinned(next);
+      showOsd(next ? "Pinned on top" : "Unpinned");
+    } catch {
+      // Ignore outside Tauri
+    }
+  }, [isPinned, showOsd]);
+
+  const handleLocalSubtitleFile = useCallback(
+    async (file: File) => {
+      try {
+        const raw = await file.text();
+        const vtt = convertSrtToVtt(raw);
+        const blobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
+        localBlobUrlsRef.current.push(blobUrl);
+        setResolvedSubs((prev) => {
+          const next = [
+            ...prev,
+            { id: `local-${Date.now()}`, label: file.name, lang: "en", url: blobUrl },
+          ];
+          setActiveExtSubIdx(next.length - 1);
+          setActiveHlsSubIdx(-1);
+          return next;
+        });
+        setActiveMenu(null);
+        showOsd(`Loaded sub: ${file.name}`);
+      } catch {
+        showOsd("Subtitle load failed");
+      }
+    },
+    [showOsd]
+  );
 
   // Sync playbackRate & volume
   useEffect(() => {
@@ -606,14 +799,22 @@ export function VideoPlayerOverlay() {
       try {
         let epSources = ep.sources;
         if (epSources.length === 0) {
-          const res = await resolveMediaStreams(
-            request.pluginId,
-            request.itemId,
-            request.category,
-            ep.stremioVideoId,
-            activePlayback?.stremioType
-          );
-          epSources = res.sources;
+          if (request.pluginId.startsWith("provider:")) {
+            const providerId = request.pluginId.slice("provider:".length);
+            const found = await getStreams(providerId, request.itemId, ep.episodeKey);
+            epSources = [...found]
+              .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
+              .map((s) => mapProviderStreamToStreamSource(s, request.pluginName));
+          } else {
+            const res = await resolveMediaStreams(
+              request.pluginId,
+              request.itemId,
+              request.category,
+              ep.stremioVideoId,
+              activePlayback?.stremioType
+            );
+            epSources = res.sources;
+          }
         }
         epSources = sortSourcesByAudioPreference(
           epSources,
@@ -676,6 +877,32 @@ export function VideoPlayerOverlay() {
     if (!nextEpisode) return;
     await handleSelectEpisode(nextEpisode, false);
   }, [handleSelectEpisode, nextEpisode]);
+
+  useMediaSession({
+    active: Boolean(request),
+    title: request?.title ?? "WinStream",
+    artist: request?.episodeTitle
+      ? `${request.episodeTitle} · ${request.pluginName}`
+      : request?.pluginName,
+    artworkUrl: request?.posterUrl,
+    playing,
+    onPlay: () => {
+      if (videoRef.current?.paused) togglePlayPause();
+    },
+    onPause: () => {
+      if (videoRef.current && !videoRef.current.paused) togglePlayPause();
+    },
+    onSeekBackward: () => seekRelative(-10),
+    onSeekForward: () => seekRelative(10),
+    onNextTrack: nextEpisode ? () => void handlePlayNextEpisode() : undefined,
+    onSeekTo: (secs) => {
+      const v = videoRef.current;
+      if (v) {
+        v.currentTime = secs;
+        setCurrentTime(secs);
+      }
+    },
+  });
 
   // Player-scoped keyboard shortcuts
   useEffect(() => {
@@ -819,7 +1046,6 @@ export function VideoPlayerOverlay() {
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
-  const hasSubs = hlsSubTracks.length > 0 || resolvedSubs.length > 0;
   const currentQualityLabel =
     selectedHlsLevel === -1
       ? activeAbrHeight
@@ -841,6 +1067,7 @@ export function VideoPlayerOverlay() {
       }`}
     >
       {/* Hardware-accelerated video layer */}
+      <style>{`.ws-player-video::cue { font-size: ${Math.round(subScale * 100)}%; }`}</style>
       <video
         ref={videoRef}
         playsInline
@@ -925,9 +1152,15 @@ export function VideoPlayerOverlay() {
             return;
           }
           setBuffering(false);
-          const isAndroid = isAndroidPlatform();
-          const engineName = isAndroid ? "Android WebView" : "WebView2";
-          const actionHint = isAndroid
+          const isMobile = isMobilePlatform();
+          const engineName = isAndroidPlatform()
+            ? "Android WebView"
+            : isIosPlatform()
+              ? "iOS WebKit"
+              : isMacPlatform()
+                ? "macOS WebKit"
+                : "WebView2";
+          const actionHint = isMobile
             ? "Try another source or Retry Stream."
             : "Click Open in mpv for full hardware codec support.";
           if (code === 3) {
@@ -936,13 +1169,13 @@ export function VideoPlayerOverlay() {
             );
           } else if (code === 4) {
             setErrorMsg(
-              isAndroid
+              isMobile
                 ? `Unsupported container or codec in ${engineName} (e.g. MKV, HEVC, or EAC3). Try another source or Retry Stream.`
                 : `Unsupported container or codec in ${engineName} (e.g. MKV, HEVC, or EAC3). Click Open in mpv for native playback.`
             );
           } else if (code === 2) {
             setErrorMsg(
-              isAndroid
+              isMobile
                 ? "Network error while streaming media (MEDIA_ERR_NETWORK). Try Retry Stream or another source."
                 : "Network error while streaming media (MEDIA_ERR_NETWORK). Try Retry Stream or Open in mpv."
             );
@@ -964,7 +1197,7 @@ export function VideoPlayerOverlay() {
                   const ct = res.headers.get("content-type")?.trim();
                   if (ct) {
                     setErrorMsg(
-                      `Unsupported container or codec in WebView2 (${ct}). Click Open in mpv for native playback.`
+                      `Unsupported container or codec in ${engineName} (${ct}). ${actionHint}`
                     );
                   }
                 }
@@ -974,7 +1207,7 @@ export function VideoPlayerOverlay() {
               });
           }
         }}
-        className="absolute inset-0 h-full w-full object-contain"
+        className="ws-player-video absolute inset-0 h-full w-full object-contain"
       >
         {resolvedSubs.map((sub, idx) => (
           <track
@@ -1098,79 +1331,42 @@ export function VideoPlayerOverlay() {
             </div>
           )}
 
-          {hasSubs && (
+          {hlsAudioTracks.length > 0 && (
             <div className="relative">
               <button
                 type="button"
                 onClick={() =>
-                  setActiveMenu((prev) => (prev === "subtitles" ? null : "subtitles"))
+                  setActiveMenu((prev) => (prev === "audio" ? null : "audio"))
                 }
-                aria-label="Subtitles"
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium ${
-                  activeHlsSubIdx !== -1 || activeExtSubIdx !== -1
-                    ? "border-indigo-400/50 bg-indigo-500/25 text-white"
-                    : "border-white/15 bg-black/55 text-white hover:bg-white/15"
-                }`}
+                aria-label="Audio tracks"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-black/55 px-3 text-[12px] font-medium text-white hover:bg-white/15"
               >
-                <Subtitles className="h-3.5 w-3.5" />
-                <span>CC</span>
+                <Languages className="h-3.5 w-3.5 text-indigo-400" />
+                <span className="max-w-28 truncate">
+                  {hlsAudioTracks.find((t) => t.id === activeHlsAudioIdx)?.name ?? "Audio"}
+                </span>
               </button>
 
-              {activeMenu === "subtitles" && (
-                <div className="absolute top-11 right-0 z-30 w-52 rounded-xl border border-[#27272a] bg-[#18181b] p-2 shadow-2xl">
+              {activeMenu === "audio" && (
+                <div className="absolute top-11 right-0 z-30 max-h-72 w-52 overflow-y-auto rounded-xl border border-[#27272a] bg-[#18181b] p-2 shadow-2xl">
                   <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
-                    Subtitles
+                    Audio Track
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (hlsRef.current) hlsRef.current.subtitleTrack = -1;
-                      setActiveHlsSubIdx(-1);
-                      setActiveExtSubIdx(-1);
-                      setActiveMenu(null);
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
-                  >
-                    <span>Off</span>
-                    {activeHlsSubIdx === -1 && activeExtSubIdx === -1 && (
-                      <Check className="h-3.5 w-3.5 text-indigo-400" />
-                    )}
-                  </button>
-
-                  {hlsSubTracks.map((t) => (
+                  {hlsAudioTracks.map((t) => (
                     <button
-                      key={`hls-sub-${t.id}`}
+                      key={`hls-audio-${t.id}`}
                       type="button"
                       onClick={() => {
-                        if (hlsRef.current) hlsRef.current.subtitleTrack = t.id;
-                        setActiveHlsSubIdx(t.id);
-                        setActiveExtSubIdx(-1);
+                        if (hlsRef.current) hlsRef.current.audioTrack = t.id;
+                        setActiveHlsAudioIdx(t.id);
                         setActiveMenu(null);
+                        showOsd(`Audio: ${t.name}`);
                       }}
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[#fafafa] hover:bg-[#27272a]"
                     >
                       <span className="truncate">{t.name}</span>
-                      {activeHlsSubIdx === t.id && (
-                        <Check className="h-3.5 w-3.5 text-indigo-400" />
-                      )}
-                    </button>
-                  ))}
-
-                  {resolvedSubs.map((sub, idx) => (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      onClick={() => {
-                        if (hlsRef.current) hlsRef.current.subtitleTrack = -1;
-                        setActiveHlsSubIdx(-1);
-                        setActiveExtSubIdx(idx);
-                        setActiveMenu(null);
-                      }}
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
-                    >
-                      <span className="truncate">{sub.label}</span>
-                      {activeExtSubIdx === idx && activeHlsSubIdx === -1 && (
-                        <Check className="h-3.5 w-3.5 text-indigo-400" />
+                      {activeHlsAudioIdx === t.id && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
                       )}
                     </button>
                   ))}
@@ -1178,6 +1374,177 @@ export function VideoPlayerOverlay() {
               )}
             </div>
           )}
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() =>
+                setActiveMenu((prev) => (prev === "subtitles" ? null : "subtitles"))
+              }
+              aria-label="Subtitles"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium ${
+                activeHlsSubIdx !== -1 || activeExtSubIdx !== -1
+                  ? "border-indigo-400/50 bg-indigo-500/25 text-white"
+                  : "border-white/15 bg-black/55 text-white hover:bg-white/15"
+              }`}
+            >
+              <Subtitles className="h-3.5 w-3.5" />
+              <span>CC</span>
+            </button>
+
+            <input
+              ref={subFileInputRef}
+              type="file"
+              accept=".srt,.vtt"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void handleLocalSubtitleFile(file);
+              }}
+            />
+
+            {activeMenu === "subtitles" && (
+              <div className="absolute top-11 right-0 z-30 max-h-96 w-60 overflow-y-auto rounded-xl border border-[#27272a] bg-[#18181b] p-2 shadow-2xl">
+                <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
+                  Subtitles
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (hlsRef.current) hlsRef.current.subtitleTrack = -1;
+                    setActiveHlsSubIdx(-1);
+                    setActiveExtSubIdx(-1);
+                    setActiveMenu(null);
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                >
+                  <span>Off</span>
+                  {activeHlsSubIdx === -1 && activeExtSubIdx === -1 && (
+                    <Check className="h-3.5 w-3.5 text-indigo-400" />
+                  )}
+                </button>
+
+                {hlsSubTracks.map((t) => (
+                  <button
+                    key={`hls-sub-${t.id}`}
+                    type="button"
+                    onClick={() => {
+                      if (hlsRef.current) hlsRef.current.subtitleTrack = t.id;
+                      setActiveHlsSubIdx(t.id);
+                      setActiveExtSubIdx(-1);
+                      setActiveMenu(null);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                  >
+                    <span className="truncate">{t.name}</span>
+                    {activeHlsSubIdx === t.id && (
+                      <Check className="h-3.5 w-3.5 text-indigo-400" />
+                    )}
+                  </button>
+                ))}
+
+                {resolvedSubs.map((sub, idx) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      if (hlsRef.current) hlsRef.current.subtitleTrack = -1;
+                      setActiveHlsSubIdx(-1);
+                      setActiveExtSubIdx(idx);
+                      setActiveMenu(null);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                  >
+                    <span className="truncate">{sub.label}</span>
+                    {activeExtSubIdx === idx && activeHlsSubIdx === -1 && (
+                      <Check className="h-3.5 w-3.5 text-indigo-400" />
+                    )}
+                  </button>
+                ))}
+
+                <div className="mt-2 space-y-2 border-t border-[#27272a] pt-2">
+                  <button
+                    type="button"
+                    onClick={() => subFileInputRef.current?.click()}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-indigo-300 hover:bg-[#27272a]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Load Local .srt / .vtt</span>
+                  </button>
+
+                  <div className="px-2">
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-[#71717a]">
+                      <span>Timing Delay</span>
+                      <span className="font-mono text-[#d4d4d8] tabular-nums">
+                        {subDelaySecs.toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubDelaySecs((d) => d - 0.5);
+                          showOsd(`Sub delay: ${(subDelaySecs - 0.5).toFixed(1)}s`);
+                        }}
+                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#fafafa] hover:bg-[#27272a]"
+                      >
+                        -0.5s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubDelaySecs(0);
+                          showOsd("Sub delay: 0.0s");
+                        }}
+                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#a1a1aa] hover:bg-[#27272a] hover:text-[#fafafa]"
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubDelaySecs((d) => d + 0.5);
+                          showOsd(`Sub delay: ${(subDelaySecs + 0.5).toFixed(1)}s`);
+                        }}
+                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#fafafa] hover:bg-[#27272a]"
+                      >
+                        +0.5s
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="px-2 pb-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Size</span>
+                    <div className="flex gap-1">
+                      {[
+                        { label: "S", val: 0.85 },
+                        { label: "M", val: 1.0 },
+                        { label: "L", val: 1.25 },
+                        { label: "XL", val: 1.5 },
+                      ].map((sz) => (
+                        <button
+                          key={sz.label}
+                          type="button"
+                          onClick={() => {
+                            setSubScale(sz.val);
+                            showOsd(`Sub size: ${sz.label}`);
+                          }}
+                          className={`h-7 flex-1 rounded text-[11px] font-medium ${
+                            Math.abs(subScale - sz.val) < 0.05
+                              ? "bg-[#6366f1] text-white"
+                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                          }`}
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="relative">
             <button
@@ -1212,16 +1579,32 @@ export function VideoPlayerOverlay() {
             )}
           </div>
 
-          {!isAndroidPlatform() && (
-            <button
-              type="button"
-              onClick={() => void handleHandoffMpv()}
-              title="Hand off playback to external mpv at current timestamp"
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-black/55 px-3 text-[12px] font-medium text-white hover:bg-white/15"
-            >
-              <ExternalLink className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Open in mpv</span>
-            </button>
+          {!isMobilePlatform() && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleTogglePin()}
+                title={isPinned ? "Unpin always-on-top" : "Pin window always on top"}
+                aria-label="Toggle always on top"
+                className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${
+                  isPinned
+                    ? "border-indigo-400/50 bg-indigo-500/25 text-white"
+                    : "border-white/15 bg-black/55 text-white hover:bg-white/15"
+                }`}
+              >
+                <Pin className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleHandoffMpv()}
+                title="Hand off playback to external mpv at current timestamp"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-black/55 px-3 text-[12px] font-medium text-white hover:bg-white/15"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Open in mpv</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -1251,7 +1634,7 @@ export function VideoPlayerOverlay() {
               >
                 Retry Stream
               </button>
-              {!isAndroidPlatform() && (
+              {!isMobilePlatform() && (
                 <button
                   type="button"
                   onClick={() => void handleHandoffMpv()}
@@ -1319,6 +1702,25 @@ export function VideoPlayerOverlay() {
           <div className="absolute top-6 rounded-lg border border-white/15 bg-black/70 px-3.5 py-1.5 text-[12px] font-semibold text-white tabular-nums backdrop-blur-sm">
             {osdText}
           </div>
+        )}
+
+        {activeSkipInterval && !errorMsg && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              const v = videoRef.current;
+              if (v) {
+                v.currentTime = activeSkipInterval.endSecs;
+                setCurrentTime(activeSkipInterval.endSecs);
+                showOsd(activeSkipInterval.label);
+              }
+            }}
+            className="pointer-events-auto absolute right-6 bottom-4 inline-flex h-10 items-center gap-2 rounded-lg border border-white/25 bg-black/80 px-4 text-[13px] font-semibold text-white shadow-xl backdrop-blur-sm transition-colors hover:bg-[#6366f1]"
+          >
+            <SkipForward className="h-4 w-4" />
+            <span>{activeSkipInterval.label}</span>
+          </button>
         )}
       </div>
 

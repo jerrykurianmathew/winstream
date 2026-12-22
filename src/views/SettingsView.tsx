@@ -1,11 +1,38 @@
-import { Check, Download, RefreshCw } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  Terminal,
+  Trash2,
+  User,
+} from "lucide-react";
 import { useEffect, useState } from "react";
+import {
+  checkForUpdates,
+  clearRecentLogs,
+  exportDiagnosticsReport,
+  exportFullBackup,
+  getRecentLogs,
+  type LogEntry,
+  type UpdateCheckResult,
+} from "../lib/features";
 import { LANGUAGE_PREFERENCE_OPTIONS } from "../lib/languages";
 import { exportReposBackup, parseIpcError } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
+import { useSyncStore } from "../store/useSyncStore";
 import type { AspectRatio, AudioPreference, PlayerMode } from "../types/media";
 
 const THRESHOLD_OPTIONS = [75, 80, 85, 90, 95];
+const QUALITY_PREF_OPTIONS = [
+  { id: "auto", label: "Auto (Highest Available)" },
+  { id: "4k", label: "4K / 2160p" },
+  { id: "1080p", label: "1080p Full HD" },
+  { id: "720p", label: "720p HD" },
+  { id: "sd", label: "SD / 480p (Data Saver)" },
+];
 
 export function SettingsView() {
   const {
@@ -21,10 +48,80 @@ export function SettingsView() {
     disconnectSimkl,
     pushToast,
   } = useAppStore();
+  const {
+    syncSession,
+    activeSyncProfile,
+    syncStatus,
+    setSyncModalOpen,
+    syncActiveProfile,
+  } = useSyncStore();
 
   const [mpvPath, setMpvPath] = useState(settings.customMpvPath);
   const [simklClientId, setSimklClientId] = useState(settings.simklClientId);
   const [savingMpv, setSavingMpv] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logsOpen, setLogsOpen] = useState(false);
+
+  const loadLogs = async () => {
+    try {
+      setLogs(await getRecentLogs());
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForUpdates();
+      setUpdateResult(res);
+      if (res.updateAvailable) {
+        pushToast("info", `Update available: ${res.latestVersion}`);
+      } else if (!res.error) {
+        pushToast("success", `You're on the latest version (${res.currentVersion})`);
+      }
+    } catch (err: unknown) {
+      pushToast(
+        "error",
+        "Update check failed",
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    try {
+      const report = await exportDiagnosticsReport();
+      await navigator.clipboard.writeText(report);
+      pushToast("success", "Copied redacted diagnostics report");
+    } catch (err: unknown) {
+      pushToast(
+        "error",
+        "Failed to copy report",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  };
+
+  const handleExportFullBackup = async () => {
+    try {
+      const jsonText = await exportFullBackup();
+      const blob = new Blob([jsonText], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "winstream-full-backup.json";
+      anchor.click();
+      URL.revokeObjectURL(url);
+      pushToast("success", "Exported full backup (repos, history, playlists)");
+    } catch (err) {
+      pushToast("error", "Full backup failed", parseIpcError(err).message);
+    }
+  };
 
   useEffect(() => {
     setMpvPath(settings.customMpvPath);
@@ -88,6 +185,66 @@ export function SettingsView() {
         <p className="mt-0.5 text-[12px] text-[#a1a1aa]">
           Configure external mpv playback, UI density, Simkl syncing, and local SQLite storage
         </p>
+      </div>
+
+      {/* Profiles & Cross-Device Sync (accessible on Android & Desktop) */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
+        <div className="flex min-w-0 items-center gap-3">
+          {activeSyncProfile ? (
+            <span
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold text-white"
+              style={{ backgroundColor: activeSyncProfile.avatar_color }}
+            >
+              {activeSyncProfile.name.trim().charAt(0).toUpperCase() || "?"}
+            </span>
+          ) : (
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#27272a] bg-[#111114] text-[#a1a1aa]">
+              <User className="h-4 w-4" />
+            </span>
+          )}
+          <div className="min-w-0">
+            <h2 className="truncate text-[14px] font-semibold text-[#fafafa]">
+              {activeSyncProfile
+                ? activeSyncProfile.name
+                : syncSession
+                  ? syncSession.email
+                  : "Profiles & Sync"}
+            </h2>
+            <p className="truncate text-[12px] text-[#a1a1aa]">
+              {syncSession
+                ? syncStatus === "expired"
+                  ? "Session expired — sign in again"
+                  : syncStatus === "syncing"
+                    ? "Syncing playlists..."
+                    : syncStatus === "offline"
+                      ? "Offline — changes queued locally"
+                      : "Synced across Windows & Android"
+                : "Sign in to sync profiles and playlists across devices"}
+            </p>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {syncSession && activeSyncProfile && (
+            <button
+              type="button"
+              disabled={syncStatus === "syncing"}
+              onClick={() => void syncActiveProfile()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${syncStatus === "syncing" ? "animate-spin text-indigo-400" : ""}`}
+              />
+              <span>Sync Now</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            className="h-8 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+          >
+            {syncSession ? "Manage Profiles" : "Sign In"}
+          </button>
+        </div>
       </div>
 
       {/* 1. Playback Engine & Native mpv Fallback */}
@@ -240,6 +397,43 @@ export function SettingsView() {
                 <option value="off">Off (Hide Subtitles)</option>
               </select>
             </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+            <label className="space-y-1.5">
+              <span className="block text-[12px] font-medium text-[#fafafa]">
+                Preferred Stream Quality
+              </span>
+              <select
+                aria-label="Preferred stream quality"
+                value={settings.preferredQuality ?? "auto"}
+                onChange={(e) => {
+                  void saveSettings({ preferredQuality: e.target.value });
+                  pushToast("info", `Preferred quality set to ${e.target.value.toUpperCase()}`);
+                }}
+                className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              >
+                {QUALITY_PREF_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div className="flex items-end">
+              <label className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border border-[#27272a] bg-[#111114] px-3">
+                <span className="text-[12px] font-medium text-[#fafafa]">
+                  Auto-skip Intro / Recap
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.autoSkipIntro)}
+                  onChange={(e) => void saveSettings({ autoSkipIntro: e.target.checked })}
+                  className="h-4 w-4 accent-[#6366f1]"
+                />
+              </label>
+            </div>
           </div>
         </div>
 
@@ -432,14 +626,24 @@ export function SettingsView() {
               Offline-first SQLite WAL + FTS5 catalog storage
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleExportRepos()}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Export Repos Backup</span>
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void handleExportRepos()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Export Repos</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleExportFullBackup()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3.5 text-[12px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Full Backup</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid gap-2 rounded-lg border border-[#27272a] bg-[#09090b] p-3 text-[12px] text-[#a1a1aa] tabular-nums">
@@ -460,6 +664,136 @@ export function SettingsView() {
             </span>
           </div>
         </div>
+      </div>
+
+      {/* 5. About & Updates */}
+      <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#18181b] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[#fafafa]">About &amp; Updates</h2>
+            <p className="text-[12px] text-[#a1a1aa]">
+              Check GitHub Releases for newer Windows (.exe) and Android (.apk) builds
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={checkingUpdate}
+            onClick={() => void handleCheckUpdates()}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin text-indigo-400" : ""}`}
+            />
+            <span>{checkingUpdate ? "Checking..." : "Check for Updates"}</span>
+          </button>
+        </div>
+
+        {updateResult && (
+          <div className="space-y-2 rounded-lg border border-[#27272a] bg-[#09090b] p-3 text-[12px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#d4d4d8]">
+                Installed: <code className="font-mono text-[#fafafa]">v{updateResult.currentVersion}</code>
+                {updateResult.latestVersion && (
+                  <>
+                    {" · "}Latest: <code className="font-mono text-indigo-300">{updateResult.latestVersion}</code>
+                  </>
+                )}
+              </span>
+              {updateResult.releaseUrl && (
+                <button
+                  type="button"
+                  onClick={() => void openUrl(updateResult.releaseUrl!)}
+                  className="inline-flex items-center gap-1 font-medium text-indigo-400 hover:text-indigo-300"
+                >
+                  <span>Open Release</span>
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            {updateResult.error && (
+              <p className="text-amber-300">{updateResult.error}</p>
+            )}
+            {updateResult.releaseNotes && (
+              <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded border border-[#27272a] bg-[#111114] p-2 font-sans text-[11px] text-[#a1a1aa]">
+                {updateResult.releaseNotes}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 6. Diagnostics & Redacted Logs */}
+      <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#18181b] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[#fafafa]">Diagnostics &amp; Logs</h2>
+            <p className="text-[12px] text-[#a1a1aa]">
+              In-memory session logs with tokens and API keys automatically redacted
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setLogsOpen((prev) => {
+                  const next = !prev;
+                  if (next) void loadLogs();
+                  return next;
+                });
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+            >
+              <Terminal className="h-3.5 w-3.5 text-indigo-400" />
+              <span>{logsOpen ? "Hide Logs" : "View Logs"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyDiagnostics()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              <span>Copy Report</span>
+            </button>
+            {logsOpen && (
+              <button
+                type="button"
+                onClick={() => {
+                  void clearRecentLogs().then(() => setLogs([]));
+                }}
+                aria-label="Clear logs"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27272a] bg-[#111114] text-[#71717a] hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {logsOpen && (
+          <div className="max-h-56 overflow-auto rounded-lg border border-[#27272a] bg-[#09090b] p-3 font-mono text-[11px] leading-relaxed">
+            {logs.length === 0 ? (
+              <p className="text-[#71717a]">No log entries recorded yet.</p>
+            ) : (
+              logs.map((entry, idx) => (
+                <div key={`${entry.timestamp}-${idx}`} className="flex gap-2">
+                  <span className="shrink-0 text-[#52525b]">{entry.timestamp.slice(11, 19)}</span>
+                  <span
+                    className={`shrink-0 uppercase ${
+                      entry.level === "error"
+                        ? "text-rose-400"
+                        : entry.level === "warn"
+                          ? "text-amber-300"
+                          : "text-indigo-300"
+                    }`}
+                  >
+                    [{entry.scope}]
+                  </span>
+                  <span className="break-words text-[#d4d4d8]">{entry.message}</span>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </div>
     </section>
   );

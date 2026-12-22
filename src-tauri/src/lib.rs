@@ -1,5 +1,7 @@
 mod commands;
-mod demo;
+mod diagnostics;
+mod downloads;
+mod enrichment;
 mod error;
 mod m3u;
 mod models;
@@ -10,6 +12,7 @@ mod repo;
 mod secrets;
 mod stremio;
 mod storage;
+mod sync;
 mod tracker;
 
 use commands::{AppState, TtlCache};
@@ -40,7 +43,7 @@ pub fn run() {
             let embedded = Arc::new(EmbeddedMpvManager::new());
             let simkl = Arc::new(SimklProvider::new(
                 db.clone(),
-                secrets,
+                secrets.clone(),
                 Some(app.handle().clone()),
             ));
             let proxy = Arc::new(StreamProxy::new());
@@ -48,6 +51,8 @@ pub fn run() {
                 ProviderRegistry::load_or_init(&app_data_dir)
                     .map_err(|e| format!("Failed to initialize WinStream providers: {e}"))?,
             );
+            let downloads = downloads::DownloadManager::new();
+            diagnostics::log_info("startup", format!("WinStream v{} initialized", env!("CARGO_PKG_VERSION")));
 
             let auto_sync = db.get_settings().map(|s| s.auto_sync_simkl).unwrap_or(true);
             if auto_sync {
@@ -82,11 +87,13 @@ pub fn run() {
 
             app.manage(AppState {
                 db,
+                secrets,
                 player,
                 embedded,
                 simkl,
                 proxy,
                 providers,
+                downloads,
                 detail_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(600), 128)),
                 stream_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(300), 128)),
             });
@@ -102,7 +109,6 @@ pub fn run() {
             commands::toggle_repo,
             commands::refresh_repo,
             commands::remove_repo,
-            commands::restore_demo_repo,
             commands::check_mpv_status,
             commands::launch_mpv,
             commands::toggle_favorite,
@@ -123,6 +129,7 @@ pub fn run() {
             commands::embedded_mpv_command,
             commands::embedded_mpv_get_state,
             commands::embedded_mpv_toggle_fullscreen,
+            commands::embedded_mpv_sync_bounds,
             commands::embedded_mpv_stop,
             commands::embedded_mpv_handoff_external,
             commands::enrich_catalog_languages,
@@ -136,6 +143,32 @@ pub fn run() {
             commands::get_streams,
             commands::get_provider_feed,
             commands::play_stream,
+            commands::save_temp_subtitle_file,
+            commands::export_full_backup,
+            diagnostics::get_recent_logs,
+            diagnostics::clear_recent_logs,
+            diagnostics::export_diagnostics_report,
+            diagnostics::test_provider_health,
+            diagnostics::check_for_updates,
+            enrichment::enrich_title_metadata,
+            enrichment::fetch_skip_times,
+            enrichment::probe_stream_health,
+            downloads::list_downloads,
+            downloads::start_download,
+            downloads::pause_download,
+            downloads::resume_download,
+            downloads::delete_download,
+            downloads::get_local_stream_url,
+            sync::sync_get_session,
+            sync::sync_logout,
+            sync::sync_auth,
+            sync::sync_get_profiles,
+            sync::sync_upsert_profile,
+            sync::sync_playlists,
+            sync::db_list_synced_playlists,
+            sync::db_upsert_synced_playlists,
+            sync::db_list_sync_profiles,
+            sync::db_replace_sync_profiles,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WinStream");
