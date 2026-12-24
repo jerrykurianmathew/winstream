@@ -704,6 +704,7 @@ async fn run_named_pipe_session(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 async fn run_named_pipe_session(
     _pipe_name: String,
     _session_id: String,

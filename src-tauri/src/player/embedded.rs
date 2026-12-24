@@ -1,4 +1,4 @@
-#![cfg_attr(not(desktop), allow(dead_code, unused_imports))]
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use crate::error::AppError;
 use crate::models::{
