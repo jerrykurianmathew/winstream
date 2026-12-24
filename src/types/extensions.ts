@@ -4,6 +4,9 @@ export interface ExtRepo {
   url: string;
   name: string;
   addedAt: number;
+  lastFetchedAt?: number | null;
+  lastError?: string | null;
+  extensionCount?: number;
 }
 
 export interface ExtCatalogEntry {
@@ -34,6 +37,22 @@ export interface ExtInstalledEntry {
   hasCloudflare: boolean;
   repoUrl: string;
   installedAt: number;
+  enabled?: boolean;
+  sha256?: string | null;
+  hasBackup?: boolean;
+}
+
+export interface ExtRepoTestResult {
+  ok: boolean;
+  url: string;
+  extensionCount: number;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ExtNetworkOverrides {
+  cookie: string;
+  userAgent: string;
 }
 
 export interface ExtSearchItem {
@@ -152,4 +171,41 @@ export function extGetVideoList(
   episodeUrl: string
 ): Promise<ExtVideoSource[]> {
   return invoke<ExtVideoSource[]>("ext_get_video_list", { extensionId, episodeUrl });
+}
+
+export function extTestRepo(url: string): Promise<ExtRepoTestResult> {
+  return invoke<ExtRepoTestResult>("ext_test_repo", { url });
+}
+
+export function extToggleEnabled(
+  extensionId: string,
+  enabled: boolean
+): Promise<ExtInstalledEntry> {
+  return invoke<ExtInstalledEntry>("ext_toggle_enabled", { extensionId, enabled });
+}
+
+export function extRollback(extensionId: string): Promise<ExtInstalledEntry> {
+  return invoke<ExtInstalledEntry>("ext_rollback", { extensionId });
+}
+
+export function extGetNetworkOverrides(
+  extensionId: string
+): Promise<ExtNetworkOverrides> {
+  return invoke<ExtNetworkOverrides>("ext_get_network_overrides", { extensionId });
+}
+
+export function extSetNetworkOverrides(
+  extensionId: string,
+  cookie: string | null,
+  userAgent: string | null
+): Promise<void> {
+  return invoke<void>("ext_set_network_overrides", {
+    extensionId,
+    cookie,
+    userAgent,
+  });
+}
+
+export function extMergeSyncRepos(repoUrls: string[]): Promise<ExtRepo[]> {
+  return invoke<ExtRepo[]>("ext_merge_sync_repos", { repoUrls });
 }

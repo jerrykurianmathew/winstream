@@ -37,7 +37,15 @@ import {
   type SyncStatus,
   type UpsertPlaylistInput,
 } from "../lib/playlistSync";
+import {
+  EXTENSIONS_UPDATED_EVENT,
+  extListRepos,
+  extMergeSyncRepos,
+  notifyExtensionsUpdated,
+} from "../types/extensions";
 import { useAppStore } from "./useAppStore";
+
+const EXT_REPOS_PLAYLIST_NAME = "__winstream_ext_repos__";
 
 interface SyncStoreValue {
   syncModalOpen: boolean;
@@ -123,7 +131,6 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
       pendingResyncRef.current = false;
       setSyncStatus("syncing");
       setSyncError(null);
-      let pushedIds: string[] = [];
       try {
         const switching =
           profileIdOverride !== undefined &&
@@ -135,7 +142,7 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
           effectiveLastSyncedAt,
           dirtyIdsRef.current
         );
-        pushedIds = localChanges.map((item) => item.id);
+        const pushedIds = localChanges.map((item) => item.id);
         const response = await syncPlaylists(targetProfileId, localChanges);
         for (const id of pushedIds) {
           dirtyIdsRef.current.delete(id);
@@ -150,6 +157,19 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
         setSyncedPlaylistItems(merged);
         if (response.changes.length > 0) {
           void dbUpsertSyncedPlaylists(response.changes).catch(() => {});
+          const remoteRepoUrls = response.changes
+            .filter(
+              (item) =>
+                item.playlist_name === EXT_REPOS_PLAYLIST_NAME &&
+                item.deleted_at === null &&
+                item.media_id.startsWith("http")
+            )
+            .map((item) => item.media_id);
+          if (remoteRepoUrls.length > 0) {
+            void extMergeSyncRepos(remoteRepoUrls)
+              .then(() => notifyExtensionsUpdated())
+              .catch(() => {});
+          }
         }
 
         const updatedSession: SyncSession = {
@@ -578,9 +598,69 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
   }, [syncProfiles, syncSession?.active_profile_id]);
 
   const activeProfilePlaylists = useMemo(
-    () => getActivePlaylistItems(syncedPlaylistItems, syncSession?.active_profile_id),
+    () =>
+      getActivePlaylistItems(syncedPlaylistItems, syncSession?.active_profile_id).filter(
+        (item) => item.playlist_name !== EXT_REPOS_PLAYLIST_NAME
+      ),
     [syncedPlaylistItems, syncSession?.active_profile_id]
   );
+
+  // Mirror extension repositories into reserved synced playlist slot for cross-device sync
+  useEffect(() => {
+    const pushLocalReposToSync = () => {
+      const profileId = syncSessionRef.current?.active_profile_id;
+      if (!profileId) return;
+      void extListRepos()
+        .then((repos) => {
+          const existing = syncedPlaylistItemsRef.current.filter(
+            (i) =>
+              i.profile_id === profileId &&
+              i.playlist_name === EXT_REPOS_PLAYLIST_NAME
+          );
+          const repoSet = new Set(repos.map((r) => r.url));
+          let current = syncedPlaylistItemsRef.current;
+          const mutated: SyncPlaylistItem[] = [];
+          for (const repo of repos) {
+            const match = existing.find((e) => e.media_id === repo.url);
+            if (!match || match.deleted_at !== null) {
+              const res = upsertPlaylistItem(current, {
+                profile_id: profileId,
+                playlist_name: EXT_REPOS_PLAYLIST_NAME,
+                provider_id: "winstream-ext",
+                media_id: repo.url,
+                title: repo.name,
+                poster_url: null,
+                media_type: "ext_repo",
+              });
+              current = res.items;
+              mutated.push(res.item);
+              markDirty(res.item.id);
+            }
+          }
+          for (const ex of existing) {
+            if (ex.deleted_at === null && !repoSet.has(ex.media_id)) {
+              const res = softDeletePlaylistItem(current, ex.id);
+              if (res.updated) {
+                current = res.items;
+                mutated.push(res.updated);
+                markDirty(res.updated.id);
+              }
+            }
+          }
+          if (mutated.length > 0) {
+            syncedPlaylistItemsRef.current = current;
+            setSyncedPlaylistItems(current);
+            void dbUpsertSyncedPlaylists(mutated).catch(() => {});
+            scheduleDebouncedSync();
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(EXTENSIONS_UPDATED_EVENT, pushLocalReposToSync);
+    return () => {
+      window.removeEventListener(EXTENSIONS_UPDATED_EVENT, pushLocalReposToSync);
+    };
+  }, [markDirty, scheduleDebouncedSync]);
 
   const value = useMemo<SyncStoreValue>(
     () => ({

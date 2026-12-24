@@ -1,6 +1,7 @@
 import { StrictMode, Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { ToastProvider } from "./store/ToastContext";
 import "./styles/tokens.css";
 
 const EmbeddedMpvHud = lazy(() =>
@@ -24,7 +25,9 @@ createRoot(document.getElementById("root")!).render(
         <EmbeddedMpvHud />
       </Suspense>
     ) : (
-      <App />
+      <ToastProvider>
+        <App />
+      </ToastProvider>
     )}
   </StrictMode>
 );

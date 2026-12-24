@@ -109,6 +109,7 @@ export function VideoPlayerOverlay() {
 
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(true);
+  const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
@@ -158,7 +159,8 @@ export function VideoPlayerOverlay() {
 
   useEffect(() => {
     setLiveEpProgress({});
-  }, [request?.pluginId, request?.itemId]);
+    setUpNextCountdown(null);
+  }, [request?.pluginId, request?.itemId, request?.episodeKey]);
 
   const nextEpisode = useMemo<EpisodeDetail | null>(() => {
     if (!request?.episodeKey || episodes.length === 0) return null;
@@ -436,7 +438,7 @@ export function VideoPlayerOverlay() {
     if (isHls) {
       void (async () => {
         try {
-          const { default: HlsCtor } = await import("hls.js");
+          const { default: HlsCtor } = await import("hls.js/light");
           if (cancelled) return;
           if (!HlsCtor.isSupported()) {
             mountNative();
@@ -882,6 +884,21 @@ export function VideoPlayerOverlay() {
     await handleSelectEpisode(nextEpisode, false);
   }, [handleSelectEpisode, nextEpisode]);
 
+  useEffect(() => {
+    if (upNextCountdown === null) return;
+    if (upNextCountdown <= 0) {
+      setUpNextCountdown(null);
+      if (nextEpisode) {
+        void handlePlayNextEpisode();
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setUpNextCountdown((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [upNextCountdown, nextEpisode, handlePlayNextEpisode]);
+
   useMediaSession({
     active: Boolean(request),
     title: request?.title ?? "WinStream",
@@ -1135,7 +1152,7 @@ export function VideoPlayerOverlay() {
           setPlaying(false);
           void flushProgress({ ended: true, forcePos: duration });
           if (nextEpisode) {
-            void handlePlayNextEpisode();
+            setUpNextCountdown(5);
           }
         }}
         onError={(e) => {
@@ -1911,6 +1928,39 @@ export function VideoPlayerOverlay() {
           </div>
         </div>
       </div>
+      {upNextCountdown !== null && nextEpisode && (
+        <div
+          role="dialog"
+          aria-label="Up next episode"
+          className="pointer-events-auto absolute right-5 bottom-24 z-30 flex max-w-sm items-center gap-3 rounded-xl border border-indigo-500/40 bg-[#111114]/95 p-3.5 shadow-2xl backdrop-blur-md"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+              Up Next in {upNextCountdown}s
+            </p>
+            <p className="mt-0.5 truncate text-[13px] font-medium text-[#fafafa]">
+              {nextEpisode.title || nextEpisode.episodeKey}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUpNextCountdown(null)}
+            className="h-8 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#a1a1aa] hover:text-[#fafafa]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setUpNextCountdown(null);
+              void handlePlayNextEpisode();
+            }}
+            className="h-8 rounded-lg bg-[#6366f1] px-3 text-[11px] font-semibold text-white hover:bg-[#4f46e5]"
+          >
+            Play Now
+          </button>
+        </div>
+      )}
     </div>
   );
 }

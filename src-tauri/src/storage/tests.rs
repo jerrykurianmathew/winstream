@@ -1,0 +1,600 @@
+use super::*;
+
+    #[test]
+    fn fts5_search_and_history_persistence() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let test_repo_json = r#"{
+          "repoVersion": 1,
+          "id": "test-hls-repo",
+          "name": "Test HLS Repo",
+          "description": "Local unit test repository",
+          "items": [
+            {
+              "id": "bbb-mux-hls",
+              "title": "Big Buck Bunny",
+              "category": "movies",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls",
+              "quality": "1080p",
+              "aspectRatio": "16:9"
+            }
+          ]
+        }"#;
+        let parsed: PluginRepository = serde_json::from_str(test_repo_json).expect("parse repo");
+        db.add_parsed_repository(&parsed, "inline", None, test_repo_json)
+            .expect("add test repo");
+
+        let repos = db.list_repositories().expect("list repos");
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].id, "test-hls-repo");
+        assert_eq!(repos[0].item_count, 1);
+
+        let search_res = db.query_catalog("Bunny", "all", 50, 0).expect("fts5 search");
+        assert_eq!(search_res.items.len(), 1);
+        assert_eq!(search_res.items[0].title, "Big Buck Bunny");
+
+        let entry = db
+            .record_history_launch(
+                "test-hls-repo",
+                "bbb-mux-hls",
+                None,
+                "Big Buck Bunny",
+                None,
+                "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                StreamType::Hls,
+                &QualityBadge::Fhd1080p,
+                MediaCategory::Movies,
+                None,
+                0.0,
+            )
+            .expect("record launch");
+        assert_eq!(entry.title, "Big Buck Bunny");
+
+        db.update_watch_progress("test-hls-repo", "bbb-mux-hls", None, 120.0, 600.0, false)
+            .expect("update progress");
+
+        let hist = db.list_history(20).expect("list history");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].position_secs, 120.0);
+        assert!(!hist[0].completed);
+
+        // Removing repo drops catalog cleanly
+        db.remove_repo("test-hls-repo").expect("remove repo");
+        let after = db.query_catalog("", "all", 50, 0).expect("empty catalog");
+        assert!(after.items.is_empty());
+    }
+
+    #[test]
+    fn validates_series_episodes_and_favorite_toggle() {
+        let db = Database::open_in_memory().expect("open db");
+        let series_json = r#"{
+          "repoVersion": 1,
+          "id": "series-test-repo",
+          "name": "Series Test",
+          "items": [
+            {
+              "id": "open-series",
+              "title": "Open Test Anthology",
+              "category": "series",
+              "quality": "1080p",
+              "aspectRatio": "16:9",
+              "externalIds": { "tmdbId": 10378 },
+              "seasons": [
+                {
+                  "seasonNumber": 1,
+                  "episodes": [
+                    {
+                      "episodeNumber": 1,
+                      "title": "Episode One",
+                      "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                      "streamType": "hls",
+                      "quality": "1080p"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"#;
+
+        let parsed: PluginRepository =
+            serde_json::from_str(series_json).expect("valid series json");
+        db.add_parsed_repository(&parsed, "local", None, series_json)
+            .expect("add series repo");
+        let detail = db
+            .get_media_detail("series-test-repo", "open-series")
+            .expect("detail");
+        assert_eq!(detail.seasons.len(), 1);
+        assert_eq!(detail.seasons[0].episodes[0].episode_key, "S01E01");
+
+        let fav = db
+            .toggle_favorite("series-test-repo", "open-series")
+            .expect("fav on");
+        assert!(fav);
+        let lib = db.get_library_snapshot().expect("library snapshot");
+        assert_eq!(lib.favorites.len(), 1);
+    }
+
+    #[test]
+    fn preserves_section_metadata_and_sort_order() {
+        let db = Database::open_in_memory().expect("open db");
+        let curated_json = r#"{
+          "repoVersion": 1,
+          "id": "curated-sections-repo",
+          "name": "Curated Repo",
+          "items": [
+            {
+              "id": "z-first-curated",
+              "title": "Zebra Opening Feature",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls",
+              "section": "Trending Movies",
+              "backdropUrl": "https://example.com/backdrop-z.jpg",
+              "rating": "8.6",
+              "genres": ["Action", "Thriller"]
+            },
+            {
+              "id": "a-second-curated",
+              "title": "Alpha Second Row Item",
+              "category": "movies",
+              "quality": "4K",
+              "aspectRatio": "2:3",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls",
+              "section": "Bollywood",
+              "rating": "7.9",
+              "genres": ["Drama"]
+            }
+          ]
+        }"#;
+
+        let parsed: PluginRepository =
+            serde_json::from_str(curated_json).expect("valid curated json");
+        db.add_parsed_repository(&parsed, "remote", None, curated_json)
+            .expect("add curated repo");
+
+        let catalog = db.query_catalog("", "all", 50, 0).expect("query catalog");
+        let curated_items: Vec<&CatalogItem> = catalog
+            .items
+            .iter()
+            .filter(|c| c.plugin_id == "curated-sections-repo")
+            .collect();
+        assert_eq!(curated_items.len(), 2);
+        // Curated row/insertion order preserved over alphabetical order ("Zebra" stays before "Alpha")
+        assert_eq!(curated_items[0].item_id, "z-first-curated");
+        assert_eq!(curated_items[0].section.as_deref(), Some("Trending Movies"));
+        assert_eq!(
+            curated_items[0].backdrop_url.as_deref(),
+            Some("https://example.com/backdrop-z.jpg")
+        );
+        assert_eq!(curated_items[0].rating.as_deref(), Some("8.6"));
+        assert_eq!(curated_items[0].genres, vec!["Action", "Thriller"]);
+        assert_eq!(curated_items[1].item_id, "a-second-curated");
+        assert_eq!(curated_items[1].section.as_deref(), Some("Bollywood"));
+
+        // Non-demo repo comes before demo repo in catalog ordering
+        assert_eq!(catalog.items[0].plugin_id, "curated-sections-repo");
+    }
+
+    #[test]
+    fn filters_anime_by_category_or_genre_metadata() {
+        let db = Database::open_in_memory().expect("open db");
+        let anime_json = r#"{
+          "repoVersion": 1,
+          "id": "anime-filter-repo",
+          "name": "Anime Test",
+          "items": [
+            {
+              "id": "direct-anime",
+              "title": "Frieren Journey",
+              "category": "anime",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            },
+            {
+              "id": "series-tagged-anime",
+              "title": "Blue Box",
+              "category": "series",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Anime", "Romance"],
+              "seasons": [
+                {
+                  "seasonNumber": 1,
+                  "episodes": [
+                    {
+                      "episodeNumber": 1,
+                      "title": "Ep 1",
+                      "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                      "streamType": "hls"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "plain-drama-movie",
+              "title": "Midnight Drama",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Drama"],
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+
+        let parsed: PluginRepository = serde_json::from_str(anime_json).expect("valid anime json");
+        db.add_parsed_repository(&parsed, "local", None, anime_json)
+            .expect("add anime repo");
+
+        let anime_page = db.query_catalog("", "anime", 50, 0).expect("query anime");
+        let ids: Vec<&str> = anime_page.items.iter().map(|i| i.item_id.as_str()).collect();
+        assert!(ids.contains(&"direct-anime"));
+        assert!(ids.contains(&"series-tagged-anime"));
+        assert!(!ids.contains(&"plain-drama-movie"));
+    }
+
+    #[test]
+    fn persists_and_merges_audio_languages_across_repo_refresh() {
+        let db = Database::open_in_memory().expect("open db");
+        let repo_json = r#"{
+          "repoVersion": 1,
+          "id": "audio-test-repo",
+          "name": "Audio Repo",
+          "items": [
+            {
+              "id": "k-show-1",
+              "title": "Tantara",
+              "category": "series",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "audioLanguages": ["Korean"],
+              "seasons": [
+                {
+                  "seasonNumber": 1,
+                  "episodes": [
+                    {
+                      "episodeNumber": 1,
+                      "title": "Ep 1",
+                      "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                      "streamType": "hls"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"#;
+
+        let parsed: PluginRepository = serde_json::from_str(repo_json).expect("valid repo json");
+        db.add_parsed_repository(&parsed, "local", None, repo_json)
+            .expect("add audio repo");
+
+        let merged = db
+            .update_media_audio_languages(
+                "audio-test-repo",
+                "k-show-1",
+                &["korean".to_string(), "Hindi".to_string()],
+            )
+            .expect("merge audio languages");
+        assert_eq!(merged, vec!["Korean", "Hindi"]);
+
+        // Simulate repository refresh where manifest only includes Korean
+        db.refresh_parsed_repository_with_options(
+            "audio-test-repo",
+            &parsed,
+            "local",
+            None,
+            repo_json,
+            true,
+        )
+        .expect("refresh repo preserves learned languages");
+
+        let detail = db
+            .get_media_detail("audio-test-repo", "k-show-1")
+            .expect("load refreshed detail");
+        assert_eq!(detail.item.audio_languages, vec!["Korean", "Hindi"]);
+    }
+
+    #[test]
+    fn partial_refresh_merges_items_genres_languages_and_preserves_favorites() {
+        let db = Database::open_in_memory().expect("open db");
+        let initial_json = r#"{
+          "repoVersion": 1,
+          "id": "partial-sync-repo",
+          "name": "Partial Sync Repo",
+          "items": [
+            {
+              "id": "item-1",
+              "title": "First Title",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Drama"],
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            },
+            {
+              "id": "item-2",
+              "title": "Second Title",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Action"],
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+        let initial_repo: PluginRepository = serde_json::from_str(initial_json).unwrap();
+        db.add_parsed_repository(&initial_repo, "stremio", None, initial_json)
+            .unwrap();
+        assert!(db.toggle_favorite("partial-sync-repo", "item-1").unwrap());
+        db.update_media_enrichment(
+            "partial-sync-repo",
+            "item-1",
+            &["Hindi".to_string()],
+            Some("tt1234567"),
+        )
+        .unwrap();
+
+        // Simulate partial refresh where only item-1 returned with a newly seen genre
+        let partial_json = r#"{
+          "repoVersion": 1,
+          "id": "partial-sync-repo",
+          "name": "Partial Sync Repo",
+          "items": [
+            {
+              "id": "item-1",
+              "title": "First Title",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Thriller"],
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+        let partial_repo: PluginRepository = serde_json::from_str(partial_json).unwrap();
+        db.refresh_parsed_repository_with_options(
+            "partial-sync-repo",
+            &partial_repo,
+            "stremio",
+            None,
+            partial_json,
+            false,
+        )
+        .unwrap();
+
+        let item1 = db.get_media_detail("partial-sync-repo", "item-1").unwrap().item;
+        assert!(item1.is_favorite);
+        assert_eq!(item1.external_ids.imdb_id.as_deref(), Some("tt1234567"));
+        assert_eq!(item1.audio_languages, vec!["Hindi"]);
+        assert_eq!(item1.genres, vec!["Drama", "Thriller"]);
+
+        // Second item missed in partial fetch is still retained
+        let item2 = db.get_media_detail("partial-sync-repo", "item-2").unwrap().item;
+        assert_eq!(item2.title, "Second Title");
+    }
+
+    #[test]
+    fn full_refresh_preserves_favorites_and_learned_enrichment() {
+        let db = Database::open_in_memory().expect("open db");
+        let initial_json = r#"{
+          "repoVersion": 1,
+          "id": "full-sync-repo",
+          "name": "Full Sync Repo",
+          "items": [
+            {
+              "id": "keep-item",
+              "title": "Keep Title",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Drama"],
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            },
+            {
+              "id": "remove-item",
+              "title": "Removed Title",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+        let initial_repo: PluginRepository = serde_json::from_str(initial_json).unwrap();
+        db.add_parsed_repository(&initial_repo, "stremio", None, initial_json)
+            .unwrap();
+        assert!(db.toggle_favorite("full-sync-repo", "keep-item").unwrap());
+        db.update_media_enrichment(
+            "full-sync-repo",
+            "keep-item",
+            &["English".to_string()],
+            Some("tt7654321"),
+        )
+        .unwrap();
+
+        let next_json = r#"{
+          "repoVersion": 1,
+          "id": "full-sync-repo",
+          "name": "Full Sync Repo",
+          "items": [
+            {
+              "id": "keep-item",
+              "title": "Keep Title",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Drama", "Action"],
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+        let next_repo: PluginRepository = serde_json::from_str(next_json).unwrap();
+        db.refresh_parsed_repository_with_options(
+            "full-sync-repo",
+            &next_repo,
+            "stremio",
+            None,
+            next_json,
+            true,
+        )
+        .unwrap();
+
+        let kept = db.get_media_detail("full-sync-repo", "keep-item").unwrap().item;
+        assert!(kept.is_favorite);
+        assert_eq!(kept.external_ids.imdb_id.as_deref(), Some("tt7654321"));
+        assert_eq!(kept.audio_languages, vec!["English"]);
+        assert_eq!(kept.genres, vec!["Drama", "Action"]);
+
+        assert!(db.get_media_detail("full-sync-repo", "remove-item").is_err());
+    }
+
+    #[test]
+    fn persists_and_updates_stremio_type_across_queries_and_refreshes() {
+        let db = Database::open_in_memory().expect("open db");
+        let initial_json = r#"{
+          "repoVersion": 1,
+          "id": "stremio-other-repo",
+          "name": "Bridge Repo",
+          "items": [
+            {
+              "id": "gotaku:one-piece",
+              "title": "ONE PIECE",
+              "category": "movies",
+              "quality": "HLS",
+              "aspectRatio": "2:3",
+              "stremioType": "other"
+            },
+            {
+              "id": "gotaku:legacy",
+              "title": "Legacy Item",
+              "category": "movies",
+              "quality": "HLS",
+              "aspectRatio": "2:3"
+            }
+          ]
+        }"#;
+        let initial_repo: PluginRepository = serde_json::from_str(initial_json).unwrap();
+        db.add_parsed_repository(&initial_repo, "stremio", None, initial_json)
+            .unwrap();
+
+        let catalog = db.query_catalog("", "all", 50, 0).unwrap();
+        let op = catalog
+            .items
+            .iter()
+            .find(|i| i.item_id == "gotaku:one-piece")
+            .unwrap();
+        assert_eq!(op.stremio_type.as_deref(), Some("other"));
+
+        db.update_media_stremio_type("stremio-other-repo", "gotaku:legacy", "other")
+            .unwrap();
+        let updated = db
+            .get_media_detail("stremio-other-repo", "gotaku:legacy")
+            .unwrap()
+            .item;
+        assert_eq!(updated.stremio_type.as_deref(), Some("other"));
+
+        // Refresh without stremioType in JSON preserves previously learned stremio_type
+        let next_json = r#"{
+          "repoVersion": 1,
+          "id": "stremio-other-repo",
+          "name": "Bridge Repo",
+          "items": [
+            {
+              "id": "gotaku:legacy",
+              "title": "Legacy Item",
+              "category": "movies",
+              "quality": "HLS",
+              "aspectRatio": "2:3"
+            }
+          ]
+        }"#;
+        let next_repo: PluginRepository = serde_json::from_str(next_json).unwrap();
+        db.refresh_parsed_repository_with_options(
+            "stremio-other-repo",
+            &next_repo,
+            "stremio",
+            None,
+            next_json,
+            true,
+        )
+        .unwrap();
+        let preserved = db
+            .get_media_detail("stremio-other-repo", "gotaku:legacy")
+            .unwrap()
+            .item;
+        assert_eq!(preserved.stremio_type.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn tracks_episode_progress_marks_complete_at_85_pct_and_preserves_on_rewatch() {
+        let db = Database::open_in_memory().expect("open db");
+        let ep_key = Some("S01E05");
+
+        // Launch episode 5 cleanly from start
+        let launched = db
+            .record_history_launch(
+                "winstream-demo",
+                "sintel",
+                ep_key,
+                "Sintel",
+                Some("Episode 5"),
+                "https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8",
+                StreamType::Hls,
+                &QualityBadge::Fhd1080p,
+                MediaCategory::Series,
+                None,
+                0.0,
+            )
+            .expect("record ep 5 launch");
+        assert!(!launched.completed);
+
+        // Partial watch (50% of 1000s -> not completed)
+        db.update_watch_progress("winstream-demo", "sintel", ep_key, 500.0, 1000.0, false)
+            .expect("update partial ep 5");
+        let map_partial = db
+            .get_episode_progress_map("winstream-demo", "sintel")
+            .expect("episode map");
+        assert_eq!(map_partial.get("S01E05"), Some(&(500.0, 1000.0, false)));
+
+        // > 85% watched -> marked completed
+        db.update_watch_progress("winstream-demo", "sintel", ep_key, 860.0, 1000.0, true)
+            .expect("mark completed >= 85%");
+        let map_complete = db
+            .get_episode_progress_map("winstream-demo", "sintel")
+            .expect("episode map completed");
+        assert_eq!(map_complete.get("S01E05"), Some(&(860.0, 1000.0, true)));
+
+        // Rewatching from beginning resets resume position to 0.0 while keeping completed status
+        let rewatch = db
+            .record_history_launch(
+                "winstream-demo",
+                "sintel",
+                ep_key,
+                "Sintel",
+                Some("Episode 5"),
+                "https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8",
+                StreamType::Hls,
+                &QualityBadge::Fhd1080p,
+                MediaCategory::Series,
+                None,
+                0.0,
+            )
+            .expect("record ep 5 rewatch");
+        assert!(rewatch.completed);
+        assert_eq!(rewatch.position_secs, 0.0);
+    }

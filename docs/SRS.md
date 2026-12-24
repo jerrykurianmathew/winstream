@@ -1,5 +1,8 @@
 # WinStream — Software Requirements Specification (SRS)
 
+> [!NOTE]
+> **v0.3.0 Architecture Status (2026-12-24):** WinStream now ships cross-platform (**Windows x64 NSIS `.exe`**, **Android ARM64 `.apk`** with Media3 ExoPlayer, plus **macOS DMG / unsigned iOS IPA** CI builds), a sandboxed **Mangayomi JS extension engine** (`rquickjs 0.15` + `scraper 0.29` + persistent cookies + AES/HMAC crypto + Cloudflare cookie/UA overrides + TTL cache + atomic `.bak` rollback), multi-device profile/playlist/watch-progress/extension-repo sync via `https://winstreamauth.pitchin.in`, SSRF-hardened local proxy & extension HTTP, strict Tauri CSP, `Ctrl+K` unified Command Palette, `ErrorBoundary` isolation, `hls.light.min.mjs`, SQLite `busy_timeout`/indices, and Vitest/ESLint verification. The V1 sections below remain for historical reference.
+
 **Document Version:** 1.0  
 **Date:** 2026-12-18  
 **Target Platform:** Windows 10 / Windows 11 (x64)  

@@ -46,6 +46,53 @@ pub fn validate_http_url(raw: &str, field_name: &str) -> Result<String, String> 
     Ok(trimmed.to_string())
 }
 
+pub fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn validate_public_http_url(raw: &str, field_name: &str) -> Result<String, String> {
+    let valid = validate_http_url(raw, field_name)?;
+    let parsed = Url::parse(&valid).map_err(|e| format!("{field_name} is not a valid URL: {e}"))?;
+    if let Some(host) = parsed.host_str() {
+        let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+            || lower == "metadata.google.internal"
+        {
+            return Err(format!("{field_name} cannot target local/internal host '{host}'"));
+        }
+        if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+            if is_disallowed_ssrf_ip(ip) {
+                return Err(format!("{field_name} cannot target private/loopback IP '{ip}'"));
+            }
+        }
+    }
+    Ok(valid)
+}
+
 pub fn sanitize_title(raw: &str) -> String {
     let cleaned: String = raw
         .chars()

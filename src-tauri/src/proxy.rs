@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::repo::{sanitize_headers, validate_http_url};
+use crate::repo::{sanitize_headers, validate_http_url, validate_public_http_url};
 use reqwest::Client;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -203,11 +203,32 @@ pub fn parse_short_proxy_token(raw_path: &str) -> Option<&str> {
     }
 }
 
+fn allowed_cors_origin(origin: Option<&str>) -> Option<&'static str> {
+    match origin?.trim().to_ascii_lowercase().as_str() {
+        "http://tauri.localhost" => Some("http://tauri.localhost"),
+        "https://tauri.localhost" => Some("https://tauri.localhost"),
+        "tauri://localhost" => Some("tauri://localhost"),
+        "http://localhost:1420" => Some("http://localhost:1420"),
+        "http://127.0.0.1:1420" => Some("http://127.0.0.1:1420"),
+        _ => None,
+    }
+}
+
+fn cors_headers(origin: Option<&str>) -> String {
+    match allowed_cors_origin(origin) {
+        Some(allowed) => format!(
+            "Access-Control-Allow-Origin: {allowed}\r\nVary: Origin\r\nAccess-Control-Allow-Private-Network: true\r\n"
+        ),
+        None => "Access-Control-Allow-Private-Network: true\r\n".to_string(),
+    }
+}
+
 async fn serve_local_file(
     writer: &mut tokio::io::WriteHalf<TcpStream>,
     file_path: &PathBuf,
     is_head: bool,
     range_header: Option<&str>,
+    origin_header: Option<&str>,
 ) -> std::io::Result<()> {
     let meta = match std::fs::metadata(file_path) {
         Ok(m) if m.is_file() => m,
@@ -247,8 +268,9 @@ async fn serve_local_file(
                 _ => (0, total_len.saturating_sub(1)),
             };
             if total_len == 0 || s >= total_len || s > e {
+                let cors = cors_headers(origin_header);
                 let header = format!(
-                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\n{cors}Connection: close\r\n\r\n"
                 );
                 writer.write_all(header.as_bytes()).await?;
                 finish_writer(writer).await?;
@@ -263,8 +285,9 @@ async fn serve_local_file(
     };
 
     let content_len = if total_len == 0 { 0 } else { end - start + 1 };
+    let cors = cors_headers(origin_header);
     let mut header = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n"
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\n{cors}Connection: close\r\n"
     );
     if status_line.starts_with("206") {
         header.push_str(&format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"));
@@ -320,6 +343,7 @@ async fn handle_connection(
     let raw_path = parts.next().unwrap_or("/");
 
     let mut range_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
@@ -327,23 +351,25 @@ async fn handle_connection(
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("range") {
                 let val = v.trim();
                 if !val.chars().any(|c| c.is_control()) {
                     range_header = Some(val.to_string());
+                }
+            } else if key.eq_ignore_ascii_case("origin") {
+                let val = v.trim();
+                if !val.chars().any(|c| c.is_control()) {
+                    origin_header = Some(val.to_string());
                 }
             }
         }
     }
 
     if method.eq_ignore_ascii_case("OPTIONS") {
-        let resp = concat!(
-            "HTTP/1.1 204 No Content\r\n",
-            "Access-Control-Allow-Origin: *\r\n",
-            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
-            "Access-Control-Allow-Headers: Range, Content-Type\r\n",
-            "Access-Control-Allow-Private-Network: true\r\n",
-            "Connection: close\r\n\r\n"
+        let cors = cors_headers(origin_header.as_deref());
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nConnection: close\r\n\r\n"
         );
         writer.write_all(resp.as_bytes()).await?;
         finish_writer(&mut writer).await?;
@@ -378,7 +404,7 @@ async fn handle_connection(
                 return Ok(());
             };
             let target = dir_path.join(subfile);
-            return serve_local_file(&mut writer, &target, is_head, range_header.as_deref()).await;
+            return serve_local_file(&mut writer, &target, is_head, range_header.as_deref(), origin_header.as_deref()).await;
         }
         let token = rest.split(['.', '/']).next().unwrap_or("").trim();
         let file_opt = {
@@ -390,7 +416,7 @@ async fn handle_connection(
                 .await?;
             return Ok(());
         };
-        return serve_local_file(&mut writer, &file_path, is_head, range_header.as_deref()).await;
+        return serve_local_file(&mut writer, &file_path, is_head, range_header.as_deref(), origin_header.as_deref()).await;
     }
 
     let (token_val, session, valid_target, convert_srt) =
@@ -448,8 +474,8 @@ async fn handle_connection(
                 return Ok(());
             };
 
-            let Ok(target) = validate_http_url(&raw_target, "url") else {
-                write_simple_response(&mut writer, 400, "Bad Request", "Invalid target URL")
+            let Ok(target) = validate_public_http_url(&raw_target, "url") else {
+                write_simple_response(&mut writer, 400, "Bad Request", "Invalid or disallowed target URL")
                     .await?;
                 return Ok(());
             };
@@ -589,8 +615,9 @@ async fn handle_connection(
         } else {
             srt_to_webvtt(&text)
         };
+        let cors = cors_headers(origin_header.as_deref());
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
             vtt.len()
         );
         writer.write_all(head.as_bytes()).await?;
@@ -645,8 +672,9 @@ async fn handle_connection(
         }
     }
 
+    let cors = cors_headers(origin_header.as_deref());
     let mut head = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\n{cors}Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
     );
     if let Some(len) = content_length {
         head.push_str(&format!("Content-Length: {len}\r\n"));
@@ -730,7 +758,7 @@ async fn send_with_redirects(
                 let resolved = current_url
                     .join(loc_val.trim())
                     .map_err(|e| format!("Invalid redirect Location URL: {e}"))?;
-                validate_http_url(resolved.as_str(), "redirect Location")?;
+                validate_public_http_url(resolved.as_str(), "redirect Location")?;
                 current_url = resolved;
                 continue;
             }
@@ -820,7 +848,7 @@ async fn write_m3u8_response<W: AsyncWriteExt + Unpin>(
     rewritten: &str,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nAccess-Control-Allow-Private-Network: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         rewritten.len()
     );
     writer.write_all(head.as_bytes()).await?;
@@ -843,7 +871,7 @@ async fn write_simple_response<W: AsyncWriteExt + Unpin>(
     body: &str,
 ) -> std::io::Result<()> {
     let payload = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     writer.write_all(payload.as_bytes()).await?;

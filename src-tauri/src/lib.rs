@@ -57,6 +57,7 @@ pub fn run() {
                     .map_err(|e| format!("Failed to initialize WinStream extensions: {e}"))?,
             );
             let downloads = downloads::DownloadManager::new();
+            downloads::recover_interrupted_downloads(&db);
             diagnostics::log_info("startup", format!("WinStream v{} initialized", env!("CARGO_PKG_VERSION")));
 
             let auto_sync = db.get_settings().map(|s| s.auto_sync_simkl).unwrap_or(true);
@@ -192,6 +193,12 @@ pub fn run() {
             extensions::ext_set_preference,
             extensions::ext_get_detail,
             extensions::ext_get_video_list,
+            extensions::ext_test_repo,
+            extensions::ext_toggle_enabled,
+            extensions::ext_rollback,
+            extensions::ext_get_network_overrides,
+            extensions::ext_set_network_overrides,
+            extensions::ext_merge_sync_repos,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WinStream");

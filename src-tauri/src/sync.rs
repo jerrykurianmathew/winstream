@@ -284,8 +284,20 @@ pub fn sync_get_session(
 }
 
 #[tauri::command]
-pub fn sync_logout(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn sync_logout(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let path = session_path(&app)?;
+    if let Ok(Some(token)) = state.secrets.get_secret(SYNC_TOKEN_KEY) {
+        let trimmed = token.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Ok(client) = http_client() {
+                let _ = client
+                    .post(format!("{SYNC_API_BASE}/auth/logout"))
+                    .bearer_auth(&trimmed)
+                    .send()
+                    .await;
+            }
+        }
+    }
     let _ = state.secrets.delete_secret(SYNC_TOKEN_KEY);
     let _ = state.db.replace_sync_profiles(&[]);
     delete_session_at_path(&path)

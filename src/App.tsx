@@ -1,5 +1,7 @@
 import { Loader2 } from "lucide-react";
-import { Suspense, lazy, useEffect, useRef } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { CommandPalette } from "./components/CommandPalette";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MobileBottomNav } from "./components/MobileBottomNav";
 import { Sidebar } from "./components/Sidebar";
 import { ToastViewport } from "./components/ToastViewport";
@@ -97,6 +99,7 @@ function AppShell() {
   const { syncModalOpen, setSyncModalOpen } = useSyncStore();
 
   const isTv = isAndroidTvPlatform();
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const savedScrollTopRef = useRef(0);
   const hadDetailRef = useRef(false);
@@ -142,6 +145,11 @@ function AppShell() {
         e.key === "BrowserBack" ||
         (e.key === "Backspace" && !inInput)
       ) {
+        if (paletteOpen) {
+          e.preventDefault();
+          setPaletteOpen(false);
+          return;
+        }
         if (mpvDialogOpen) {
           e.preventDefault();
           setMpvDialogOpen(false);
@@ -192,7 +200,13 @@ function AppShell() {
         }
       }
 
-      if ((e.key === "/" && !inInput) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.key === "/" && !inInput) {
         e.preventDefault();
         if (activeView !== "browse" && activeView !== "search") {
           setActiveView("search");
@@ -214,6 +228,7 @@ function AppShell() {
     detailTarget,
     isTv,
     mpvDialogOpen,
+    paletteOpen,
     searchInputRef,
     setActiveView,
     setAddRepoModalOpen,
@@ -238,22 +253,28 @@ function AppShell() {
           }`}
         >
           <div className={activeView === "browse" && !detailTarget ? "" : "hidden"}>
-            <BrowseView />
+            <ErrorBoundary label="Home" onReset={() => setActiveView("browse")}>
+              <BrowseView />
+            </ErrorBoundary>
           </div>
           <div className={activeView !== "browse" && !detailTarget ? "" : "hidden"}>
-            <Suspense fallback={<ViewFallback />}>
-              {activeView === "search" && <SearchView />}
-              {activeView === "library" && <LibraryView />}
-              {activeView === "history" && <HistoryView />}
-              {activeView === "extensions" && <ExtensionsView />}
-              {activeView === "plugins" && <PluginsView />}
-              {activeView === "settings" && <SettingsView />}
-            </Suspense>
+            <ErrorBoundary label="View" onReset={() => setActiveView("browse")}>
+              <Suspense fallback={<ViewFallback />}>
+                {activeView === "search" && <SearchView />}
+                {activeView === "library" && <LibraryView />}
+                {activeView === "history" && <HistoryView />}
+                {activeView === "extensions" && <ExtensionsView />}
+                {activeView === "plugins" && <PluginsView />}
+                {activeView === "settings" && <SettingsView />}
+              </Suspense>
+            </ErrorBoundary>
           </div>
           {detailTarget && (
-            <Suspense fallback={<ViewFallback />}>
-              <MediaDetailDrawer />
-            </Suspense>
+            <ErrorBoundary label="Details" onReset={closeDetail}>
+              <Suspense fallback={<ViewFallback />}>
+                <MediaDetailDrawer />
+              </Suspense>
+            </ErrorBoundary>
           )}
         </main>
       </div>
@@ -285,9 +306,11 @@ function AppShell() {
       )}
 
       {activePlayback && (
-        <Suspense fallback={null}>
-          <VideoPlayerOverlay />
-        </Suspense>
+        <ErrorBoundary label="Player">
+          <Suspense fallback={null}>
+            <VideoPlayerOverlay />
+          </Suspense>
+        </ErrorBoundary>
       )}
       <Suspense fallback={null}>
         {mpvDialogOpen && <MpvSetupDialog />}
@@ -295,6 +318,7 @@ function AppShell() {
         {simklModalOpen && <SimklConnectModal />}
         {syncModalOpen && <ProfileSyncModal />}
       </Suspense>
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
       <ToastViewport />
     </div>
   );

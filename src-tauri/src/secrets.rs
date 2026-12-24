@@ -1,10 +1,10 @@
 use crate::error::AppError;
 use std::path::Path;
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub const KEYRING_SERVICE: &str = "WinStream";
 pub const SIMKL_TOKEN_KEY: &str = "simkl_oauth";
 pub const SYNC_TOKEN_KEY: &str = "winstream_sync_token";
@@ -16,22 +16,22 @@ pub trait SecretStore: Send + Sync {
 }
 
 pub fn create_secret_store(app_data_dir: &Path) -> Arc<dyn SecretStore> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let _ = app_data_dir;
-        Arc::new(WindowsKeyringStore)
+        Arc::new(OsKeyringStore)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Arc::new(AppPrivateFileSecretStore::new(app_data_dir))
     }
 }
 
-#[cfg(windows)]
-pub struct WindowsKeyringStore;
+#[cfg(any(windows, target_os = "macos"))]
+pub struct OsKeyringStore;
 
-#[cfg(windows)]
-impl SecretStore for WindowsKeyringStore {
+#[cfg(any(windows, target_os = "macos"))]
+impl SecretStore for OsKeyringStore {
     fn get_secret(&self, key: &str) -> Result<Option<String>, AppError> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, key).map_err(|e| {
             AppError::TrackerAuthFailed {
@@ -79,19 +79,161 @@ impl SecretStore for WindowsKeyringStore {
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 pub struct AppPrivateFileSecretStore {
     path: PathBuf,
+    key_path: PathBuf,
     lock: std::sync::Mutex<()>,
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 impl AppPrivateFileSecretStore {
     pub fn new(app_data_dir: &Path) -> Self {
         Self {
             path: app_data_dir.join("secrets.json"),
+            key_path: app_data_dir.join(".secrets.key"),
             lock: std::sync::Mutex::new(()),
         }
+    }
+
+    fn load_or_create_key(&self) -> Result<[u8; 32], AppError> {
+        if self.key_path.exists() {
+            let bytes = std::fs::read(&self.key_path).map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Failed to read secret key file: {e}"),
+            })?;
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok(key);
+            }
+        }
+        if let Some(parent) = self.key_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        std::fs::write(&self.key_path, key).map_err(|e| AppError::TrackerAuthFailed {
+            provider: "keystore".to_string(),
+            message: format!("Failed to write secret key file: {e}"),
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(key)
+    }
+
+    fn derive_subkeys(master: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+        use sha2::{Digest, Sha256};
+        let mut enc_hasher = Sha256::new();
+        enc_hasher.update(b"winstream-secrets-enc-v1:");
+        enc_hasher.update(master);
+        let enc: [u8; 32] = enc_hasher.finalize().into();
+
+        let mut mac_hasher = Sha256::new();
+        mac_hasher.update(b"winstream-secrets-mac-v1:");
+        mac_hasher.update(master);
+        let mac: [u8; 32] = mac_hasher.finalize().into();
+        (enc, mac)
+    }
+
+    fn encrypt_payload(&self, plaintext: &[u8]) -> Result<String, AppError> {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let master = self.load_or_create_key()?;
+        let (enc_key, mac_key) = Self::derive_subkeys(&master);
+        let iv = *uuid::Uuid::new_v4().as_bytes();
+        let ct = cbc::Encryptor::<aes::Aes256>::new(&enc_key.into(), &iv.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&mac_key).map_err(|e| {
+            AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: e.to_string(),
+            }
+        })?;
+        mac.update(&iv);
+        mac.update(&ct);
+        let tag = mac.finalize().into_bytes();
+        let env = serde_json::json!({
+            "v": 1,
+            "iv": STANDARD.encode(iv),
+            "ct": STANDARD.encode(ct),
+            "mac": STANDARD.encode(tag),
+        });
+        Ok(env.to_string())
+    }
+
+    fn decrypt_payload(&self, raw: &str) -> Result<Option<Vec<u8>>, AppError> {
+        use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Failed to parse secrets store: {e}"),
+            })?;
+        let is_envelope = parsed.get("v").and_then(|v| v.as_u64()) == Some(1)
+            && parsed.get("iv").is_some()
+            && parsed.get("ct").is_some()
+            && parsed.get("mac").is_some();
+        if !is_envelope {
+            return Ok(None); // Legacy plaintext JSON map — caller will migrate it.
+        }
+        let iv_b = STANDARD
+            .decode(parsed["iv"].as_str().unwrap_or_default())
+            .map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Invalid secrets IV: {e}"),
+            })?;
+        let ct = STANDARD
+            .decode(parsed["ct"].as_str().unwrap_or_default())
+            .map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Invalid secrets ciphertext: {e}"),
+            })?;
+        let tag = STANDARD
+            .decode(parsed["mac"].as_str().unwrap_or_default())
+            .map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Invalid secrets MAC: {e}"),
+            })?;
+        if iv_b.len() != 16 {
+            return Err(AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: "Invalid secrets IV length".to_string(),
+            });
+        }
+        let master = self.load_or_create_key()?;
+        let (enc_key, mac_key) = Self::derive_subkeys(&master);
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&mac_key).map_err(|e| {
+            AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: e.to_string(),
+            }
+        })?;
+        mac.update(&iv_b);
+        mac.update(&ct);
+        mac.verify_slice(&tag).map_err(|_| AppError::TrackerAuthFailed {
+            provider: "keystore".to_string(),
+            message: "Secrets store integrity check failed".to_string(),
+        })?;
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&iv_b);
+        let pt = cbc::Decryptor::<aes::Aes256>::new(&enc_key.into(), &iv.into())
+            .decrypt_padded_vec_mut::<Pkcs7>(&ct)
+            .map_err(|_| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: "Failed to decrypt secrets store".to_string(),
+            })?;
+        Ok(Some(pt))
     }
 
     fn load_map(&self) -> Result<std::collections::HashMap<String, String>, AppError> {
@@ -102,21 +244,44 @@ impl AppPrivateFileSecretStore {
             provider: "keystore".to_string(),
             message: format!("Failed to read secrets store: {e}"),
         })?;
-        serde_json::from_str(&raw).map_err(|e| AppError::TrackerAuthFailed {
-            provider: "keystore".to_string(),
-            message: format!("Failed to parse secrets store: {e}"),
-        })
+        if let Some(pt) = self.decrypt_payload(&raw)? {
+            return serde_json::from_slice(&pt).map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Failed to parse decrypted secrets store: {e}"),
+            });
+        }
+        // Seamless one-time migration from legacy plaintext secrets.json
+        let map: std::collections::HashMap<String, String> =
+            serde_json::from_str(&raw).map_err(|e| AppError::TrackerAuthFailed {
+                provider: "keystore".to_string(),
+                message: format!("Failed to parse secrets store: {e}"),
+            })?;
+        let _ = self.save_map(&map);
+        Ok(map)
     }
 
     fn save_map(&self, map: &std::collections::HashMap<String, String>) -> Result<(), AppError> {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let payload = serde_json::to_string(map).map_err(|e| AppError::TrackerAuthFailed {
+        let payload = serde_json::to_vec(map).map_err(|e| AppError::TrackerAuthFailed {
             provider: "keystore".to_string(),
             message: format!("Failed to serialize secrets store: {e}"),
         })?;
-        std::fs::write(&self.path, payload.as_bytes()).map_err(|e| AppError::TrackerAuthFailed {
+        let encrypted = self.encrypt_payload(&payload)?;
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, encrypted.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, &self.path).is_ok()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+            }
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&self.path, encrypted.as_bytes()).map_err(|e| AppError::TrackerAuthFailed {
             provider: "keystore".to_string(),
             message: format!("Failed to write secrets store: {e}"),
         })?;
@@ -129,7 +294,7 @@ impl AppPrivateFileSecretStore {
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 impl SecretStore for AppPrivateFileSecretStore {
     fn get_secret(&self, key: &str) -> Result<Option<String>, AppError> {
         let _guard = self.lock.lock().map_err(|e| AppError::StorageError {
@@ -221,10 +386,24 @@ mod tests {
         let store = AppPrivateFileSecretStore::new(&tmp_dir);
         assert_eq!(store.get_secret(SIMKL_TOKEN_KEY).unwrap(), None);
         store.set_secret(SIMKL_TOKEN_KEY, "android_tok_456").unwrap();
+        let raw = std::fs::read_to_string(tmp_dir.join("secrets.json")).unwrap();
+        assert!(!raw.contains("android_tok_456"), "secret must not be stored in plaintext");
         assert_eq!(
             store.get_secret(SIMKL_TOKEN_KEY).unwrap(),
             Some("android_tok_456".to_string())
         );
+        // Verify legacy plaintext migration
+        std::fs::write(
+            tmp_dir.join("secrets.json"),
+            r#"{"simkl_oauth":"legacy_tok_789"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_secret(SIMKL_TOKEN_KEY).unwrap(),
+            Some("legacy_tok_789".to_string())
+        );
+        let migrated = std::fs::read_to_string(tmp_dir.join("secrets.json")).unwrap();
+        assert!(!migrated.contains("legacy_tok_789"), "legacy secret must be re-encrypted");
         store.delete_secret(SIMKL_TOKEN_KEY).unwrap();
         assert_eq!(store.get_secret(SIMKL_TOKEN_KEY).unwrap(), None);
         let _ = std::fs::remove_dir_all(&tmp_dir);

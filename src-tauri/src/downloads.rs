@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+const MAX_HTTP_RETRIES: usize = 3;
 
 pub const EVENT_DOWNLOAD_PROGRESS: &str = "winstream:download-progress";
 
@@ -249,12 +250,28 @@ async fn run_download_loop(
         }
     }
 
-    let mut req = client.get(&valid_url).headers(header_map);
-    if existing_len > 0 {
-        req = req.header(RANGE, format!("bytes={existing_len}-"));
-    }
-
-    let mut resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
+    let mut resp = {
+        let mut attempt = 0usize;
+        loop {
+            let mut req = client.get(&valid_url).headers(header_map.clone());
+            if existing_len > 0 {
+                req = req.header(RANGE, format!("bytes={existing_len}-"));
+            }
+            match req.send().await {
+                Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt + 1 < MAX_HTTP_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(500 * (1u64 << attempt))).await;
+                }
+                Ok(r) => break r,
+                Err(e) if attempt + 1 < MAX_HTTP_RETRIES => {
+                    let _ = e;
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(500 * (1u64 << attempt))).await;
+                }
+                Err(e) => return Err(format!("Network error: {e}")),
+            }
+        }
+    };
     let status = resp.status().as_u16();
     if status == 416 && existing_len > 0 {
         item.total_bytes = existing_len;
@@ -516,17 +533,35 @@ async fn run_hls_download_loop(
             }
         }
 
-        let bytes = client
-            .get(seg_url)
-            .headers(header_map.clone())
-            .send()
-            .await
-            .map_err(|e| format!("Segment {} failed: {e}", idx + 1))?
-            .error_for_status()
-            .map_err(|e| format!("Segment {} HTTP error: {e}", idx + 1))?
-            .bytes()
-            .await
-            .map_err(|e| format!("Segment {} read failed: {e}", idx + 1))?;
+        let mut last_err = String::new();
+        let mut fetched: Option<Vec<u8>> = None;
+        for attempt in 0..MAX_HTTP_RETRIES {
+            match client.get(seg_url).headers(header_map.clone()).send().await {
+                Ok(r) if r.status().is_success() => match r.bytes().await {
+                    Ok(b) => {
+                        fetched = Some(b.to_vec());
+                        break;
+                    }
+                    Err(e) => last_err = format!("Segment {} read failed: {e}", idx + 1),
+                },
+                Ok(r) => {
+                    let code = r.status().as_u16();
+                    last_err = format!("Segment {} HTTP {code}", idx + 1);
+                    if !matches!(code, 429 | 500..=599) {
+                        break;
+                    }
+                }
+                Err(e) => last_err = format!("Segment {} failed: {e}", idx + 1),
+            }
+            if attempt + 1 < MAX_HTTP_RETRIES {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    item.downloaded_bytes = total_downloaded;
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(350 * (1u64 << attempt))).await;
+            }
+        }
+        let bytes = fetched.ok_or(last_err)?;
         fs::write(&seg_path, &bytes).map_err(|e| format!("Disk write error: {e}"))?;
         total_downloaded = total_downloaded.saturating_add(bytes.len() as u64);
         local_m3u8.push_str(&format!("#EXTINF:{dur:.3},\n{seg_name}\n"));
@@ -547,6 +582,24 @@ async fn run_hls_download_loop(
     item.downloaded_bytes = total_downloaded;
     item.total_bytes = total_downloaded;
     Ok(false)
+}
+
+pub fn recover_interrupted_downloads(db: &crate::storage::Database) {
+    if let Ok(items) = db.list_downloads() {
+        let mut recovered = 0usize;
+        for mut item in items {
+            if item.status == "downloading" || item.status == "queued" {
+                item.status = "paused".to_string();
+                item.error_msg = Some("Paused after app restart — click Resume to continue.".to_string());
+                if db.upsert_download(&item).is_ok() {
+                    recovered += 1;
+                }
+            }
+        }
+        if recovered > 0 {
+            log_info("downloads", format!("Recovered {recovered} interrupted download(s) to paused"));
+        }
+    }
 }
 
 #[tauri::command]

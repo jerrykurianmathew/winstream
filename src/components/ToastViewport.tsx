@@ -1,8 +1,9 @@
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
-import { useAppStore } from "../store/useAppStore";
+import { useToastState, useToastActions } from "../store/ToastContext";
 
 export function ToastViewport() {
-  const { toasts, dismissToast } = useAppStore();
+  const toasts = useToastState();
+  const { dismissToast } = useToastActions();
 
   if (toasts.length === 0) {
     return null;

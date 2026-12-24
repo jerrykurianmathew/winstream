@@ -87,8 +87,8 @@ export function moveSpatialFocus(direction: SpatialDirection): boolean {
     const dx = cx - ox;
     const dy = cy - oy;
 
-    let primary = 0;
-    let secondary = 0;
+    let primary: number;
+    let secondary: number;
     if (direction === "right") {
       if (dx <= 6) continue;
       primary = dx;

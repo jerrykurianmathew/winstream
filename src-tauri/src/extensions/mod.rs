@@ -7,8 +7,8 @@ pub mod unpack;
 use crate::commands::AppState;
 use manager::ExtensionManager;
 use models::{
-    ExtCatalogEntry, ExtDetail, ExtInstalledEntry, ExtPrefEntry, ExtRepo, ExtSearchPage,
-    ExtVideoSource,
+    ExtCatalogEntry, ExtDetail, ExtInstalledEntry, ExtNetworkOverrides, ExtPrefEntry, ExtRepo,
+    ExtRepoTestResult, ExtSearchPage, ExtVideoSource,
 };
 use tauri::State;
 
@@ -113,6 +113,59 @@ pub async fn ext_get_video_list(
         .extensions
         .get_video_list(extension_id, episode_url)
         .await
+}
+
+#[tauri::command]
+pub async fn ext_test_repo(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<ExtRepoTestResult, String> {
+    state.extensions.test_repo(url).await
+}
+
+#[tauri::command]
+pub fn ext_toggle_enabled(
+    state: State<'_, AppState>,
+    extension_id: String,
+    enabled: bool,
+) -> Result<ExtInstalledEntry, String> {
+    state.extensions.toggle_enabled(extension_id, enabled)
+}
+
+#[tauri::command]
+pub fn ext_rollback(
+    state: State<'_, AppState>,
+    extension_id: String,
+) -> Result<ExtInstalledEntry, String> {
+    state.extensions.rollback(extension_id)
+}
+
+#[tauri::command]
+pub fn ext_get_network_overrides(
+    state: State<'_, AppState>,
+    extension_id: String,
+) -> Result<ExtNetworkOverrides, String> {
+    state.extensions.get_network_overrides(extension_id)
+}
+
+#[tauri::command]
+pub fn ext_set_network_overrides(
+    state: State<'_, AppState>,
+    extension_id: String,
+    cookie: Option<String>,
+    user_agent: Option<String>,
+) -> Result<(), String> {
+    state
+        .extensions
+        .set_network_overrides(extension_id, cookie, user_agent)
+}
+
+#[tauri::command]
+pub fn ext_merge_sync_repos(
+    state: State<'_, AppState>,
+    repo_urls: Vec<String>,
+) -> Result<Vec<ExtRepo>, String> {
+    state.extensions.merge_sync_repos(repo_urls)
 }
 
 #[allow(dead_code)]

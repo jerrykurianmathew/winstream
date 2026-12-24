@@ -36,7 +36,7 @@ export const MediaCard = memo(function MediaCard({
   const audioBadge = formatCompactAudioBadge(audioLangs);
 
   return (
-    <article className="group relative flex flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] transition-[border-color,transform] duration-150 ease-out hover:border-[#3f3f46]">
+    <article className="card-auto group relative flex flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] transition-[border-color,transform] duration-150 ease-out hover:border-[#3f3f46]">
       <div
         onClick={() => onOpenDetail(item)}
         role="button"

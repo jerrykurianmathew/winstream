@@ -251,11 +251,15 @@ export function EmbeddedMpvHud() {
     [snapshot?.subtitleTracks]
   );
 
-  const sendCmd = useCallback((command: Parameters<typeof sendEmbeddedMpvCommand>[0]) => {
-    void sendEmbeddedMpvCommand(command).catch((err) => {
-      console.error("[WinStream HUD] mpv command failed:", err);
-    });
-  }, []);
+  const sendCmd = useCallback(
+    (command: Parameters<typeof sendEmbeddedMpvCommand>[0]) => {
+      void sendEmbeddedMpvCommand(command).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showOsd(msg ? `Player command failed: ${msg.slice(0, 60)}` : "Player command failed");
+      });
+    },
+    [showOsd]
+  );
 
   const togglePlayPause = useCallback(() => {
     if (!snapshot) return;
@@ -600,8 +604,10 @@ export function EmbeddedMpvHud() {
           stremioType: snapshot.stremioType,
         });
       } catch (err) {
-        console.error("[WinStream HUD] Episode switch failed:", err);
-        showOsd(`Failed to load ${ep.episodeKey}`);
+        const msg = err instanceof Error ? err.message : "";
+        showOsd(
+          msg ? `Failed to load ${ep.episodeKey}: ${msg.slice(0, 48)}` : `Failed to load ${ep.episodeKey}`
+        );
       } finally {
         setLoadingEpisodeKey(null);
         setSwitchingAction(false);

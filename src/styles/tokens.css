@@ -118,6 +118,11 @@
     contain-intrinsic-size: 0 320px;
   }
 
+  .card-auto {
+    content-visibility: auto;
+    contain-intrinsic-size: 0 280px;
+  }
+
   *::-webkit-scrollbar-thumb:hover {
     background-color: #3f3f46;
   }

@@ -8,7 +8,7 @@ use crate::extensions::unpack::{
     b64_decode, b64_encode, decrypt_aes_cbc, decrypt_aes_cryptojs, encrypt_aes_cbc,
     encrypt_aes_cryptojs, hmac_sha256_hex, md5_hex, sha256_hex, unpack_js, url_decode, url_encode,
 };
-use crate::repo::{sanitize_headers, validate_http_url};
+use crate::repo::{sanitize_headers, validate_http_url, validate_public_http_url};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
@@ -240,10 +240,20 @@ if (!String.prototype.substringBetween) {
 "#;
 
 pub fn build_extension_http_client() -> Result<Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 8 {
+            return attempt.error("Too many redirects");
+        }
+        if let Err(msg) = validate_public_http_url(attempt.url().as_str(), "redirect url") {
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
     Client::builder()
         .cookie_store(true)
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10))
+        .redirect(redirect_policy)
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("Failed to build extension HTTP client: {e}"))
@@ -272,23 +282,78 @@ fn save_prefs(path: &PathBuf, map: &HashMap<String, Value>) {
     }
 }
 
+type CookieJarMap = HashMap<String, HashMap<String, String>>;
+
+struct ExtHttpCtx<'a> {
+    handle: &'a tokio::runtime::Handle,
+    client: &'a Client,
+    override_cookie: Option<&'a str>,
+    override_ua: Option<&'a str>,
+    cookies_arc: Option<&'a Arc<Mutex<CookieJarMap>>>,
+    cookies_path: Option<&'a std::path::Path>,
+}
+
+fn derive_cookies_path(prefs_path: &std::path::Path) -> Option<PathBuf> {
+    let fname = prefs_path.file_name()?;
+    let ext_root = prefs_path.parent()?.parent()?;
+    Some(ext_root.join("cookies").join(fname))
+}
+
+fn load_cookie_jar(path: &std::path::Path) -> CookieJarMap {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_cookie_jar(path: &std::path::Path, jar: &CookieJarMap) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(jar) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json.as_bytes()).is_ok() && fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::write(path, json.as_bytes());
+    }
+}
+
 fn perform_http_sync(
-    handle: &tokio::runtime::Handle,
-    client: &Client,
+    ctx: &ExtHttpCtx<'_>,
     method: &str,
     url: &str,
     headers_json: &str,
     body: &str,
 ) -> String {
-    let valid_url = match validate_http_url(url, "extension HTTP url") {
+    let handle = ctx.handle;
+    let client = ctx.client;
+    let override_cookie = ctx.override_cookie;
+    let override_ua = ctx.override_ua;
+    let cookies_arc = ctx.cookies_arc;
+    let cookies_path = ctx.cookies_path;
+    let valid_url = match validate_public_http_url(url, "extension HTTP url") {
         Ok(u) => u,
         Err(e) => return serde_json::json!({ "__error": e }).to_string(),
     };
+    let host_key = reqwest::Url::parse(&valid_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
     let parsed_headers: HashMap<String, String> =
         serde_json::from_str(headers_json).unwrap_or_default();
     let mut header_map = HeaderMap::new();
+    let mut has_ua = false;
+    let mut existing_cookie = String::new();
     if let Ok(clean) = sanitize_headers(&parsed_headers) {
         for (k, v) in clean {
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+            }
+            if k.eq_ignore_ascii_case("cookie") {
+                existing_cookie = v.clone();
+            }
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(&v),
@@ -297,22 +362,60 @@ fn perform_http_sync(
             }
         }
     }
+    if !has_ua {
+        if let Some(ua) = override_ua.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(val) = HeaderValue::from_str(ua) {
+                header_map.insert(reqwest::header::USER_AGENT, val);
+            }
+        }
+    }
+    let mut cookie_parts: Vec<String> = Vec::new();
+    if !existing_cookie.is_empty() {
+        cookie_parts.push(existing_cookie);
+    }
+    if let Some(ck) = override_cookie.map(str::trim).filter(|s| !s.is_empty()) {
+        cookie_parts.push(ck.to_string());
+    }
+    if let Some(jar_arc) = cookies_arc {
+        if !host_key.is_empty() {
+            if let Ok(jar) = jar_arc.lock() {
+                if let Some(domain_cookies) = jar.get(&host_key) {
+                    for (k, v) in domain_cookies {
+                        cookie_parts.push(format!("{k}={v}"));
+                    }
+                }
+            }
+        }
+    }
+    if !cookie_parts.is_empty() {
+        if let Ok(val) = HeaderValue::from_str(&cookie_parts.join("; ")) {
+            header_map.insert(reqwest::header::COOKIE, val);
+        }
+    }
 
     let req = if method.eq_ignore_ascii_case("POST") {
         client
             .post(&valid_url)
             .headers(header_map)
+            .timeout(Duration::from_secs(8))
             .body(body.to_string())
     } else {
-        client.get(&valid_url).headers(header_map)
+        client
+            .get(&valid_url)
+            .headers(header_map)
+            .timeout(Duration::from_secs(8))
     };
 
     let result = handle.block_on(async move {
         let resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
         let status_code = resp.status().as_u16();
         let mut resp_headers = HashMap::new();
+        let mut set_cookies: Vec<String> = Vec::new();
         for (k, v) in resp.headers() {
             if let Ok(vs) = v.to_str() {
+                if k.as_str().eq_ignore_ascii_case("set-cookie") {
+                    set_cookies.push(vs.to_string());
+                }
                 resp_headers.insert(k.as_str().to_string(), vs.to_string());
             }
         }
@@ -320,16 +423,41 @@ fn perform_http_sync(
             .text()
             .await
             .map_err(|e| format!("Failed reading response body: {e}"))?;
-        Ok::<_, String>((status_code, resp_body, resp_headers))
+        Ok::<_, String>((status_code, resp_body, resp_headers, set_cookies))
     });
 
     match result {
-        Ok((status_code, resp_body, resp_headers)) => serde_json::json!({
-            "statusCode": status_code,
-            "body": resp_body,
-            "headers": resp_headers,
-        })
-        .to_string(),
+        Ok((status_code, resp_body, resp_headers, set_cookies)) => {
+            if !set_cookies.is_empty() && !host_key.is_empty() {
+                if let (Some(jar_arc), Some(cpath)) = (cookies_arc, cookies_path) {
+                    if let Ok(mut jar) = jar_arc.lock() {
+                        let entry = jar.entry(host_key).or_default();
+                        let mut changed = false;
+                        for sc in set_cookies {
+                            if let Some(pair) = sc.split(';').next() {
+                                if let Some((ck, cv)) = pair.split_once('=') {
+                                    let ck_t = ck.trim();
+                                    let cv_t = cv.trim();
+                                    if !ck_t.is_empty() && !cv_t.is_empty() && cv_t != "deleted" {
+                                        entry.insert(ck_t.to_string(), cv_t.to_string());
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            save_cookie_jar(cpath, &jar);
+                        }
+                    }
+                }
+            }
+            serde_json::json!({
+                "statusCode": status_code,
+                "body": resp_body,
+                "headers": resp_headers,
+            })
+            .to_string()
+        }
         Err(e) => serde_json::json!({ "__error": e }).to_string(),
     }
 }
@@ -392,13 +520,36 @@ fn execute_in_quickjs(
 
         let http_handle = tokio_handle.clone();
         let http_cli = http_client.clone();
+        let http_prefs = prefs_map.clone();
+        let cookies_path = derive_cookies_path(prefs_path);
+        let cookies_arc = cookies_path
+            .as_ref()
+            .map(|p| Arc::new(Mutex::new(load_cookie_jar(p))));
         globals
             .set(
                 "__ext_http",
                 Function::new(
                     ctx.clone(),
                     move |method: String, url: String, hdrs: String, body: String| -> String {
-                        perform_http_sync(&http_handle, &http_cli, &method, &url, &hdrs, &body)
+                        let (ov_ck, ov_ua) = http_prefs
+                            .lock()
+                            .ok()
+                            .map(|m| {
+                                (
+                                    m.get("__ws_cookie").and_then(|v| v.as_str()).map(str::to_string),
+                                    m.get("__ws_user_agent").and_then(|v| v.as_str()).map(str::to_string),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        let http_ctx = ExtHttpCtx {
+                            handle: &http_handle,
+                            client: &http_cli,
+                            override_cookie: ov_ck.as_deref(),
+                            override_ua: ov_ua.as_deref(),
+                            cookies_arc: cookies_arc.as_ref(),
+                            cookies_path: cookies_path.as_deref(),
+                        };
+                        perform_http_sync(&http_ctx, &method, &url, &hdrs, &body)
                     },
                 )
                 .map_err(|e| format!("Bind __ext_http failed: {e}"))?,
@@ -971,6 +1122,9 @@ mod tests {
             has_cloudflare: false,
             repo_url: "https://example.invalid/anime_index.json".to_string(),
             installed_at: 0,
+            enabled: true,
+            sha256: None,
+            has_backup: false,
         }
     }
 

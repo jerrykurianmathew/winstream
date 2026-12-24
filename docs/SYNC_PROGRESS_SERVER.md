@@ -209,3 +209,83 @@ In `index.php`:
   ```
 - In **`POST /sync`**: write `$serverTime = nowMs();` into `synced_at` on `INSERT` / `ON DUPLICATE KEY UPDATE` (`VALUES(updated_at) >= updated_at`, keeping `updated_at` last!) and change the pull query to `WHERE profile_id = ? AND synced_at > ? ORDER BY synced_at ASC`.
 
+---
+
+## 4. Security Hardening (Rate Limiting, Revocation, Expiry & Tombstone Pruning)
+
+WinStream's client now calls `POST /auth/logout` best-effort during sign-out and syncs extension repository URLs using reserved playlist name `__winstream_ext_repos__` (no extra table needed). To harden Hostinger:
+
+### A. Rate-Limit Table (`auth_attempts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS `auth_attempts` (
+  `bucket_key`   VARCHAR(128) NOT NULL,
+  `window_start` BIGINT       NOT NULL,
+  `hits`         INT UNSIGNED NOT NULL DEFAULT 1,
+  PRIMARY KEY (`bucket_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+```
+
+Call this right before `/auth/login` and `/auth/register` (e.g., max 15 attempts per 10 minutes per IP):
+
+```php
+function enforceRateLimit(PDO $pdo, string $scope, int $maxHits = 15, int $windowMs = 600000): void {
+    $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $key = hash('sha256', $scope . '|' . $ip);
+    $now = nowMs();
+    $stmt = $pdo->prepare('SELECT window_start, hits FROM auth_attempts WHERE bucket_key = ?');
+    $stmt->execute([$key]);
+    $row = $stmt->fetch();
+    if (!$row || ($now - (int)$row['window_start']) > $windowMs) {
+        $pdo->prepare('REPLACE INTO auth_attempts (bucket_key, window_start, hits) VALUES (?, ?, 1)')
+            ->execute([$key, $now]);
+        return;
+    }
+    $hits = (int)$row['hits'] + 1;
+    $pdo->prepare('UPDATE auth_attempts SET hits = ? WHERE bucket_key = ?')
+        ->execute([$hits, $key]);
+    if ($hits > $maxHits) {
+        respond(429, ['error' => 'Too many attempts — try again later']);
+    }
+}
+```
+
+### B. Token Revocation (`POST /auth/logout`) & Expiry
+
+```php
+if ($method === 'POST' && $path === '/auth/logout') {
+    $token = getBearerToken();
+    if ($token) {
+        $pdo->prepare('DELETE FROM api_tokens WHERE token_hash = ?')
+            ->execute([hash('sha256', $token)]);
+    }
+    respond(200, ['ok' => true]);
+}
+```
+
+Inside `requireUser()`, reject tokens idle for more than 180 days:
+
+```php
+$stmt = $pdo->prepare('SELECT user_id, last_used_at FROM api_tokens WHERE token_hash = ?');
+$stmt->execute([$hash]);
+$row = $stmt->fetch();
+$maxIdleMs = 180 * 86400 * 1000;
+if (!$row || (nowMs() - (int)$row['last_used_at']) > $maxIdleMs) {
+    if ($row) {
+        $pdo->prepare('DELETE FROM api_tokens WHERE token_hash = ?')->execute([$hash]);
+    }
+    respond(401, ['error' => 'Unauthorized']);
+}
+```
+
+### C. Periodic Tombstone Pruning (Cron or Hostinger Scheduled Task)
+
+Run once weekly (prunes tombstones older than 90 days and stale rate-limit buckets):
+
+```sql
+DELETE FROM `playlist_items` WHERE `deleted_at` IS NOT NULL AND `deleted_at` < (UNIX_TIMESTAMP() - 7776000) * 1000;
+DELETE FROM `watch_progress` WHERE `deleted_at` IS NOT NULL AND `deleted_at` < (UNIX_TIMESTAMP() - 7776000) * 1000;
+DELETE FROM `auth_attempts`  WHERE `window_start` < (UNIX_TIMESTAMP() - 86400) * 1000;
+DELETE FROM `api_tokens`     WHERE `last_used_at` < (UNIX_TIMESTAMP() - 15552000) * 1000;
+```
+

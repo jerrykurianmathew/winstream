@@ -14,7 +14,12 @@ on:
           - ios
           - both
           - all
+  pull_request:
+    branches:
+      - main
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
@@ -22,9 +27,54 @@ permissions:
   contents: write
 
 jobs:
+  check:
+    name: Typecheck, Lint, Test & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Frontend typecheck, lint, test & build
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf libayatana-appindicator3-dev
+
+      - name: Setup Rust stable with Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: linux-check
+
+      - name: Run cargo clippy and tests
+        working-directory: src-tauri
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
   build-android:
     name: Build Android APK (Phone / Tablet / TV)
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'android' || inputs.platform == 'both' || inputs.platform == 'all'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'android' || inputs.platform == 'both' || inputs.platform == 'all'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -387,7 +437,7 @@ jobs:
 
   build-macos:
     name: Build macOS Disk Image (DMG)
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'macos' || inputs.platform == 'all'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'macos' || inputs.platform == 'all'))
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -424,7 +474,7 @@ jobs:
 
   build-ios:
     name: Build iOS Unsigned IPA (AltStore / Sideloadly)
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'ios' || inputs.platform == 'all'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'all'))
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -478,6 +528,10 @@ jobs:
           WINSTREAM_DEFAULT_PROVIDERS_JSON: ${{ secrets.WINSTREAM_DEFAULT_PROVIDERS_JSON }}
         run: |
           set -euo pipefail
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CLANG_RES=$(xcrun clang -print-resource-dir)
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--target=arm64-apple-ios15.0 -isysroot ${IOS_SDK} -resource-dir ${CLANG_RES}"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=${BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios}"
           PROJ=$(find src-tauri/gen/apple -maxdepth 1 -name "*.xcodeproj" | head -n 1)
           if [ -z "$PROJ" ]; then
             echo "ERROR: No .xcodeproj found in src-tauri/gen/apple" >&2

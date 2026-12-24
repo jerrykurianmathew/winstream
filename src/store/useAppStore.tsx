@@ -56,6 +56,7 @@ import {
   sortSourcesByAudioPreference,
   type LanguageFilterOption,
 } from "../lib/languages";
+import { useToastActions } from "./ToastContext";
 import type {
   ActivePlaybackSession,
   AppSettings,
@@ -121,7 +122,6 @@ interface AppStoreValue {
   mpvDialogOpen: boolean;
   addRepoModalOpen: boolean;
   simklModalOpen: boolean;
-  toasts: ToastItem[];
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 
   setActiveView: (view: NavView) => void;
@@ -244,7 +244,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [mpvDialogOpen, setMpvDialogOpen] = useState(false);
   const [addRepoModalOpen, setAddRepoModalOpen] = useState(false);
   const [simklModalOpen, setSimklModalOpen] = useState(false);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const { pushToast, dismissToast } = useToastActions();
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(debouncedQuery);
@@ -257,22 +257,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   historyRef.current = history;
   rawCatalogRef.current = rawCatalog;
   libraryRef.current = library;
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const pushToast = useCallback(
-    (variant: ToastItem["variant"], title: string, detail?: string) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      setToasts((prev) => [...prev.slice(-2), { id, variant, title, detail }]);
-      const duration = variant === "error" ? 6000 : 4000;
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, duration);
-    },
-    []
-  );
 
   const refreshCatalog = useCallback(async (q: string, cat: CategoryFilter) => {
     setCatalogLoading(true);
@@ -1331,7 +1315,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       mpvDialogOpen,
       addRepoModalOpen,
       simklModalOpen,
-      toasts,
       searchInputRef,
 
       setActiveView,
@@ -1405,7 +1388,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       mpvDialogOpen,
       addRepoModalOpen,
       simklModalOpen,
-      toasts,
       setActiveView,
       setSearchInput,
       setCategoryFilter,

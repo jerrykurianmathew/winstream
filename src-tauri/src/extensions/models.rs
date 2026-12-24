@@ -13,12 +13,22 @@ where
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtRepo {
     pub url: String,
     pub name: String,
     pub added_at: i64,
+    #[serde(default)]
+    pub last_fetched_at: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub extension_count: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +89,31 @@ pub struct ExtInstalledEntry {
     pub has_cloudflare: bool,
     pub repo_url: String,
     pub installed_at: i64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub has_backup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtRepoTestResult {
+    pub ok: bool,
+    pub url: String,
+    pub extension_count: usize,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtNetworkOverrides {
+    #[serde(default)]
+    pub cookie: String,
+    #[serde(default)]
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

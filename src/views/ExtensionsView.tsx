@@ -2,11 +2,14 @@ import {
   Download,
   Loader2,
   Plus,
+  Power,
   Puzzle,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
   Trash2,
+  Wifi,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -15,12 +18,17 @@ import { useAppStore } from "../store/useAppStore";
 import {
   extAddRepo,
   extFetchCatalog,
+  extGetNetworkOverrides,
   extGetPreferences,
   extInstall,
   extListInstalled,
   extListRepos,
   extRemoveRepo,
+  extRollback,
+  extSetNetworkOverrides,
   extSetPreference,
+  extTestRepo,
+  extToggleEnabled,
   extUninstall,
   notifyExtensionsUpdated,
   type ExtCatalogEntry,
@@ -28,6 +36,23 @@ import {
   type ExtPrefEntry,
   type ExtRepo,
 } from "../types/extensions";
+
+function ExtensionIcon({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false);
+  if (!src || failed) {
+    return <Puzzle className="h-5 w-5 text-[#71717a]" />;
+  }
+  return (
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className="h-full w-full object-cover"
+    />
+  );
+}
 
 const SAMPLE_REPO_URL =
   "https://raw.githubusercontent.com/Mallyd11/mangayomi-anime-extensions/main/anime_index.json";
@@ -51,6 +76,11 @@ export function ExtensionsView() {
   const [prefsItems, setPrefsItems] = useState<ExtPrefEntry[]>([]);
   const [prefsLoading, setPrefsLoading] = useState(false);
   const [prefsError, setPrefsError] = useState<string | null>(null);
+  const [netCookie, setNetCookie] = useState("");
+  const [netUserAgent, setNetUserAgent] = useState("");
+  const [savingNet, setSavingNet] = useState(false);
+  const [testingRepoUrl, setTestingRepoUrl] = useState<string | null>(null);
+  const [repoTestBadge, setRepoTestBadge] = useState<Record<string, { ok: boolean; label: string }>>({});
 
   const loadLocal = useCallback(async () => {
     try {
@@ -107,6 +137,7 @@ export function ExtensionsView() {
       await loadLocal();
       await refreshCatalog();
       setTab("available");
+      notifyExtensionsUpdated();
       pushToast("success", "Added extension repo", added.name);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -123,6 +154,7 @@ export function ExtensionsView() {
       await extRemoveRepo(url);
       await loadLocal();
       setCatalog((prev) => prev.filter((item) => item.repoUrl !== url));
+      notifyExtensionsUpdated();
       pushToast("info", "Removed extension repository");
     } catch (err: unknown) {
       pushToast("error", "Remove failed", err instanceof Error ? err.message : String(err));
@@ -201,18 +233,92 @@ export function ExtensionsView() {
     }
   };
 
+  const handleTestRepo = async (url: string) => {
+    setTestingRepoUrl(url);
+    try {
+      const res = await extTestRepo(url);
+      setRepoTestBadge((prev) => ({
+        ...prev,
+        [url]: {
+          ok: res.ok,
+          label: res.ok ? `OK · ${res.extensionCount} ext · ${res.latencyMs}ms` : res.message,
+        },
+      }));
+      pushToast(res.ok ? "success" : "error", res.ok ? "Repo reachable" : "Repo check failed", res.message);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRepoTestBadge((prev) => ({ ...prev, [url]: { ok: false, label: msg } }));
+    } finally {
+      setTestingRepoUrl(null);
+    }
+  };
+
+  const handleToggleEnabled = async (ext: ExtInstalledEntry) => {
+    const nextEnabled = ext.enabled === false;
+    setBusyExtId(ext.id);
+    try {
+      await extToggleEnabled(ext.id, nextEnabled);
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("info", nextEnabled ? `Enabled ${ext.name}` : `Disabled ${ext.name}`);
+    } catch (err: unknown) {
+      pushToast("error", "Toggle failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyExtId(null);
+    }
+  };
+
+  const handleRollback = async (ext: ExtInstalledEntry) => {
+    setBusyExtId(ext.id);
+    try {
+      await extRollback(ext.id);
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("success", `Rolled back ${ext.name}`, "Previous script backup restored.");
+    } catch (err: unknown) {
+      pushToast("error", "Rollback failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyExtId(null);
+    }
+  };
+
   const handleOpenPrefs = async (ext: ExtInstalledEntry) => {
     setPrefsTarget(ext);
     setPrefsItems([]);
     setPrefsError(null);
+    setNetCookie("");
+    setNetUserAgent("");
     setPrefsLoading(true);
     try {
-      const items = await extGetPreferences(ext.id);
+      const [items, overrides] = await Promise.all([
+        extGetPreferences(ext.id).catch((err: unknown) => {
+          setPrefsError(err instanceof Error ? err.message : String(err));
+          return [] as ExtPrefEntry[];
+        }),
+        extGetNetworkOverrides(ext.id).catch(() => ({ cookie: "", userAgent: "" })),
+      ]);
       setPrefsItems(items);
-    } catch (err: unknown) {
-      setPrefsError(err instanceof Error ? err.message : String(err));
+      setNetCookie(overrides.cookie);
+      setNetUserAgent(overrides.userAgent);
     } finally {
       setPrefsLoading(false);
+    }
+  };
+
+  const handleSaveNetworkOverrides = async () => {
+    if (!prefsTarget) return;
+    setSavingNet(true);
+    try {
+      await extSetNetworkOverrides(
+        prefsTarget.id,
+        netCookie.trim() || null,
+        netUserAgent.trim() || null
+      );
+      pushToast("success", "Saved network overrides", prefsTarget.name);
+    } catch (err: unknown) {
+      pushToast("error", "Failed to save overrides", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingNet(false);
     }
   };
 
@@ -311,25 +417,71 @@ export function ExtensionsView() {
 
         {repos.length > 0 && (
           <div className="space-y-1.5 pt-1">
-            {repos.map((repo) => (
-              <div
-                key={repo.url}
-                className="flex items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-[12px] font-semibold text-[#fafafa]">{repo.name}</p>
-                  <p className="truncate font-mono text-[11px] text-[#71717a]">{repo.url}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleRemoveRepo(repo.url)}
-                  aria-label={`Remove ${repo.name}`}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[#71717a] hover:bg-rose-500/15 hover:text-rose-400"
+            {repos.map((repo) => {
+              const badge = repoTestBadge[repo.url];
+              return (
+                <div
+                  key={repo.url}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="truncate text-[12px] font-semibold text-[#fafafa]">{repo.name}</p>
+                      {typeof repo.extensionCount === "number" && repo.extensionCount > 0 && (
+                        <span className="rounded border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 text-[10px] text-[#a1a1aa] tabular-nums">
+                          {repo.extensionCount} entries
+                        </span>
+                      )}
+                      {repo.lastError && (
+                        <span
+                          title={repo.lastError}
+                          className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-300"
+                        >
+                          Error
+                        </span>
+                      )}
+                      {badge && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            badge.ok
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-rose-500/15 text-rose-300"
+                          }`}
+                        >
+                          {badge.label}
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate font-mono text-[11px] text-[#71717a]">{repo.url}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={testingRepoUrl === repo.url}
+                      onClick={() => void handleTestRepo(repo.url)}
+                      aria-label={`Test ${repo.name}`}
+                      title="Test connection"
+                      className="inline-flex h-7 items-center gap-1 rounded border border-[#27272a] bg-[#18181b] px-2 text-[11px] text-[#a1a1aa] hover:text-[#fafafa] disabled:opacity-50"
+                    >
+                      {testingRepoUrl === repo.url ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Wifi className="h-3 w-3" />
+                      )}
+                      <span>Test</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveRepo(repo.url)}
+                      aria-label={`Remove ${repo.name}`}
+                      className="flex h-7 w-7 items-center justify-center rounded text-[#71717a] hover:bg-rose-500/15 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -401,14 +553,12 @@ export function ExtensionsView() {
               return (
                 <div
                   key={ext.id}
-                  className="flex items-center gap-3.5 rounded-xl border border-[#27272a] bg-[#18181b] p-3.5"
+                  className={`card-auto flex flex-wrap items-center gap-3.5 rounded-xl border border-[#27272a] bg-[#18181b] p-3.5 ${
+                    ext.enabled === false ? "opacity-60" : ""
+                  }`}
                 >
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#27272a] bg-[#111114]">
-                    {ext.iconUrl ? (
-                      <img src={ext.iconUrl} alt="" className="h-full w-full object-cover" />
-                    ) : (
-                      <Puzzle className="h-5 w-5 text-[#71717a]" />
-                    )}
+                    <ExtensionIcon src={ext.iconUrl} />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -450,6 +600,32 @@ export function ExtensionsView() {
                         <span>v{catMatch.version}</span>
                       </button>
                     )}
+                    {ext.hasBackup && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRollback(ext)}
+                        aria-label={`Rollback ${ext.name}`}
+                        title="Roll back to previous script backup"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleToggleEnabled(ext)}
+                      aria-label={ext.enabled === false ? `Enable ${ext.name}` : `Disable ${ext.name}`}
+                      title={ext.enabled === false ? "Enable extension" : "Disable extension"}
+                      className={`flex h-8 w-8 items-center justify-center rounded-lg border disabled:opacity-50 ${
+                        ext.enabled === false
+                          ? "border-[#27272a] bg-[#111114] text-[#71717a] hover:text-emerald-300"
+                          : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                      }`}
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleOpenPrefs(ext)}
@@ -504,14 +680,10 @@ export function ExtensionsView() {
             return (
               <div
                 key={ext.id}
-                className="flex items-center gap-3.5 rounded-xl border border-[#27272a] bg-[#18181b] p-3.5"
+                className="card-auto flex items-center gap-3.5 rounded-xl border border-[#27272a] bg-[#18181b] p-3.5"
               >
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#27272a] bg-[#111114]">
-                  {ext.iconUrl ? (
-                    <img src={ext.iconUrl} alt="" className="h-full w-full object-cover" />
-                  ) : (
-                    <Puzzle className="h-5 w-5 text-[#71717a]" />
-                  )}
+                  <ExtensionIcon src={ext.iconUrl} />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -691,6 +863,44 @@ export function ExtensionsView() {
                   </div>
                 ))
               )}
+
+              {/* Cloudflare / Network Overrides */}
+              <div className="space-y-3 rounded-xl border border-amber-500/25 bg-[#18181b] p-3.5">
+                <div>
+                  <p className="text-[13px] font-semibold text-[#fafafa]">
+                    Network Overrides (Cloudflare / Cookies)
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[#a1a1aa]">
+                    Optional cookies (e.g. <code className="font-mono">cf_clearance=...</code>) and
+                    custom User-Agent attached to requests for this extension.
+                  </p>
+                </div>
+                <div className="space-y-2">
+                  <input
+                    type="text"
+                    value={netCookie}
+                    onChange={(e) => setNetCookie(e.target.value)}
+                    placeholder="Cookie header (name=value; ...)"
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[11px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={netUserAgent}
+                    onChange={(e) => setNetUserAgent(e.target.value)}
+                    placeholder="Custom User-Agent (optional)"
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[11px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingNet}
+                    onClick={() => void handleSaveNetworkOverrides()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                  >
+                    {savingNet && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>Save Overrides</span>
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div className="flex justify-end border-t border-[#27272a] px-5 py-3">

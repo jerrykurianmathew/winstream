@@ -136,13 +136,24 @@ export function SearchView() {
 
   const loadExtensions = useCallback(async () => {
     try {
-      const list = await extListInstalled();
+      const list = (await extListInstalled()).filter((e) => e.enabled !== false);
       setExtensions(list);
       const pending = window.sessionStorage.getItem("winstream.active_ext_id");
+      const pendingDetail = window.sessionStorage.getItem("winstream.open_ext_detail");
       if (pending && list.some((e) => e.id === pending)) {
         window.sessionStorage.removeItem("winstream.active_ext_id");
         setSelectedProviderId(`ext:${pending}`);
-        setSelectedExtDetail(null);
+        if (pendingDetail) {
+          window.sessionStorage.removeItem("winstream.open_ext_detail");
+          try {
+            const parsed = JSON.parse(pendingDetail) as ExtSearchItem;
+            setSelectedExtDetail(parsed);
+          } catch {
+            setSelectedExtDetail(null);
+          }
+        } else {
+          setSelectedExtDetail(null);
+        }
       }
     } catch {
       // Ignore outside Tauri runtime
