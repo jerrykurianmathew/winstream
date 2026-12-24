@@ -525,6 +525,7 @@ jobs:
 
       - name: Build unsigned iOS archive
         env:
+          CI: "true"
           WINSTREAM_DEFAULT_PROVIDERS_JSON: ${{ secrets.WINSTREAM_DEFAULT_PROVIDERS_JSON }}
         run: |
           set -euo pipefail
@@ -532,36 +533,22 @@ jobs:
           CLANG_RES=$(xcrun clang -print-resource-dir)
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--target=arm64-apple-ios15.0 -isysroot ${IOS_SDK} -resource-dir ${CLANG_RES}"
           echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=${BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios}"
-          PROJ=$(find src-tauri/gen/apple -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          if [ -z "$PROJ" ]; then
-            echo "ERROR: No .xcodeproj found in src-tauri/gen/apple" >&2
-            exit 1
-          fi
-          SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/{flag=1;next}/^$/{flag=0}flag' | grep '_iOS$' | head -n 1 | xargs)
-          if [ -z "$SCHEME" ]; then
-            echo "ERROR: Could not resolve *_iOS scheme in $PROJ" >&2
-            xcodebuild -list -project "$PROJ"
-            exit 1
-          fi
-          echo "Archiving project=$PROJ scheme=$SCHEME"
-          xcodebuild archive \
-            -project "$PROJ" \
-            -scheme "$SCHEME" \
-            -sdk iphoneos \
-            -configuration Release \
-            -archivePath src-tauri/gen/apple/build/WinStream.xcarchive \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_IDENTITY=""
+          # Must invoke `tauri ios build` (not raw xcodebuild) so cli-options-server.json is created for Xcode's Rust build phase.
+          npx tauri ios build --ci --archive-only --no-sign
 
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
-          APP_PATH=$(find src-tauri/gen/apple/build/WinStream.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -n 1)
+          APP_PATH=$(find src-tauri/gen/apple/build -type d -name "*.app" | head -n 1 || true)
           if [ -z "$APP_PATH" ]; then
-            echo "ERROR: No .app found inside xcarchive" >&2
+            APP_PATH=$(find src-tauri/gen/apple -type d -path "*/Products/Applications/*.app" | head -n 1 || true)
+          fi
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: No .app found under src-tauri/gen/apple" >&2
+            find src-tauri/gen/apple -maxdepth 5 || true
             exit 1
           fi
+          echo "Packaging unsigned IPA from: $APP_PATH"
           mkdir -p dist-ios Payload
           cp -R "$APP_PATH" Payload/
           zip -9 -r dist-ios/WinStream-ios-unsigned.ipa Payload
