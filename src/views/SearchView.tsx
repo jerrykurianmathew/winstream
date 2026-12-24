@@ -116,6 +116,14 @@ export function SearchView() {
   >([]);
   const [globalProvidersLoading, setGlobalProvidersLoading] = useState(false);
 
+  const [rawGlobalExtResults, setRawGlobalExtResults] = useState<
+    Array<{ ext: ExtInstalledEntry; items: ExtSearchItem[]; error: string | null; loading: boolean }>
+  >([]);
+  const [selectedGlobalExtDetail, setSelectedGlobalExtDetail] = useState<{
+    ext: ExtInstalledEntry;
+    item: ExtSearchItem;
+  } | null>(null);
+
   const lastGlobalQueryRef = useRef(debouncedQuery.trim());
   const [selectedDetail, setSelectedDetail] = useState<{
     provider: ProviderInfo;
@@ -239,9 +247,12 @@ export function SearchView() {
     }
   }, [availableFeeds, activeFeed]);
 
-  // Sync top-bar search query into provider query when typing in top bar
+  // Sync top-bar search query into provider / extension query when typing in top bar
   useEffect(() => {
-    if (selectedProviderId !== "catalog" && debouncedQuery) {
+    if (selectedProviderId.startsWith("ext:") && debouncedQuery) {
+      setExtQuery(debouncedQuery);
+      setExtPage(1);
+    } else if (selectedProviderId !== "catalog" && debouncedQuery) {
       setProviderQuery(debouncedQuery);
     }
   }, [debouncedQuery, selectedProviderId]);
@@ -292,9 +303,65 @@ export function SearchView() {
     const trimmed = debouncedQuery.trim();
     if (trimmed && trimmed !== lastGlobalQueryRef.current) {
       setSelectedDetail(null);
+      setSelectedGlobalExtDetail(null);
     }
     lastGlobalQueryRef.current = trimmed;
   }, [debouncedQuery]);
+
+  // Unified global search across all enabled JS extensions when on "All Sources"
+  useEffect(() => {
+    const trimmed = debouncedQuery.trim();
+    if (
+      selectedProviderId !== "catalog" ||
+      extensions.length === 0 ||
+      !trimmed ||
+      categoryFilter === "live"
+    ) {
+      setRawGlobalExtResults([]);
+      return;
+    }
+    let active = true;
+    setRawGlobalExtResults(
+      extensions.map((ext) => ({ ext, items: [], error: null, loading: true }))
+    );
+    extensions.forEach((ext) => {
+      void extSearch(ext.id, trimmed, 1)
+        .then((res) => {
+          if (!active) return;
+          setRawGlobalExtResults((prev) =>
+            prev.map((row) =>
+              row.ext.id === ext.id
+                ? { ext, items: res.items, error: null, loading: false }
+                : row
+            )
+          );
+        })
+        .catch((err: unknown) => {
+          if (!active) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          setRawGlobalExtResults((prev) =>
+            prev.map((row) =>
+              row.ext.id === ext.id
+                ? { ext, items: [], error: msg, loading: false }
+                : row
+            )
+          );
+        });
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedProviderId, extensions, debouncedQuery, categoryFilter]);
+
+  const globalExtLoading = useMemo(
+    () => rawGlobalExtResults.some((row) => row.loading),
+    [rawGlobalExtResults]
+  );
+
+  const globalExtTotal = useMemo(
+    () => rawGlobalExtResults.reduce((sum, row) => sum + row.items.length, 0),
+    [rawGlobalExtResults]
+  );
 
   // Unified global search across all enabled providers when on "All Sources"
   useEffect(() => {
@@ -392,7 +459,7 @@ export function SearchView() {
               ? extItems.length
               : activeProvider
                 ? providerItems.length
-                : catalog.length + globalProviderTotal}
+                : catalog.length + globalProviderTotal + globalExtTotal}
           </span>
         </div>
 
@@ -415,6 +482,7 @@ export function SearchView() {
             onClick={() => {
               setSelectedProviderId("catalog");
               setSelectedExtDetail(null);
+              setSelectedGlobalExtDetail(null);
               closeDetailView();
             }}
             className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
@@ -434,6 +502,7 @@ export function SearchView() {
                 onClick={() => {
                   setSelectedProviderId(p.id);
                   setSelectedExtDetail(null);
+                  setSelectedGlobalExtDetail(null);
                   closeDetailView();
                 }}
                 className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
@@ -457,6 +526,7 @@ export function SearchView() {
                   setSelectedProviderId(key);
                   setExtPage(1);
                   setSelectedExtDetail(null);
+                  setSelectedGlobalExtDetail(null);
                   closeDetailView();
                 }}
                 className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium transition-colors ${
@@ -603,6 +673,14 @@ export function SearchView() {
             </div>
           )}
         </div>
+      ) : selectedGlobalExtDetail ? (
+        <ExtensionDetailPanel
+          extension={selectedGlobalExtDetail.ext}
+          itemUrl={selectedGlobalExtDetail.item.url}
+          itemTitle={selectedGlobalExtDetail.item.name}
+          itemPoster={selectedGlobalExtDetail.item.posterUrl || undefined}
+          onBack={() => setSelectedGlobalExtDetail(null)}
+        />
       ) : selectedDetail ? (
         <ProviderDetailPanel
           provider={selectedDetail.provider}
@@ -671,15 +749,81 @@ export function SearchView() {
               );
             })}
 
+          {/* Unified Extension Results */}
+          {debouncedQuery.trim() && globalExtLoading && (
+            <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+              <span>Searching installed extensions...</span>
+            </div>
+          )}
+
+          {debouncedQuery.trim() &&
+            rawGlobalExtResults.map(({ ext, items, error, loading }) => {
+              if (loading || (items.length === 0 && !error)) return null;
+              return (
+                <div key={`global-ext-${ext.id}`} className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Puzzle className="h-3.5 w-3.5 text-indigo-400" />
+                    <h2 className="text-[14px] font-semibold text-[#fafafa]">{ext.name}</h2>
+                    <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                      {items.length}
+                    </span>
+                  </div>
+                  {error && (
+                    <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-[12px] text-red-300">
+                      {error}
+                    </div>
+                  )}
+                  {items.length > 0 && (
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+                      {items.map((entry) => (
+                        <button
+                          key={`${ext.id}-${entry.url}`}
+                          type="button"
+                          onClick={() => setSelectedGlobalExtDetail({ ext, item: entry })}
+                          className="card-auto group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
+                        >
+                          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+                            {entry.posterUrl ? (
+                              <img
+                                src={entry.posterUrl}
+                                alt={entry.name}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+                                <Tv className="h-8 w-8" />
+                              </div>
+                            )}
+                          </div>
+                          <div className="p-2.5">
+                            <p className="truncate text-[13px] font-semibold text-[#fafafa]">
+                              {entry.name}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-[#71717a]">{ext.name}</p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
           {/* Local Catalog Results */}
           {bootstrapping || catalogLoading ? (
             <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
           ) : catalog.length === 0 ? (
-            globalProviderTotal === 0 && !globalProvidersLoading ? (
+            globalProviderTotal === 0 &&
+            globalExtTotal === 0 &&
+            !globalProvidersLoading &&
+            !globalExtLoading ? (
               <EmptyState
                 icon={Search}
                 title="No matching streams"
-                description="No streams in your enabled repositories or API providers matched this query."
+                description="No streams in your enabled repositories, API providers, or extensions matched this query."
                 actionLabel={hasFilters ? "Reset Filters" : "Focus Search"}
                 onAction={() => {
                   if (hasFilters) {
@@ -692,7 +836,7 @@ export function SearchView() {
             ) : null
           ) : (
             <div className="space-y-3">
-              {globalProviderTotal > 0 && (
+              {(globalProviderTotal > 0 || globalExtTotal > 0) && (
                 <div className="flex items-center gap-2">
                   <h2 className="text-[14px] font-semibold text-[#fafafa]">Local Catalog</h2>
                   <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
