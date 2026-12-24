@@ -1,6 +1,7 @@
-import { Film, Loader2, Search, Tv } from "lucide-react";
+import { Film, Loader2, Puzzle, Search, Tv } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
+import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
 import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
@@ -18,6 +19,14 @@ import {
   type ProviderInfo,
   type ProviderMediaItem,
 } from "../lib/tauriApi";
+import {
+  EXTENSIONS_UPDATED_EVENT,
+  extLatest,
+  extListInstalled,
+  extSearch,
+  type ExtInstalledEntry,
+  type ExtSearchItem,
+} from "../types/extensions";
 import { useAppStore } from "../store/useAppStore";
 
 interface ProviderCardGridProps {
@@ -86,7 +95,16 @@ export function SearchView() {
   } = useAppStore();
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [extensions, setExtensions] = useState<ExtInstalledEntry[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>("catalog");
+  const [extQuery, setExtQuery] = useState("");
+  const [extBrowseMode, setExtBrowseMode] = useState<"popular" | "latest">("popular");
+  const [extPage, setExtPage] = useState(1);
+  const [extItems, setExtItems] = useState<ExtSearchItem[]>([]);
+  const [extHasNext, setExtHasNext] = useState(false);
+  const [extLoading, setExtLoading] = useState(false);
+  const [extError, setExtError] = useState<string | null>(null);
+  const [selectedExtDetail, setSelectedExtDetail] = useState<ExtSearchItem | null>(null);
   const [providerQuery, setProviderQuery] = useState("");
   const [activeFeed, setActiveFeed] = useState<ProviderFeedKind>("home");
   const [providerItems, setProviderItems] = useState<ProviderMediaItem[]>([]);
@@ -116,14 +134,78 @@ export function SearchView() {
     }
   }, []);
 
+  const loadExtensions = useCallback(async () => {
+    try {
+      const list = await extListInstalled();
+      setExtensions(list);
+      const pending = window.sessionStorage.getItem("winstream.active_ext_id");
+      if (pending && list.some((e) => e.id === pending)) {
+        window.sessionStorage.removeItem("winstream.active_ext_id");
+        setSelectedProviderId(`ext:${pending}`);
+        setSelectedExtDetail(null);
+      }
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  }, []);
+
   useEffect(() => {
     void loadProviders();
+    void loadExtensions();
     const onUpdated = () => {
       void loadProviders();
     };
+    const onExtUpdated = () => {
+      void loadExtensions();
+    };
     window.addEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
-  }, [loadProviders]);
+    window.addEventListener(EXTENSIONS_UPDATED_EVENT, onExtUpdated);
+    return () => {
+      window.removeEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(EXTENSIONS_UPDATED_EVENT, onExtUpdated);
+    };
+  }, [loadExtensions, loadProviders]);
+
+  const activeExtension = useMemo(
+    () =>
+      selectedProviderId.startsWith("ext:")
+        ? extensions.find((e) => `ext:${e.id}` === selectedProviderId) ?? null
+        : null,
+    [extensions, selectedProviderId]
+  );
+
+  useEffect(() => {
+    if (!activeExtension) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setExtLoading(true);
+      setExtError(null);
+      const trimmed = extQuery.trim();
+      const req =
+        trimmed === "" && extBrowseMode === "latest"
+          ? extLatest(activeExtension.id, extPage)
+          : extSearch(activeExtension.id, trimmed, extPage);
+      void req
+        .then((res) => {
+          if (!active) return;
+          setExtItems(res.items);
+          setExtHasNext(res.hasNextPage);
+        })
+        .catch((err: unknown) => {
+          if (!active) return;
+          setExtItems([]);
+          setExtHasNext(false);
+          setExtError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (active) setExtLoading(false);
+        });
+    }, 200);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [activeExtension, extBrowseMode, extPage, extQuery]);
 
   const activeProvider = useMemo(
     () => providers.find((p) => p.id === selectedProviderId) ?? null,
@@ -295,11 +377,15 @@ export function SearchView() {
             Search
           </h1>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-            {activeProvider ? providerItems.length : catalog.length + globalProviderTotal}
+            {activeExtension
+              ? extItems.length
+              : activeProvider
+                ? providerItems.length
+                : catalog.length + globalProviderTotal}
           </span>
         </div>
 
-        {!activeProvider && hasFilters && (
+        {!activeProvider && !activeExtension && hasFilters && (
           <button
             type="button"
             onClick={resetFilters}
@@ -310,13 +396,14 @@ export function SearchView() {
         )}
       </div>
 
-      {/* Provider Selector */}
-      {providers.length > 0 && (
+      {/* Provider & Extension Selector */}
+      {(providers.length > 0 || extensions.length > 0) && (
         <div className="scrollbar-none flex items-center gap-2 overflow-x-auto pb-0.5">
           <button
             type="button"
             onClick={() => {
               setSelectedProviderId("catalog");
+              setSelectedExtDetail(null);
               closeDetailView();
             }}
             className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
@@ -335,6 +422,7 @@ export function SearchView() {
                 type="button"
                 onClick={() => {
                   setSelectedProviderId(p.id);
+                  setSelectedExtDetail(null);
                   closeDetailView();
                 }}
                 className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
@@ -347,10 +435,164 @@ export function SearchView() {
               </button>
             );
           })}
+          {extensions.map((ext) => {
+            const key = `ext:${ext.id}`;
+            const active = selectedProviderId === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  setSelectedProviderId(key);
+                  setExtPage(1);
+                  setSelectedExtDetail(null);
+                  closeDetailView();
+                }}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium transition-colors ${
+                  active
+                    ? "border border-indigo-400/50 bg-indigo-600 font-semibold text-white shadow-sm hover:bg-indigo-500"
+                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                }`}
+              >
+                <Puzzle className="h-3 w-3" />
+                <span>{ext.name}</span>
+              </button>
+            );
+          })}
         </div>
       )}
 
-      {selectedDetail ? (
+      {activeExtension && selectedExtDetail ? (
+        <ExtensionDetailPanel
+          extension={activeExtension}
+          itemUrl={selectedExtDetail.url}
+          itemTitle={selectedExtDetail.name}
+          itemPoster={selectedExtDetail.posterUrl || undefined}
+          onBack={() => setSelectedExtDetail(null)}
+        />
+      ) : activeExtension ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative w-full max-w-md flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
+              <input
+                type="search"
+                value={extQuery}
+                onChange={(e) => {
+                  setExtQuery(e.target.value);
+                  setExtPage(1);
+                }}
+                placeholder={`Search ${activeExtension.name} (leave empty to browse)...`}
+                className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-3 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              />
+            </div>
+
+            {extQuery.trim() === "" && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtBrowseMode("popular");
+                    setExtPage(1);
+                  }}
+                  className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors ${
+                    extBrowseMode === "popular"
+                      ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                      : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                  }`}
+                >
+                  Popular
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtBrowseMode("latest");
+                    setExtPage(1);
+                  }}
+                  className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors ${
+                    extBrowseMode === "latest"
+                      ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                      : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                  }`}
+                >
+                  Latest
+                </button>
+              </div>
+            )}
+          </div>
+
+          {extError && (
+            <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 text-[12px] text-red-300">
+              {extError}
+            </div>
+          )}
+
+          {extLoading ? (
+            <MediaGridSkeleton aspectRatio="2:3" />
+          ) : extItems.length === 0 ? (
+            <EmptyState
+              icon={Puzzle}
+              title={`No results from ${activeExtension.name}`}
+              description="Try a different search query or check the extension in Extensions."
+            />
+          ) : (
+            <div className="space-y-4">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+                {extItems.map((entry) => (
+                  <button
+                    key={entry.url}
+                    type="button"
+                    onClick={() => setSelectedExtDetail(entry)}
+                    className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
+                  >
+                    <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+                      {entry.posterUrl ? (
+                        <img
+                          src={entry.posterUrl}
+                          alt={entry.name}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+                          <Tv className="h-8 w-8" />
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-2.5">
+                      <p className="truncate text-[13px] font-semibold text-[#fafafa]">
+                        {entry.name}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#71717a]">{activeExtension.name}</p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+              {(extPage > 1 || extHasNext) && (
+                <div className="flex items-center justify-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={extPage <= 1}
+                    onClick={() => setExtPage((p) => Math.max(1, p - 1))}
+                    className="h-8 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] text-[#fafafa] disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <span className="text-[12px] text-[#a1a1aa] tabular-nums">Page {extPage}</span>
+                  <button
+                    type="button"
+                    disabled={!extHasNext}
+                    onClick={() => setExtPage((p) => p + 1)}
+                    className="h-8 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] text-[#fafafa] disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      ) : selectedDetail ? (
         <ProviderDetailPanel
           provider={selectedDetail.provider}
           item={selectedDetail.item}

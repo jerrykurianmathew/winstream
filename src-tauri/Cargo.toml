@@ -13,14 +13,18 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+aes = "0.8"
 async-trait = "0.1"
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 hmac = "0.12"
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate", "cookies"] }
+rquickjs = { version = "0.15", features = ["classes", "array-buffer", "properties"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -30,6 +34,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "net", "sync"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+rquickjs = { version = "0.15", features = ["classes", "array-buffer", "properties", "bindgen"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

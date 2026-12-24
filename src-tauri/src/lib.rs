@@ -3,6 +3,7 @@ mod diagnostics;
 mod downloads;
 mod enrichment;
 mod error;
+mod extensions;
 mod m3u;
 mod models;
 mod player;
@@ -51,6 +52,10 @@ pub fn run() {
                 ProviderRegistry::load_or_init(&app_data_dir)
                     .map_err(|e| format!("Failed to initialize WinStream providers: {e}"))?,
             );
+            let extensions = Arc::new(
+                extensions::SharedExtensionManager::new(&app_data_dir)
+                    .map_err(|e| format!("Failed to initialize WinStream extensions: {e}"))?,
+            );
             let downloads = downloads::DownloadManager::new();
             diagnostics::log_info("startup", format!("WinStream v{} initialized", env!("CARGO_PKG_VERSION")));
 
@@ -93,6 +98,7 @@ pub fn run() {
                 simkl,
                 proxy,
                 providers,
+                extensions,
                 downloads,
                 detail_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(600), 128)),
                 stream_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(300), 128)),
@@ -173,6 +179,19 @@ pub fn run() {
             sync::db_upsert_synced_playlists,
             sync::db_list_sync_profiles,
             sync::db_replace_sync_profiles,
+            extensions::ext_add_repo,
+            extensions::ext_list_repos,
+            extensions::ext_remove_repo,
+            extensions::ext_list_installed,
+            extensions::ext_fetch_catalog,
+            extensions::ext_install,
+            extensions::ext_uninstall,
+            extensions::ext_search,
+            extensions::ext_latest,
+            extensions::ext_get_preferences,
+            extensions::ext_set_preference,
+            extensions::ext_get_detail,
+            extensions::ext_get_video_list,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WinStream");

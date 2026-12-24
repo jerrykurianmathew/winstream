@@ -3,6 +3,7 @@ export type NavView =
   | "search"
   | "library"
   | "history"
+  | "extensions"
   | "plugins"
   | "settings";
 

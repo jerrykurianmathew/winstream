@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
+import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
 import { MediaGrid } from "../components/MediaGrid";
 import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
 import {
@@ -30,6 +31,11 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
+import {
+  EXTENSIONS_UPDATED_EVENT,
+  extListInstalled,
+  type ExtInstalledEntry,
+} from "../types/extensions";
 import type { MediaCategory, SimklStatus } from "../types/media";
 
 type LibraryTab =
@@ -72,15 +78,30 @@ export function LibraryView() {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [installedExtensions, setInstalledExtensions] = useState<ExtInstalledEntry[]>([]);
   const [selectedProviderDetail, setSelectedProviderDetail] = useState<{
     provider: ProviderInfo;
     item: ProviderMediaItem;
+  } | null>(null);
+  const [selectedExtDetail, setSelectedExtDetail] = useState<{
+    extension: ExtInstalledEntry;
+    itemUrl: string;
+    itemTitle: string;
+    itemPoster?: string;
   } | null>(null);
 
   useEffect(() => {
     void listProviders()
       .then((list) => setProviders(list))
       .catch(() => {});
+    const loadExts = () => {
+      void extListInstalled()
+        .then((list) => setInstalledExtensions(list))
+        .catch(() => {});
+    };
+    loadExts();
+    window.addEventListener(EXTENSIONS_UPDATED_EVENT, loadExts);
+    return () => window.removeEventListener(EXTENSIONS_UPDATED_EVENT, loadExts);
   }, []);
 
   const loadDownloads = useCallback(async () => {
@@ -187,6 +208,25 @@ export function LibraryView() {
   };
 
   const openSyncedEntry = (entry: (typeof activeProfilePlaylists)[number]) => {
+    if (entry.provider_id.startsWith("ext:")) {
+      const extId = entry.provider_id.slice("ext:".length);
+      const ext = installedExtensions.find((e) => e.id === extId);
+      if (!ext) {
+        pushToast(
+          "info",
+          "Extension not installed on this device",
+          `Install extension "${extId}" in Extensions to play "${entry.title}".`
+        );
+        return;
+      }
+      setSelectedExtDetail({
+        extension: ext,
+        itemUrl: entry.media_id,
+        itemTitle: entry.title,
+        itemPoster: entry.poster_url ?? undefined,
+      });
+      return;
+    }
     const rawProviderId = entry.provider_id.startsWith("provider:")
       ? entry.provider_id.slice("provider:".length)
       : entry.provider_id;
@@ -300,6 +340,19 @@ export function LibraryView() {
       </div>
     );
   };
+
+  if (selectedExtDetail) {
+    return (
+      <ExtensionDetailPanel
+        extension={selectedExtDetail.extension}
+        itemUrl={selectedExtDetail.itemUrl}
+        itemTitle={selectedExtDetail.itemTitle}
+        itemPoster={selectedExtDetail.itemPoster}
+        backLabel="Back to Library"
+        onBack={() => setSelectedExtDetail(null)}
+      />
+    );
+  }
 
   if (selectedProviderDetail) {
     return (

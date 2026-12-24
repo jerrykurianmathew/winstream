@@ -6,6 +6,7 @@ import {
   Compass,
   FolderGit2,
   Play,
+  Puzzle,
   RefreshCw,
   Search,
   Settings,
@@ -27,6 +28,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "search", label: "Search", icon: Search },
   { id: "library", label: "Library", icon: Bookmark },
   { id: "history", label: "History", icon: Clock },
+  { id: "extensions", label: "Extensions", icon: Puzzle },
   { id: "plugins", label: "Plugins / Repos", icon: FolderGit2 },
   { id: "settings", label: "Settings", icon: Settings },
 ];

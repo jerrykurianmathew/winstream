@@ -54,6 +54,11 @@ const HistoryView = lazy(() =>
     default: m.HistoryView,
   }))
 );
+const ExtensionsView = lazy(() =>
+  import("./views/ExtensionsView").then((m) => ({
+    default: m.ExtensionsView,
+  }))
+);
 const PluginsView = lazy(() =>
   import("./views/PluginsView").then((m) => ({
     default: m.PluginsView,
@@ -240,6 +245,7 @@ function AppShell() {
               {activeView === "search" && <SearchView />}
               {activeView === "library" && <LibraryView />}
               {activeView === "history" && <HistoryView />}
+              {activeView === "extensions" && <ExtensionsView />}
               {activeView === "plugins" && <PluginsView />}
               {activeView === "settings" && <SettingsView />}
             </Suspense>

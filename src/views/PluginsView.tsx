@@ -1,4 +1,4 @@
-import { Activity, Code2, FolderGit2, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Activity, Code2, FolderGit2, Plus, Puzzle, RefreshCw, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { testProviderHealth, type ProviderHealthReport } from "../lib/features";
@@ -21,6 +21,7 @@ export function PluginsView() {
     toggleRepository,
     refreshRepository,
     removeRepository,
+    setActiveView,
     pushToast,
   } = useAppStore();
 
@@ -134,6 +135,14 @@ export function PluginsView() {
         </div>
 
         <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setActiveView("extensions")}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+          >
+            <Puzzle className="h-4 w-4 text-indigo-400" />
+            <span>JS Extensions</span>
+          </button>
           <button
             type="button"
             onClick={() => setAddRepoModalOpen(true)}

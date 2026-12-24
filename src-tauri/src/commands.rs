@@ -104,6 +104,7 @@ pub struct AppState {
     pub simkl: Arc<SimklProvider>,
     pub proxy: Arc<StreamProxy>,
     pub providers: Arc<ProviderRegistry>,
+    pub extensions: Arc<crate::extensions::SharedExtensionManager>,
     pub downloads: crate::downloads::DownloadManager,
     pub detail_cache: Arc<TtlCache<(String, String), MediaDetail>>,
     pub stream_cache: Arc<TtlCache<(String, String, String), ResolvedStreamsResult>>,

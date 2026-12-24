@@ -68,9 +68,42 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 $env:NDK_HOME = Resolve-NdkHome $env:ANDROID_HOME
 $env:PATH = "$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
 
+function Resolve-LibClangPath {
+    if ($env:LIBCLANG_PATH -and (Test-Path (Join-Path $env:LIBCLANG_PATH "libclang.dll"))) {
+        return $env:LIBCLANG_PATH
+    }
+    $candidates = @(
+        "C:\Program Files\LLVM\bin",
+        "C:\Program Files (x86)\LLVM\bin"
+    )
+    foreach ($dir in $candidates) {
+        if (Test-Path (Join-Path $dir "libclang.dll")) {
+            return $dir
+        }
+    }
+    $vsClang = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\libclang.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($vsClang) {
+        return $vsClang.DirectoryName
+    }
+    throw "libclang.dll not found (required for rquickjs Android bindgen). Install with: winget install --id LLVM.LLVM -e"
+}
+
+$env:LIBCLANG_PATH = Resolve-LibClangPath
+$NdkSysroot = (Join-Path $env:NDK_HOME "toolchains\llvm\prebuilt\windows-x86_64\sysroot").Replace("\", "/")
+$LlvmRoot = Split-Path $env:LIBCLANG_PATH -Parent
+$ClangResDirObj = Get-ChildItem -Path (Join-Path $LlvmRoot "lib\clang") -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+$ExtraClangArgs = "--target=aarch64-linux-android24 --sysroot=`"$NdkSysroot`""
+if ($ClangResDirObj) {
+    $ClangResDir = $ClangResDirObj.FullName.Replace("\", "/")
+    $ExtraClangArgs = "$ExtraClangArgs -resource-dir=`"$ClangResDir`""
+}
+$env:BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android = $ExtraClangArgs
+
 Write-Host "JAVA_HOME    = $env:JAVA_HOME" -ForegroundColor Cyan
 Write-Host "ANDROID_HOME = $env:ANDROID_HOME" -ForegroundColor Cyan
 Write-Host "NDK_HOME     = $env:NDK_HOME" -ForegroundColor Cyan
+Write-Host "LIBCLANG     = $env:LIBCLANG_PATH" -ForegroundColor Cyan
+Write-Host "CLANG_ARGS   = $env:BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android" -ForegroundColor Cyan
 
 $GenAndroid = Join-Path $RepoRoot "src-tauri\gen\android"
 if ($CleanInit -and (Test-Path $GenAndroid)) {

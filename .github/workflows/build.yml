@@ -90,8 +90,15 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--target=aarch64-linux-android24 --sysroot=$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot" >> "$GITHUB_ENV"
           echo "Resolved BUILD_TOOLS=$BUILD_TOOLS"
           echo "Resolved NDK_HOME=$NDK_DIR"
+
+      - name: Install libclang for rquickjs Android bindgen
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev clang
+          CLANG_RES="$(clang -print-resource-dir)"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--target=aarch64-linux-android24 --sysroot=$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot -resource-dir=$CLANG_RES" >> "$GITHUB_ENV"
 
       - name: Initialize Tauri Android project
         run: npx tauri android init --ci

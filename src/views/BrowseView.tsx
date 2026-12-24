@@ -1,6 +1,7 @@
 import { ArrowLeft, Compass, Film, Languages, Loader2, RefreshCw, Tv } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
+import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
 import { HomeHeroBanner } from "../components/HomeHeroBanner";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
@@ -22,6 +23,11 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
+import {
+  EXTENSIONS_UPDATED_EVENT,
+  extListInstalled,
+  type ExtInstalledEntry,
+} from "../types/extensions";
 import type { CatalogItem } from "../types/media";
 
 interface ProviderFeedBundle {
@@ -144,6 +150,25 @@ export function BrowseView() {
     item: ProviderMediaItem;
     initialEpisodeKey?: string;
   } | null>(null);
+  const [installedExtensions, setInstalledExtensions] = useState<ExtInstalledEntry[]>([]);
+  const [selectedExtDetail, setSelectedExtDetail] = useState<{
+    extension: ExtInstalledEntry;
+    itemUrl: string;
+    itemTitle: string;
+    itemPoster?: string;
+    initialEpisodeKey?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const loadExts = () => {
+      void extListInstalled()
+        .then((list) => setInstalledExtensions(list))
+        .catch(() => {});
+    };
+    loadExts();
+    window.addEventListener(EXTENSIONS_UPDATED_EVENT, loadExts);
+    return () => window.removeEventListener(EXTENSIONS_UPDATED_EVENT, loadExts);
+  }, []);
 
   const loadApiFeeds = useCallback(async () => {
     setApiFeedsLoading(true);
@@ -608,6 +633,20 @@ export function BrowseView() {
     }
   };
 
+  if (selectedExtDetail) {
+    return (
+      <ExtensionDetailPanel
+        extension={selectedExtDetail.extension}
+        itemUrl={selectedExtDetail.itemUrl}
+        itemTitle={selectedExtDetail.itemTitle}
+        itemPoster={selectedExtDetail.itemPoster}
+        initialEpisodeKey={selectedExtDetail.initialEpisodeKey}
+        backLabel="Back to Home"
+        onBack={() => setSelectedExtDetail(null)}
+      />
+    );
+  }
+
   if (selectedProviderDetail) {
     const bundle = feedBundles.find(
       (b) => b.provider.id === selectedProviderDetail.provider.id
@@ -799,6 +838,26 @@ export function BrowseView() {
           <ContinueWatchingRail
             items={continueItems}
             onOpenDetail={(entry) => {
+              if (entry.pluginId.startsWith("ext:")) {
+                const extId = entry.pluginId.slice("ext:".length);
+                const ext = installedExtensions.find((e) => e.id === extId);
+                if (!ext) {
+                  pushToast(
+                    "info",
+                    "Extension not installed",
+                    `Install "${entry.pluginName}" in Extensions to resume this title.`
+                  );
+                  return;
+                }
+                setSelectedExtDetail({
+                  extension: ext,
+                  itemUrl: entry.itemId,
+                  itemTitle: entry.title,
+                  itemPoster: entry.posterUrl ?? undefined,
+                  initialEpisodeKey: entry.episodeKey,
+                });
+                return;
+              }
               if (entry.pluginId.startsWith("provider:")) {
                 const providerId = entry.pluginId.slice("provider:".length);
                 const provider =
