@@ -1,7 +1,8 @@
-import { ChevronDown, Languages, Search, X } from "lucide-react";
+import { ChevronDown, Languages, Search, User, X } from "lucide-react";
 import { useState } from "react";
 import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
 import { useAppStore } from "../store/useAppStore";
+import { useSyncStore } from "../store/useSyncStore";
 import type { CategoryFilter } from "../types/media";
 
 const CATEGORY_PILLS: { id: CategoryFilter; label: string }[] = [
@@ -26,8 +27,20 @@ export function TopBar() {
     untaggedLanguageCount,
     searchInputRef,
   } = useAppStore();
+  const { activeSyncProfile, syncStatus, setSyncModalOpen } = useSyncStore();
 
   const [focused, setFocused] = useState(false);
+
+  const syncDotClass =
+    syncStatus === "syncing"
+      ? "bg-indigo-400 animate-pulse"
+      : syncStatus === "synced"
+        ? "bg-emerald-400"
+        : syncStatus === "offline"
+          ? "bg-amber-400"
+          : syncStatus === "expired"
+            ? "bg-rose-400"
+            : "bg-[#52525b]";
 
   const handleSearchChange = (value: string) => {
     setSearchInput(value);
@@ -59,35 +72,64 @@ export function TopBar() {
 
   return (
     <header className="sticky top-0 z-20 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#27272a] bg-[#111114] px-3 py-2 sm:px-6">
-      <div className="relative min-w-[160px] flex-1 max-w-md">
-        <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
-        <input
-          ref={searchInputRef}
-          type="search"
-          value={searchInput}
-          onChange={(e) => handleSearchChange(e.target.value)}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          placeholder="Search titles, sources, quality..."
-          aria-label="Search media catalog"
-          className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-14 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] transition-colors duration-150 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35 [&::-webkit-search-cancel-button]:hidden"
-        />
-        {searchInput ? (
-          <button
-            type="button"
-            onClick={() => setSearchInput("")}
-            aria-label="Clear search"
-            className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[#a1a1aa] hover:bg-[#27272a] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        ) : (
-          !focused && (
-            <kbd className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[11px] text-[#71717a] md:inline-block">
-              /
-            </kbd>
-          )
-        )}
+      <div className="flex w-full items-center gap-2 md:w-auto md:max-w-md md:flex-1">
+        <div className="relative min-w-[140px] flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            value={searchInput}
+            onChange={(e) => handleSearchChange(e.target.value)}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            placeholder="Search titles, sources, quality..."
+            aria-label="Search media catalog"
+            className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-14 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] transition-colors duration-150 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35 [&::-webkit-search-cancel-button]:hidden"
+          />
+          {searchInput ? (
+            <button
+              type="button"
+              onClick={() => setSearchInput("")}
+              aria-label="Clear search"
+              className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[#a1a1aa] hover:bg-[#27272a] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            !focused && (
+              <kbd className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[11px] text-[#71717a] md:inline-block">
+                /
+              </kbd>
+            )
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setSyncModalOpen(true)}
+          aria-label={
+            activeSyncProfile
+              ? `Profile ${activeSyncProfile.name} (${syncStatus})`
+              : "Sign in or manage profiles"
+          }
+          title={activeSyncProfile ? `Profile: ${activeSyncProfile.name}` : "Sign In / Profile"}
+          className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 md:hidden"
+        >
+          {activeSyncProfile ? (
+            <span
+              className="flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+              style={{ backgroundColor: activeSyncProfile.avatar_color }}
+            >
+              {activeSyncProfile.name.trim().charAt(0).toUpperCase() || "?"}
+            </span>
+          ) : (
+            <User className="h-4 w-4 text-[#a1a1aa]" />
+          )}
+          <span
+            aria-hidden="true"
+            className={`absolute right-0.5 bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[#18181b] ${syncDotClass}`}
+          />
+        </button>
       </div>
 
       <div className="scrollbar-none flex max-w-full shrink-0 items-center gap-2.5 overflow-x-auto">

@@ -1,11 +1,13 @@
 use crate::commands::AppState;
+use crate::diagnostics::{log_error, log_info};
+use crate::models::SyncProgressItem;
 use crate::secrets::{SecretStore, SYNC_TOKEN_KEY};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const SYNC_API_BASE: &str = "https://winstreamauth.pitchin.in";
 const SESSION_FILENAME: &str = "sync_session.json";
@@ -20,6 +22,8 @@ pub struct SyncSession {
     pub token: String,
     pub active_profile_id: Option<String>,
     pub last_synced_at: i64,
+    #[serde(default)]
+    pub last_progress_synced_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,6 +85,27 @@ struct SyncRequest<'a> {
     profile_id: &'a str,
     last_synced_at: i64,
     changes: &'a [SyncPlaylistItem],
+}
+
+#[derive(Debug, Serialize)]
+struct ProgressSyncRequest<'a> {
+    profile_id: &'a str,
+    last_synced_at: i64,
+    changes: &'a [SyncProgressItem],
+}
+
+#[derive(Debug, Deserialize)]
+struct ProgressSyncResponse {
+    server_time: i64,
+    changes: Vec<SyncProgressItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProgressSyncSummary {
+    pub supported: bool,
+    pub pushed: usize,
+    pub pulled: usize,
+    pub server_time: i64,
 }
 
 fn http_client() -> Result<&'static Client, String> {
@@ -327,6 +352,7 @@ pub async fn sync_auth(
         token: String::new(),
         active_profile_id: None,
         last_synced_at: 0,
+        last_progress_synced_at: 0,
     };
 
     let path = session_path(&app)?;
@@ -397,10 +423,19 @@ pub async fn sync_upsert_profile(
     let parsed: UpsertProfileResponse = serde_json::from_str(&body)
         .map_err(|e| format!("Invalid upsert profile response JSON: {e}"))?;
 
-    if session.active_profile_id.as_deref() != Some(profile.id.as_str()) {
-        session.last_synced_at = 0;
+    if profile.deleted_at.is_some() {
+        if session.active_profile_id.as_deref() == Some(profile.id.as_str()) {
+            session.active_profile_id = None;
+            session.last_synced_at = 0;
+            session.last_progress_synced_at = 0;
+        }
+    } else {
+        if session.active_profile_id.as_deref() != Some(profile.id.as_str()) {
+            session.last_synced_at = 0;
+            session.last_progress_synced_at = 0;
+        }
+        session.active_profile_id = Some(profile.id);
     }
-    session.active_profile_id = Some(profile.id);
     persist_session_metadata(&path, &session)?;
 
     Ok(parsed.server_time)
@@ -417,6 +452,7 @@ pub async fn sync_playlists(
     if session.active_profile_id.as_deref() != Some(profile_id.as_str()) {
         session.active_profile_id = Some(profile_id.clone());
         session.last_synced_at = 0;
+        session.last_progress_synced_at = 0;
     }
 
     let url = format!("{SYNC_API_BASE}/sync");
@@ -440,7 +476,9 @@ pub async fn sync_playlists(
         .map_err(|e| format!("Failed to read sync response: {e}"))?;
 
     if !status.is_success() {
-        return Err(extract_api_error(status, &body));
+        let err = extract_api_error(status, &body);
+        log_error("sync", format!("POST /sync failed (sent {} items): {err}", local_changes.len()));
+        return Err(err);
     }
 
     let parsed: SyncResponse = serde_json::from_str(&body)
@@ -450,10 +488,132 @@ pub async fn sync_playlists(
         let _ = state.db.upsert_synced_playlists(&parsed.changes);
     }
 
+    log_info(
+        "sync",
+        format!(
+            "POST /sync ok: pushed {} item(s), pulled {} item(s), server_time={}",
+            local_changes.len(),
+            parsed.changes.len(),
+            parsed.server_time
+        ),
+    );
+
     session.last_synced_at = parsed.server_time;
     persist_session_metadata(&path, &session)?;
 
     Ok(parsed)
+}
+
+#[tauri::command]
+pub async fn sync_progress(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<ProgressSyncSummary, String> {
+    let (path, mut session) = require_session(&app, state.secrets.as_ref())?;
+    let switching = session.active_profile_id.as_deref() != Some(profile_id.as_str());
+    if switching {
+        session.active_profile_id = Some(profile_id.clone());
+        session.last_synced_at = 0;
+        session.last_progress_synced_at = 0;
+    }
+
+    let include_all = session.last_progress_synced_at == 0;
+    let local_changes = state
+        .db
+        .list_pending_watch_progress(&profile_id, include_all)
+        .map_err(|e| e.to_string())?;
+    let pushed_count = local_changes.len();
+    let acked: Vec<(String, i64)> = local_changes
+        .iter()
+        .map(|item| (item.id.clone(), item.updated_at))
+        .collect();
+
+    let url = format!("{SYNC_API_BASE}/progress");
+    let client = http_client()?;
+    let resp = client
+        .post(&url)
+        .bearer_auth(&session.token)
+        .json(&ProgressSyncRequest {
+            profile_id: &profile_id,
+            last_synced_at: session.last_progress_synced_at,
+            changes: &local_changes,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("Network error syncing watch progress: {e}"))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        log_info(
+            "sync",
+            format!(
+                "POST /progress not deployed yet (HTTP {}); skipping progress sync",
+                status.as_u16()
+            ),
+        );
+        return Ok(ProgressSyncSummary {
+            supported: false,
+            pushed: 0,
+            pulled: 0,
+            server_time: 0,
+        });
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read progress sync response: {e}"))?;
+
+    if !status.is_success() {
+        let err = extract_api_error(status, &body);
+        log_error(
+            "sync",
+            format!("POST /progress failed (sent {pushed_count} item(s)): {err}"),
+        );
+        return Err(err);
+    }
+
+    let parsed: ProgressSyncResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid progress sync response JSON: {e}"))?;
+
+    if !acked.is_empty() {
+        let _ = state.db.mark_watch_progress_synced(&acked);
+    }
+
+    let applied = if !parsed.changes.is_empty() {
+        state
+            .db
+            .merge_remote_watch_progress(&parsed.changes)
+            .map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+
+    session.last_progress_synced_at = parsed.server_time;
+    persist_session_metadata(&path, &session)?;
+
+    log_info(
+        "sync",
+        format!(
+            "POST /progress ok: pushed {pushed_count} item(s), pulled {} item(s) ({applied} applied), server_time={}",
+            parsed.changes.len(),
+            parsed.server_time
+        ),
+    );
+
+    if applied > 0 {
+        let _ = app.emit("winstream:history-updated", ());
+    }
+
+    Ok(ProgressSyncSummary {
+        supported: true,
+        pushed: pushed_count,
+        pulled: parsed.changes.len(),
+        server_time: parsed.server_time,
+    })
 }
 
 #[tauri::command]
@@ -514,6 +674,7 @@ mod tests {
             token: "a".repeat(64),
             active_profile_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
             last_synced_at: 1_734_860_000_000,
+            last_progress_synced_at: 1_734_860_000_123,
         };
 
         persist_session_metadata(&path, &session).expect("write session");
@@ -622,5 +783,70 @@ mod tests {
         db.replace_sync_profiles(std::slice::from_ref(&p))
             .expect("replace profiles");
         assert_eq!(db.list_sync_profiles().expect("list profiles"), vec![p]);
+    }
+
+    #[test]
+    fn sqlite_watch_progress_sync_lww_and_soft_delete() {
+        let db = crate::storage::Database::open_in_memory().expect("in-memory db");
+        let entry = db
+            .record_history_launch(
+                "provider:jstream-api",
+                "4622284752710778936",
+                Some("s1e2"),
+                "Dexter",
+                Some("Episode 2"),
+                "https://cdn.example.com/signed.mp4",
+                crate::models::StreamType::Mp4,
+                &crate::models::QualityBadge::Fhd1080p,
+                crate::models::MediaCategory::Series,
+                Some("https://img.example.com/p.jpg"),
+                120.0,
+            )
+            .expect("record launch");
+        assert_eq!(entry.season_number, Some(1));
+        assert_eq!(entry.episode_number, Some(2));
+
+        let pending = db
+            .list_pending_watch_progress("p1", false)
+            .expect("pending");
+        assert_eq!(pending.len(), 1);
+        let ack = vec![(pending[0].id.clone(), pending[0].updated_at)];
+        db.mark_watch_progress_synced(&ack).expect("ack");
+        assert!(db
+            .list_pending_watch_progress("p1", false)
+            .expect("pending after ack")
+            .is_empty());
+
+        let stale_remote = SyncProgressItem {
+            position_secs: 5.0,
+            updated_at: pending[0].updated_at - 1000,
+            ..pending[0].clone()
+        };
+        let newer_remote = SyncProgressItem {
+            position_secs: 640.5,
+            duration_secs: 3000.0,
+            updated_at: pending[0].updated_at + 5000,
+            ..pending[0].clone()
+        };
+        assert_eq!(
+            db.merge_remote_watch_progress(&[stale_remote, newer_remote.clone()])
+                .expect("merge"),
+            1
+        );
+        let history = db.list_history(10).expect("list history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].position_secs, 640.5);
+        assert_eq!(history[0].duration_secs, 3000.0);
+        // Preserves local stream_url when merging remote progress
+        assert_eq!(history[0].stream_url, "https://cdn.example.com/signed.mp4");
+
+        let deleted_remote = SyncProgressItem {
+            updated_at: newer_remote.updated_at + 5000,
+            deleted_at: Some(newer_remote.updated_at + 5000),
+            ..newer_remote
+        };
+        db.merge_remote_watch_progress(&[deleted_remote])
+            .expect("merge tombstone");
+        assert!(db.list_history(10).expect("list after tombstone").is_empty());
     }
 }

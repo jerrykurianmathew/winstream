@@ -23,6 +23,12 @@ export interface AndroidEpisodePayload {
   durationSecs: number;
 }
 
+export interface AndroidSkipIntervalPayload {
+  label: string;
+  startSecs: number;
+  endSecs: number;
+}
+
 export interface AndroidPlayerPayload {
   title: string;
   episodeKey?: string;
@@ -37,6 +43,8 @@ export interface AndroidPlayerPayload {
   preferredAudioLang: string;
   preferredSubtitleLang: string;
   audioPreference: "sub" | "dub";
+  autoSkipIntro?: boolean;
+  skipIntervals?: AndroidSkipIntervalPayload[];
   sources: AndroidSourcePayload[];
   episodes?: AndroidEpisodePayload[];
 }

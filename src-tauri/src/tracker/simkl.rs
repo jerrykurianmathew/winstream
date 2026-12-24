@@ -1,3 +1,4 @@
+use crate::diagnostics::{log_error, log_info, log_warn};
 use crate::error::AppError;
 use crate::models::{
     ExternalIds, MediaCategory, SimklAccountStatus, SimklAuthPollResult, SimklListItem,
@@ -15,6 +16,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 const SIMKL_API_BASE: &str = "https://api.simkl.com";
+const SIMKL_OAUTH_SCOPE: &str = "media:read media:write";
 const APP_NAME: &str = "WinStream";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -93,9 +95,11 @@ impl SimklProvider {
             .http
             .post(&url)
             .query(&self.query_params(&client_id))
-            .header("Content-Type", "application/json")
             .header("simkl-api-key", &client_id)
-            .json(&json!({ "client_id": client_id }))
+            .form(&[
+                ("client_id", client_id.as_str()),
+                ("scope", SIMKL_OAUTH_SCOPE),
+            ])
             .send()
             .await
             .map_err(|e| AppError::TrackerNetworkError {
@@ -137,13 +141,25 @@ impl SimklProvider {
             .to_string();
 
         let verification_url = payload
-            .get("verification_url")
+            .get("verification_uri")
+            .or_else(|| payload.get("verification_url"))
             .and_then(Value::as_str)
             .unwrap_or("https://simkl.com/pin")
             .to_string();
 
         let expires_in = payload.get("expires_in").and_then(Value::as_u64).unwrap_or(900);
         let interval = payload.get("interval").and_then(Value::as_u64).unwrap_or(5);
+
+        let granted_device_scope = payload
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("(not returned)");
+        log_info(
+            "simkl",
+            format!(
+                "POST /oauth2/device ok (requested='{SIMKL_OAUTH_SCOPE}', returned='{granted_device_scope}', uri='{verification_url}')"
+            ),
+        );
 
         Ok(SimklPinChallenge {
             device_code,
@@ -161,14 +177,12 @@ impl SimklProvider {
             .http
             .post(&url)
             .query(&self.query_params(&client_id))
-            .header("Content-Type", "application/json")
             .header("simkl-api-key", &client_id)
-            .json(&json!({
-                "code": device_code,
-                "client_id": client_id,
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                "device_code": device_code,
-            }))
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("client_id", client_id.as_str()),
+                ("device_code", device_code),
+            ])
             .send()
             .await
             .map_err(|e| AppError::TrackerNetworkError {
@@ -183,6 +197,28 @@ impl SimklProvider {
 
         if status_code.is_success() {
             if let Some(access_token) = parsed.get("access_token").and_then(Value::as_str) {
+                let granted_scope = parsed
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                log_info(
+                    "simkl",
+                    format!(
+                        "POST /oauth2/token ok (granted_scope='{}')",
+                        if granted_scope.is_empty() {
+                            "(empty)"
+                        } else {
+                            granted_scope
+                        }
+                    ),
+                );
+                if !granted_scope.is_empty() && !granted_scope.contains("media:write") {
+                    log_warn(
+                        "simkl",
+                        format!("Simkl token missing 'media:write' (got '{granted_scope}')"),
+                    );
+                }
                 self.secrets.set_secret(SIMKL_TOKEN_KEY, access_token)?;
                 let username = self
                     .fetch_username(access_token, &client_id)
@@ -190,10 +226,17 @@ impl SimklProvider {
                     .unwrap_or_else(|| "Simkl Member".to_string());
                 self.db.set_setting_raw("simkl_username", &username)?;
                 let _ = self.sync_lists().await;
+                let scope_note = if !granted_scope.is_empty() && !granted_scope.contains("media:write") {
+                    Some(format!(
+                        "Connected read-only (scope: {granted_scope}). Check your Simkl app settings for media:write and revoke old consent on simkl.com."
+                    ))
+                } else {
+                    None
+                };
                 return Ok(SimklAuthPollResult {
                     status: "authorized".to_string(),
                     username: Some(username),
-                    message: None,
+                    message: scope_note,
                 });
             }
         }
@@ -241,6 +284,10 @@ impl SimklProvider {
             .ok()?;
 
         if !resp.status().is_success() {
+            log_warn(
+                "simkl",
+                format!("POST /users/settings returned HTTP {}", resp.status().as_u16()),
+            );
             return None;
         }
         let val: Value = resp.json().await.ok()?;
@@ -341,31 +388,68 @@ impl SimklProvider {
             .await;
 
         match res {
-            Ok(resp) => match classify_simkl_http_status(resp.status().as_u16()) {
-                SimklHttpOutcome::Success => Ok(true),
-                SimklHttpOutcome::Unauthorized => Err(AppError::TrackerAuthFailed {
-                    provider: "simkl".to_string(),
-                    message: "Simkl session expired. Please reconnect your Simkl account."
-                        .to_string(),
-                }),
-                SimklHttpOutcome::PermanentReject => Ok(false),
-                SimklHttpOutcome::TransientRetry => {
-                    let msg = format!("HTTP {}", resp.status());
-                    if let Some(action_type) = queue_action_type {
-                        let payload_str = serde_json::to_string(payload)?;
-                        self.db
-                            .enqueue_sync_action("simkl", action_type, &payload_str)?;
-                        self.emit_status("offline", Some(format!("Queued for sync ({msg})")));
-                        return Ok(false);
+            Ok(resp) => {
+                let status_u16 = resp.status().as_u16();
+                match classify_simkl_http_status(status_u16) {
+                    SimklHttpOutcome::Success => {
+                        log_info("simkl", format!("POST {endpoint_path} -> HTTP {status_u16}"));
+                        Ok(true)
                     }
-                    Err(AppError::TrackerNetworkError {
-                        provider: "simkl".to_string(),
-                        message: msg,
-                        queued: false,
-                    })
+                    SimklHttpOutcome::Unauthorized => {
+                        log_error("simkl", format!("POST {endpoint_path} -> HTTP 401 unauthorized"));
+                        Err(AppError::TrackerAuthFailed {
+                            provider: "simkl".to_string(),
+                            message: "Simkl session expired. Please reconnect your Simkl account."
+                                .to_string(),
+                        })
+                    }
+                    SimklHttpOutcome::PermanentReject => {
+                        let body = resp.text().await.unwrap_or_default();
+                        if endpoint_path == "/scrobble/stop" && status_u16 == 409 {
+                            log_info(
+                                "simkl",
+                                "POST /scrobble/stop -> HTTP 409 (duplicate scrobble within 1h; already recorded)",
+                            );
+                        } else {
+                            log_warn(
+                                "simkl",
+                                format!(
+                                    "POST {endpoint_path} rejected (HTTP {status_u16}): {}",
+                                    body.chars().take(200).collect::<String>()
+                                ),
+                            );
+                        }
+                        if status_u16 == 403 && body.contains("insufficient_scope") {
+                            self.emit_status(
+                                "error",
+                                Some(
+                                    "Simkl token lacks write permission (media:write). Disconnect & reconnect Simkl in Settings."
+                                        .to_string(),
+                                ),
+                            );
+                        }
+                        Ok(false)
+                    }
+                    SimklHttpOutcome::TransientRetry => {
+                        let msg = format!("HTTP {status_u16}");
+                        log_warn("simkl", format!("POST {endpoint_path} transient failure ({msg})"));
+                        if let Some(action_type) = queue_action_type {
+                            let payload_str = serde_json::to_string(payload)?;
+                            self.db
+                                .enqueue_sync_action("simkl", action_type, &payload_str)?;
+                            self.emit_status("offline", Some(format!("Queued for sync ({msg})")));
+                            return Ok(false);
+                        }
+                        Err(AppError::TrackerNetworkError {
+                            provider: "simkl".to_string(),
+                            message: msg,
+                            queued: false,
+                        })
+                    }
                 }
-            },
+            }
             Err(err) => {
+                log_warn("simkl", format!("POST {endpoint_path} network error: {err}"));
                 if let Some(action_type) = queue_action_type {
                     let payload_str = serde_json::to_string(payload)?;
                     self.db.enqueue_sync_action("simkl", action_type, &payload_str)?;
@@ -444,7 +528,10 @@ impl TrackerProvider for SimklProvider {
 
         let activities_text = act_resp.text().await.unwrap_or_default();
         let last_synced = self.db.get_setting_raw("simkl_last_synced")?;
-        if prev_activities.as_deref() == Some(activities_text.as_str()) && last_synced.is_some() {
+        if flushed == 0
+            && prev_activities.as_deref() == Some(activities_text.as_str())
+            && last_synced.is_some()
+        {
             let now = Utc::now().to_rfc3339();
             let remaining = self.db.count_sync_queue("simkl")?;
             let count = self.db.get_library_snapshot()?.simkl_items.len();
@@ -563,8 +650,8 @@ impl TrackerProvider for SimklProvider {
             ScrobbleAction::Stop => ("/scrobble/stop", Some("scrobble_stop")),
         };
 
-        let sent = self.send_or_queue(endpoint, queue_type, &payload).await?;
-        if sent && event.action == ScrobbleAction::Stop && event.completed {
+        let _sent = self.send_or_queue(endpoint, queue_type, &payload).await?;
+        if event.action == ScrobbleAction::Stop && event.completed {
             let history_payload = match event.category {
                 MediaCategory::Series | MediaCategory::Anime => json!({
                     "shows": [{
@@ -661,7 +748,7 @@ impl TrackerProvider for SimklProvider {
     }
 }
 
-fn has_any_id(ids: &ExternalIds) -> bool {
+pub(crate) fn has_any_id(ids: &ExternalIds) -> bool {
     ids.simkl_id.is_some()
         || ids.imdb_id.is_some()
         || ids.tmdb_id.is_some()

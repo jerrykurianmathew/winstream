@@ -164,8 +164,40 @@ export function saveTempSubtitleFile(filename: string, content: string): Promise
   return invoke<string>("save_temp_subtitle_file", { filename, content });
 }
 
+export interface ImportBackupSummary {
+  repositoriesRestored: number;
+  repositoriesSkipped: number;
+  historyRestored: number;
+  playlistsRestored: number;
+  settingsRestored: boolean;
+}
+
 export function exportFullBackup(): Promise<string> {
   return invoke<string>("export_full_backup");
+}
+
+export function importFullBackup(rawJson: string): Promise<ImportBackupSummary> {
+  return invoke<ImportBackupSummary>("import_full_backup", { rawJson });
+}
+
+export function markEpisodeWatched(payload: {
+  pluginId: string;
+  itemId: string;
+  episodeKey?: string;
+  title: string;
+  episodeTitle?: string;
+  category: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  posterUrl?: string;
+  externalIds?: { simklId?: number; imdbId?: string; tmdbId?: number; malId?: number };
+}): Promise<boolean> {
+  return invoke<boolean>("mark_episode_watched", { payload }).then((synced) => {
+    window.dispatchEvent(
+      new CustomEvent("winstream:progress-changed", { detail: { immediate: true } })
+    );
+    return synced;
+  });
 }
 
 export function getRecentLogs(): Promise<LogEntry[]> {

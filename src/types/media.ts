@@ -172,6 +172,8 @@ export interface WatchHistoryEntry {
   episodeKey?: string;
   title: string;
   episodeTitle?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
   streamUrl: string;
   streamType: StreamType;
   quality: QualityBadge;

@@ -7,15 +7,17 @@ import {
   RefreshCw,
   Terminal,
   Trash2,
+  Upload,
   User,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   checkForUpdates,
   clearRecentLogs,
   exportDiagnosticsReport,
   exportFullBackup,
   getRecentLogs,
+  importFullBackup,
   type LogEntry,
   type UpdateCheckResult,
 } from "../lib/features";
@@ -46,6 +48,7 @@ export function SettingsView() {
     setSimklModalOpen,
     syncSimkl,
     disconnectSimkl,
+    refreshAll,
     pushToast,
   } = useAppStore();
   const {
@@ -63,6 +66,8 @@ export function SettingsView() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadLogs = async () => {
     try {
@@ -120,6 +125,30 @@ export function SettingsView() {
       pushToast("success", "Exported full backup (repos, history, playlists)");
     } catch (err) {
       pushToast("error", "Full backup failed", parseIpcError(err).message);
+    }
+  };
+
+  const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setRestoringBackup(true);
+    try {
+      const rawJson = await file.text();
+      const summary = await importFullBackup(rawJson);
+      await refreshAll();
+      if (syncSession && activeSyncProfile) {
+        void syncActiveProfile();
+      }
+      pushToast(
+        "success",
+        "Backup restored",
+        `${summary.repositoriesRestored} repo(s), ${summary.historyRestored} history, ${summary.playlistsRestored} playlist item(s)`
+      );
+    } catch (err) {
+      pushToast("error", "Restore failed", parseIpcError(err).message);
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -627,6 +656,22 @@ export function SettingsView() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleRestoreBackupFile(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={restoringBackup}
+              onClick={() => backupInputRef.current?.click()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-60"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{restoringBackup ? "Restoring..." : "Restore Backup"}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleExportRepos()}

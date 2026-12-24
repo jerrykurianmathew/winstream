@@ -100,6 +100,13 @@ impl PlayerBackend for WindowsMpvPlayer {
             request.poster_url.as_deref(),
             resume_secs,
         )?;
+        let _ = db.set_history_episode_numbers(
+            &request.plugin_id,
+            &request.item_id,
+            request.episode_key.as_deref(),
+            request.season_number,
+            request.episode_number,
+        );
 
         let threshold = settings.scrobble_threshold as f64;
         let session_clone = session_id.clone();

@@ -18,14 +18,17 @@ import {
   getActivePlaylistItems,
   getPendingChangesForSync,
   isSessionExpiredError,
+  loadDirtyPlaylistIds,
   mergePlaylistChanges,
   readAndClearLegacyLocalStoragePlaylists,
+  saveDirtyPlaylistIds,
   softDeletePlaylistItem,
   syncAuth,
   syncGetProfiles,
   syncGetSession,
   syncLogout,
   syncPlaylists,
+  syncProgress,
   syncUpsertProfile,
   upsertPlaylistItem,
   type SyncPlaylistItem,
@@ -43,11 +46,14 @@ interface SyncStoreValue {
   syncProfiles: SyncProfile[];
   activeSyncProfile: SyncProfile | null;
   syncStatus: SyncStatus;
+  syncError: string | null;
   syncedPlaylistItems: SyncPlaylistItem[];
   activeProfilePlaylists: SyncPlaylistItem[];
   authenticateSync: (mode: "login" | "register", email: string, password: string) => Promise<void>;
   logoutSync: () => Promise<void>;
   createSyncProfile: (name: string, avatarColor: string) => Promise<SyncProfile>;
+  renameSyncProfile: (profileId: string, name: string, avatarColor: string) => Promise<SyncProfile>;
+  deleteSyncProfile: (profileId: string) => Promise<void>;
   switchSyncProfile: (profileId: string) => Promise<void>;
   syncActiveProfile: (profileIdOverride?: string) => Promise<boolean>;
   upsertSyncedPlaylistItem: (input: Omit<UpsertPlaylistInput, "profile_id">) => void;
@@ -71,17 +77,29 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
   const [syncSession, setSyncSession] = useState<SyncSession | null>(null);
   const [syncProfiles, setSyncProfiles] = useState<SyncProfile[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [syncedPlaylistItems, setSyncedPlaylistItems] = useState<SyncPlaylistItem[]>([]);
 
   const syncSessionRef = useRef<SyncSession | null>(null);
   const syncedPlaylistItemsRef = useRef<SyncPlaylistItem[]>([]);
+  const dirtyIdsRef = useRef<Set<string>>(loadDirtyPlaylistIds());
   const syncDebounceRef = useRef<number | null>(null);
+  const progressSyncDebounceRef = useRef<number | null>(null);
   const syncInFlightRef = useRef(false);
+  const progressSyncInFlightRef = useRef(false);
+  const pendingResyncRef = useRef(false);
+  const lastFocusSyncMsRef = useRef(0);
   syncSessionRef.current = syncSession;
   syncedPlaylistItemsRef.current = syncedPlaylistItems;
 
+  const markDirty = useCallback((id: string) => {
+    dirtyIdsRef.current.add(id);
+    saveDirtyPlaylistIds(dirtyIdsRef.current);
+  }, []);
+
   const handleSessionExpired = useCallback(() => {
     setSyncStatus("expired");
+    setSyncError("Session expired — please sign in again.");
     pushToast("error", "Session expired", "Please sign in again to resume syncing.");
   }, [pushToast]);
 
@@ -98,10 +116,14 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
         return false;
       }
       if (syncInFlightRef.current) {
+        pendingResyncRef.current = true;
         return false;
       }
       syncInFlightRef.current = true;
+      pendingResyncRef.current = false;
       setSyncStatus("syncing");
+      setSyncError(null);
+      let pushedIds: string[] = [];
       try {
         const switching =
           profileIdOverride !== undefined &&
@@ -110,9 +132,16 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
         const localChanges = getPendingChangesForSync(
           syncedPlaylistItemsRef.current,
           targetProfileId,
-          effectiveLastSyncedAt
+          effectiveLastSyncedAt,
+          dirtyIdsRef.current
         );
+        pushedIds = localChanges.map((item) => item.id);
         const response = await syncPlaylists(targetProfileId, localChanges);
+        for (const id of pushedIds) {
+          dirtyIdsRef.current.delete(id);
+        }
+        saveDirtyPlaylistIds(dirtyIdsRef.current);
+
         const merged = mergePlaylistChanges(
           syncedPlaylistItemsRef.current,
           response.changes
@@ -131,19 +160,38 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
         syncSessionRef.current = updatedSession;
         setSyncSession(updatedSession);
         setSyncStatus("synced");
+        setSyncError(null);
+        // Sync watch progress alongside playlists; 404/offline never breaks playlist sync
+        if (!progressSyncInFlightRef.current) {
+          progressSyncInFlightRef.current = true;
+          void syncProgress(targetProfileId)
+            .catch(() => {})
+            .finally(() => {
+              progressSyncInFlightRef.current = false;
+            });
+        }
         return true;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         if (isSessionExpiredError(err)) {
           handleSessionExpired();
         } else {
           setSyncStatus("offline");
+          setSyncError(msg);
+          if (!/network error|dns|timeout|failed to fetch/i.test(msg)) {
+            pushToast("error", "Sync failed", msg);
+          }
         }
         return false;
       } finally {
         syncInFlightRef.current = false;
+        if (pendingResyncRef.current) {
+          pendingResyncRef.current = false;
+          void syncActiveProfile();
+        }
       }
     },
-    [handleSessionExpired]
+    [handleSessionExpired, pushToast]
   );
 
   const scheduleDebouncedSync = useCallback(() => {
@@ -153,13 +201,62 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
     syncDebounceRef.current = window.setTimeout(() => {
       syncDebounceRef.current = null;
       void syncActiveProfile();
-    }, 2500);
+    }, 800);
   }, [syncActiveProfile]);
 
   useEffect(() => {
+    const triggerFocusSync = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!syncSessionRef.current?.active_profile_id) return;
+      const now = Date.now();
+      if (now - lastFocusSyncMsRef.current < 30_000) return;
+      lastFocusSyncMsRef.current = now;
+      void syncActiveProfile();
+    };
+    window.addEventListener("focus", triggerFocusSync);
+    document.addEventListener("visibilitychange", triggerFocusSync);
     return () => {
+      window.removeEventListener("focus", triggerFocusSync);
+      document.removeEventListener("visibilitychange", triggerFocusSync);
+    };
+  }, [syncActiveProfile]);
+
+  useEffect(() => {
+    const onProgressChanged = (event: Event) => {
+      const session = syncSessionRef.current;
+      const profileId = session?.active_profile_id;
+      if (!profileId) return;
+      const immediate = Boolean(
+        (event as CustomEvent<{ immediate?: boolean } | undefined>).detail?.immediate
+      );
+      if (progressSyncDebounceRef.current !== null) {
+        window.clearTimeout(progressSyncDebounceRef.current);
+        progressSyncDebounceRef.current = null;
+      }
+      const delayMs = immediate ? 300 : 3000;
+      progressSyncDebounceRef.current = window.setTimeout(() => {
+        progressSyncDebounceRef.current = null;
+        if (progressSyncInFlightRef.current) return;
+        const latestProfileId = syncSessionRef.current?.active_profile_id;
+        if (!latestProfileId) return;
+        progressSyncInFlightRef.current = true;
+        void syncProgress(latestProfileId)
+          .catch(() => {})
+          .finally(() => {
+            progressSyncInFlightRef.current = false;
+          });
+      }, delayMs);
+    };
+    window.addEventListener("winstream:progress-changed", onProgressChanged);
+    return () => {
+      window.removeEventListener("winstream:progress-changed", onProgressChanged);
+      if (progressSyncDebounceRef.current !== null) {
+        window.clearTimeout(progressSyncDebounceRef.current);
+        progressSyncDebounceRef.current = null;
+      }
       if (syncDebounceRef.current !== null) {
         window.clearTimeout(syncDebounceRef.current);
+        syncDebounceRef.current = null;
       }
     };
   }, []);
@@ -231,28 +328,36 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
     (input: Omit<UpsertPlaylistInput, "profile_id">) => {
       const profileId = syncSessionRef.current?.active_profile_id;
       if (!profileId) return;
-      const result = upsertPlaylistItem(syncedPlaylistItemsRef.current, {
-        ...input,
-        profile_id: profileId,
-      });
+      const nowMs = Math.max(Date.now(), (syncSessionRef.current?.last_synced_at ?? 0) + 1);
+      const result = upsertPlaylistItem(
+        syncedPlaylistItemsRef.current,
+        {
+          ...input,
+          profile_id: profileId,
+        },
+        nowMs
+      );
       syncedPlaylistItemsRef.current = result.items;
       setSyncedPlaylistItems(result.items);
+      markDirty(result.item.id);
       void dbUpsertSyncedPlaylists([result.item]).catch(() => {});
       scheduleDebouncedSync();
     },
-    [scheduleDebouncedSync]
+    [markDirty, scheduleDebouncedSync]
   );
 
   const softDeleteSyncedPlaylistItem = useCallback(
     (itemId: string) => {
-      const result = softDeletePlaylistItem(syncedPlaylistItemsRef.current, itemId);
+      const nowMs = Math.max(Date.now(), (syncSessionRef.current?.last_synced_at ?? 0) + 1);
+      const result = softDeletePlaylistItem(syncedPlaylistItemsRef.current, itemId, nowMs);
       if (!result.updated) return;
       syncedPlaylistItemsRef.current = result.items;
       setSyncedPlaylistItems(result.items);
+      markDirty(result.updated.id);
       void dbUpsertSyncedPlaylists([result.updated]).catch(() => {});
       scheduleDebouncedSync();
     },
-    [scheduleDebouncedSync]
+    [markDirty, scheduleDebouncedSync]
   );
 
   const mirrorFavoriteToggle = useCallback(
@@ -390,6 +495,66 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
     [pushToast, syncActiveProfile]
   );
 
+  const renameSyncProfile = useCallback(
+    async (profileId: string, name: string, avatarColor: string) => {
+      const cleanName = name.trim();
+      if (!cleanName) {
+        throw new Error("Profile name is required");
+      }
+      const existing = syncProfiles.find((p) => p.id === profileId);
+      const updated: SyncProfile = {
+        id: profileId,
+        name: cleanName,
+        avatar_color: avatarColor,
+        updated_at: Math.max(Date.now(), (existing?.updated_at ?? 0) + 1),
+        deleted_at: null,
+      };
+      await syncUpsertProfile(updated);
+      setSyncProfiles((prev) => {
+        const next = prev.map((p) => (p.id === profileId ? updated : p));
+        void dbReplaceSyncProfiles(next).catch(() => {});
+        return next;
+      });
+      pushToast("success", "Profile updated", cleanName);
+      return updated;
+    },
+    [pushToast, syncProfiles]
+  );
+
+  const deleteSyncProfile = useCallback(
+    async (profileId: string) => {
+      const existing = syncProfiles.find((p) => p.id === profileId);
+      if (!existing) return;
+      const tombstone: SyncProfile = {
+        ...existing,
+        updated_at: Math.max(Date.now(), existing.updated_at + 1),
+        deleted_at: Math.max(Date.now(), existing.updated_at + 1),
+      };
+      await syncUpsertProfile(tombstone);
+      const remaining = syncProfiles.filter((p) => p.id !== profileId && p.deleted_at === null);
+      setSyncProfiles(remaining);
+      void dbReplaceSyncProfiles(remaining).catch(() => {});
+
+      const session = syncSessionRef.current;
+      if (session && session.active_profile_id === profileId) {
+        const fallbackId = remaining[0]?.id ?? null;
+        const updatedSession: SyncSession = {
+          ...session,
+          active_profile_id: fallbackId,
+          last_synced_at: 0,
+          last_progress_synced_at: 0,
+        };
+        syncSessionRef.current = updatedSession;
+        setSyncSession(updatedSession);
+        if (fallbackId) {
+          await syncActiveProfile(fallbackId);
+        }
+      }
+      pushToast("info", "Profile deleted", existing.name);
+    },
+    [pushToast, syncActiveProfile, syncProfiles]
+  );
+
   const switchSyncProfile = useCallback(
     async (profileId: string) => {
       const session = syncSessionRef.current;
@@ -425,11 +590,14 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
       syncProfiles,
       activeSyncProfile,
       syncStatus,
+      syncError,
       syncedPlaylistItems,
       activeProfilePlaylists,
       authenticateSync,
       logoutSync,
       createSyncProfile,
+      renameSyncProfile,
+      deleteSyncProfile,
       switchSyncProfile,
       syncActiveProfile,
       upsertSyncedPlaylistItem,
@@ -442,11 +610,14 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
       syncProfiles,
       activeSyncProfile,
       syncStatus,
+      syncError,
       syncedPlaylistItems,
       activeProfilePlaylists,
       authenticateSync,
       logoutSync,
       createSyncProfile,
+      renameSyncProfile,
+      deleteSyncProfile,
       switchSyncProfile,
       syncActiveProfile,
       upsertSyncedPlaylistItem,

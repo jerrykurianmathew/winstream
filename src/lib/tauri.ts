@@ -165,6 +165,10 @@ export function toggleFavorite(pluginId: string, itemId: string): Promise<boolea
   return callCommand<boolean>("toggle_favorite", { pluginId, itemId });
 }
 
+export function listHistory(): Promise<WatchHistoryEntry[]> {
+  return callCommand<WatchHistoryEntry[]>("list_history");
+}
+
 export function removeHistoryEntry(historyId: string): Promise<void> {
   return callCommand<void>("remove_history_entry", { historyId });
 }
@@ -234,7 +238,14 @@ export function recordPlaybackStart(request: PlayRequest): Promise<WatchHistoryE
 }
 
 export function reportPlaybackProgress(report: PlaybackProgressReport): Promise<boolean> {
-  return callCommand<boolean>("report_playback_progress", { report });
+  return callCommand<boolean>("report_playback_progress", { report }).then((completed) => {
+    window.dispatchEvent(
+      new CustomEvent("winstream:progress-changed", {
+        detail: { immediate: Boolean(report.ended || completed || report.paused === true) },
+      })
+    );
+    return completed;
+  });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -314,4 +325,8 @@ export function onLanguageScanProgress(
   return listen<LanguageScanProgressEvent>("catalog://language-scan-progress", (event) =>
     handler(event.payload)
   );
+}
+
+export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
+  return listen("winstream:history-updated", () => handler());
 }

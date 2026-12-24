@@ -3,7 +3,7 @@ use crate::models::{
     AppSettings, AppSettingsPatch, AspectRatio, CatalogItem, CatalogPage, EpisodeDetail,
     ExternalIds, LibrarySnapshot, MediaCategory, MediaDetail, PluginRepository, QualityBadge,
     RepositorySummary, SeasonDetail, SimklListItem, SimklStatus, StorageDiagnostics, StreamSource,
-    StreamType, SubtitleTrack, WatchHistoryEntry,
+    StreamType, SubtitleTrack, SyncProgressItem, WatchHistoryEntry,
 };
 use crate::repo::validate_repository_with_options;
 use chrono::Utc;
@@ -256,6 +256,7 @@ impl Database {
             ",
         )?;
         ensure_media_items_columns(&conn)?;
+        ensure_watch_history_columns(&conn)?;
         Ok(())
     }
 
@@ -1080,47 +1081,73 @@ impl Database {
     ) -> Result<WatchHistoryEntry, AppError> {
         let conn = self.lock()?;
         let ep_key = episode_key.unwrap_or("");
-        let existing: Option<(String, f64, f64, i64)> = conn
+        let (parsed_s, parsed_e) = parse_season_episode(ep_key);
+        let existing: Option<(String, f64, f64, i64, Option<i64>, i64)> = conn
             .query_row(
-                "SELECT id, position_secs, duration_secs, completed FROM watch_history
+                "SELECT id, position_secs, duration_secs, completed, deleted_at, updated_at
+                 FROM watch_history
                  WHERE plugin_id = ?1 AND item_id = ?2 AND episode_key = ?3",
                 params![plugin_id, item_id, ep_key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()?;
 
-        let now = Utc::now().to_rfc3339();
-        let (id, pos, dur, completed) = match existing {
-            Some((eid, prev_pos, prev_dur, prev_comp)) => {
-                let next_pos = if initial_pos > 0.0 {
-                    initial_pos
-                } else if prev_comp != 0 {
-                    0.0
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let now_ms = now_dt.timestamp_millis();
+        let (id, pos, dur, completed, next_updated_at) = match existing {
+            Some((eid, prev_pos, prev_dur, prev_comp, prev_deleted, prev_updated)) => {
+                let bumped = now_ms.max(prev_updated.saturating_add(1));
+                if prev_deleted.is_some() {
+                    (eid, initial_pos, 0.0, 0, bumped)
                 } else {
-                    prev_pos
-                };
-                (eid, next_pos, prev_dur, prev_comp)
+                    let next_pos = if initial_pos > 0.0 {
+                        initial_pos
+                    } else if prev_comp != 0 {
+                        0.0
+                    } else {
+                        prev_pos
+                    };
+                    (eid, next_pos, prev_dur, prev_comp, bumped)
+                }
             }
-            None => (Uuid::new_v4().to_string(), initial_pos, 0.0, 0),
+            None => (Uuid::new_v4().to_string(), initial_pos, 0.0, 0, now_ms),
         };
 
         conn.execute(
             "INSERT INTO watch_history (
                 id, plugin_id, item_id, episode_key, title, episode_title,
+                season_number, episode_number,
                 stream_url, stream_type, quality, category, poster_url,
-                position_secs, duration_secs, completed, played_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                position_secs, duration_secs, completed, played_at,
+                updated_at, deleted_at, progress_dirty
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, NULL, 1)
             ON CONFLICT(plugin_id, item_id, episode_key) DO UPDATE SET
                 title = excluded.title,
                 episode_title = excluded.episode_title,
+                season_number = COALESCE(excluded.season_number, watch_history.season_number),
+                episode_number = COALESCE(excluded.episode_number, watch_history.episode_number),
                 stream_url = excluded.stream_url,
                 stream_type = excluded.stream_type,
                 quality = excluded.quality,
                 category = excluded.category,
                 poster_url = excluded.poster_url,
                 position_secs = excluded.position_secs,
+                duration_secs = excluded.duration_secs,
                 completed = excluded.completed,
-                played_at = excluded.played_at",
+                played_at = excluded.played_at,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL,
+                progress_dirty = 1",
             params![
                 id,
                 plugin_id,
@@ -1128,6 +1155,8 @@ impl Database {
                 ep_key,
                 title,
                 episode_title,
+                parsed_s,
+                parsed_e,
                 stream_url,
                 stream_type.as_str(),
                 quality.as_str(),
@@ -1137,6 +1166,7 @@ impl Database {
                 dur,
                 completed,
                 now,
+                next_updated_at,
             ],
         )?;
 
@@ -1147,6 +1177,35 @@ impl Database {
             .ok_or_else(|| AppError::StorageError {
                 message: "Watch history entry missing after insert".to_string(),
             })
+    }
+
+    pub fn set_history_episode_numbers(
+        &self,
+        plugin_id: &str,
+        item_id: &str,
+        episode_key: Option<&str>,
+        season_number: Option<u32>,
+        episode_number: Option<u32>,
+    ) -> Result<(), AppError> {
+        if season_number.is_none() && episode_number.is_none() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let ep_key = episode_key.unwrap_or("");
+        conn.execute(
+            "UPDATE watch_history
+             SET season_number = COALESCE(?1, season_number),
+                 episode_number = COALESCE(?2, episode_number)
+             WHERE plugin_id = ?3 AND item_id = ?4 AND episode_key = ?5",
+            params![
+                season_number.map(i64::from),
+                episode_number.map(i64::from),
+                plugin_id,
+                item_id,
+                ep_key,
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn update_watch_progress(
@@ -1160,16 +1219,25 @@ impl Database {
     ) -> Result<(), AppError> {
         let conn = self.lock()?;
         let ep_key = episode_key.unwrap_or("");
+        let now_dt = Utc::now();
+        let now_rfc = now_dt.to_rfc3339();
+        let now_ms = now_dt.timestamp_millis();
         conn.execute(
             "UPDATE watch_history
              SET position_secs = ?1,
                  duration_secs = CASE WHEN ?2 > 0 THEN ?2 ELSE duration_secs END,
-                 completed = CASE WHEN ?3 = 1 THEN 1 ELSE completed END
-             WHERE plugin_id = ?4 AND item_id = ?5 AND episode_key = ?6",
+                 completed = CASE WHEN ?3 = 1 THEN 1 ELSE completed END,
+                 played_at = ?4,
+                 updated_at = MAX(updated_at + 1, ?5),
+                 deleted_at = NULL,
+                 progress_dirty = 1
+             WHERE plugin_id = ?6 AND item_id = ?7 AND episode_key = ?8",
             params![
                 position_secs.max(0.0),
                 duration_secs.max(0.0),
                 if completed { 1 } else { 0 },
+                now_rfc,
+                now_ms,
                 plugin_id,
                 item_id,
                 ep_key
@@ -1184,9 +1252,11 @@ impl Database {
             "SELECT h.id, h.plugin_id, COALESCE(r.name, h.plugin_id) AS plugin_name,
                     h.item_id, h.episode_key, h.title, h.episode_title,
                     h.stream_url, h.stream_type, h.quality, h.category, h.poster_url,
-                    h.position_secs, h.duration_secs, h.completed, h.played_at
+                    h.position_secs, h.duration_secs, h.completed, h.played_at,
+                    h.season_number, h.episode_number
              FROM watch_history h
              LEFT JOIN repositories r ON r.id = h.plugin_id
+             WHERE h.deleted_at IS NULL
              ORDER BY h.played_at DESC
              LIMIT ?1",
         )?;
@@ -1196,6 +1266,8 @@ impl Database {
             let st: String = row.get(8)?;
             let q: String = row.get(9)?;
             let cat: String = row.get(10)?;
+            let season_i64: Option<i64> = row.get(16)?;
+            let episode_i64: Option<i64> = row.get(17)?;
             Ok(WatchHistoryEntry {
                 id: row.get(0)?,
                 plugin_id: row.get(1)?,
@@ -1204,6 +1276,8 @@ impl Database {
                 episode_key: if ep_key.is_empty() { None } else { Some(ep_key) },
                 title: row.get(5)?,
                 episode_title: row.get(6)?,
+                season_number: season_i64.and_then(|v| u32::try_from(v).ok()),
+                episode_number: episode_i64.and_then(|v| u32::try_from(v).ok()),
                 stream_url: row.get(7)?,
                 stream_type: StreamType::from_db(&st),
                 quality: QualityBadge::from_db(&q),
@@ -1225,14 +1299,198 @@ impl Database {
 
     pub fn remove_history_entry(&self, history_id: &str) -> Result<(), AppError> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM watch_history WHERE id = ?1", params![history_id])?;
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE watch_history
+             SET deleted_at = MAX(updated_at + 1, ?1),
+                 updated_at = MAX(updated_at + 1, ?1),
+                 progress_dirty = 1
+             WHERE id = ?2",
+            params![now_ms, history_id],
+        )?;
         Ok(())
     }
 
     pub fn clear_watch_history(&self) -> Result<(), AppError> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM watch_history", [])?;
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE watch_history
+             SET deleted_at = MAX(updated_at + 1, ?1),
+                 updated_at = MAX(updated_at + 1, ?1),
+                 progress_dirty = 1
+             WHERE deleted_at IS NULL",
+            params![now_ms],
+        )?;
         Ok(())
+    }
+
+    pub fn list_pending_watch_progress(
+        &self,
+        profile_id: &str,
+        include_all: bool,
+    ) -> Result<Vec<SyncProgressItem>, AppError> {
+        let conn = self.lock()?;
+        let sql = if include_all {
+            "SELECT id, plugin_id, item_id, episode_key, title, episode_title,
+                    season_number, episode_number, stream_type, quality, category,
+                    poster_url, position_secs, duration_secs, completed,
+                    updated_at, deleted_at
+             FROM watch_history
+             ORDER BY updated_at DESC
+             LIMIT 500"
+        } else {
+            "SELECT id, plugin_id, item_id, episode_key, title, episode_title,
+                    season_number, episode_number, stream_type, quality, category,
+                    poster_url, position_secs, duration_secs, completed,
+                    updated_at, deleted_at
+             FROM watch_history
+             WHERE progress_dirty = 1
+             ORDER BY updated_at DESC
+             LIMIT 500"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            let season_i64: Option<i64> = row.get(6)?;
+            let episode_i64: Option<i64> = row.get(7)?;
+            Ok(SyncProgressItem {
+                id: row.get(0)?,
+                profile_id: profile_id.to_string(),
+                plugin_id: row.get(1)?,
+                item_id: row.get(2)?,
+                episode_key: row.get(3)?,
+                title: row.get(4)?,
+                episode_title: row.get(5)?,
+                season_number: season_i64.and_then(|v| u32::try_from(v).ok()),
+                episode_number: episode_i64.and_then(|v| u32::try_from(v).ok()),
+                stream_type: row.get(8)?,
+                quality: row.get(9)?,
+                category: row.get(10)?,
+                poster_url: row.get(11)?,
+                position_secs: row.get(12)?,
+                duration_secs: row.get(13)?,
+                completed: row.get::<_, i64>(14)? != 0,
+                updated_at: row.get(15)?,
+                deleted_at: row.get(16)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_watch_progress_synced(&self, acked: &[(String, i64)]) -> Result<(), AppError> {
+        if acked.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE watch_history SET progress_dirty = 0
+                 WHERE id = ?1 AND updated_at <= ?2",
+            )?;
+            for (id, updated_at) in acked {
+                stmt.execute(params![id, updated_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn merge_remote_watch_progress(
+        &self,
+        items: &[SyncProgressItem],
+    ) -> Result<usize, AppError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut applied = 0usize;
+
+        for remote in items {
+            let local_updated: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM watch_history
+                     WHERE plugin_id = ?1 AND item_id = ?2 AND episode_key = ?3",
+                    params![remote.plugin_id, remote.item_id, remote.episode_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(prev_updated) = local_updated {
+                if remote.updated_at < prev_updated {
+                    continue;
+                }
+            }
+
+            let played_at = chrono::DateTime::from_timestamp_millis(remote.updated_at)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            let row_id = if remote.id.trim().is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                remote.id.clone()
+            };
+            let (parsed_s, parsed_e) = parse_season_episode(&remote.episode_key);
+            let season_num = remote.season_number.map(i64::from).or(parsed_s);
+            let episode_num = remote.episode_number.map(i64::from).or(parsed_e);
+
+            tx.execute(
+                "INSERT INTO watch_history (
+                    id, plugin_id, item_id, episode_key, title, episode_title,
+                    season_number, episode_number, stream_url, stream_type,
+                    quality, category, poster_url, position_secs, duration_secs,
+                    completed, played_at, updated_at, deleted_at, progress_dirty
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
+                ON CONFLICT(plugin_id, item_id, episode_key) DO UPDATE SET
+                    title = excluded.title,
+                    episode_title = COALESCE(excluded.episode_title, watch_history.episode_title),
+                    season_number = COALESCE(excluded.season_number, watch_history.season_number),
+                    episode_number = COALESCE(excluded.episode_number, watch_history.episode_number),
+                    stream_type = excluded.stream_type,
+                    quality = excluded.quality,
+                    category = excluded.category,
+                    poster_url = COALESCE(excluded.poster_url, watch_history.poster_url),
+                    position_secs = excluded.position_secs,
+                    duration_secs = CASE
+                        WHEN excluded.duration_secs > 0 THEN excluded.duration_secs
+                        ELSE watch_history.duration_secs
+                    END,
+                    completed = excluded.completed,
+                    played_at = excluded.played_at,
+                    updated_at = excluded.updated_at,
+                    deleted_at = excluded.deleted_at,
+                    progress_dirty = 0",
+                params![
+                    row_id,
+                    remote.plugin_id,
+                    remote.item_id,
+                    remote.episode_key,
+                    remote.title,
+                    remote.episode_title,
+                    season_num,
+                    episode_num,
+                    remote.stream_type,
+                    remote.quality,
+                    remote.category,
+                    remote.poster_url,
+                    remote.position_secs.max(0.0),
+                    remote.duration_secs.max(0.0),
+                    if remote.completed { 1 } else { 0 },
+                    played_at,
+                    remote.updated_at,
+                    remote.deleted_at,
+                ],
+            )?;
+            applied += 1;
+        }
+
+        tx.commit()?;
+        Ok(applied)
     }
 
     pub fn replace_simkl_items(
@@ -1527,6 +1785,39 @@ impl Database {
         )
         .optional()
         .map_err(AppError::from)
+    }
+
+    pub fn find_external_cache_by_prefix(&self, prefix: &str) -> Result<Option<String>, AppError> {
+        let conn = self.lock()?;
+        let pattern = format!("{prefix}%");
+        conn.query_row(
+            "SELECT payload_json FROM external_id_cache
+             WHERE cache_key LIKE ?1 AND payload_json != 'null'
+             ORDER BY updated_at DESC LIMIT 1",
+            params![pattern],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+    }
+
+    pub fn is_history_completed(
+        &self,
+        plugin_id: &str,
+        item_id: &str,
+        episode_key: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let ep_key = episode_key.unwrap_or("");
+        let flag: Option<i64> = conn
+            .query_row(
+                "SELECT completed FROM watch_history
+                 WHERE plugin_id = ?1 AND item_id = ?2 AND episode_key = ?3 AND deleted_at IS NULL",
+                params![plugin_id, item_id, ep_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(flag.unwrap_or(0) != 0)
     }
 
     pub fn set_external_cache(
@@ -1960,6 +2251,79 @@ fn ensure_media_items_columns(conn: &Connection) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+fn ensure_watch_history_columns(conn: &Connection) -> Result<(), AppError> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(watch_history)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for r in rows {
+            existing.insert(r?);
+        }
+    }
+    let additions = [
+        ("season_number", "INTEGER"),
+        ("episode_number", "INTEGER"),
+        ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("deleted_at", "INTEGER"),
+        ("progress_dirty", "INTEGER NOT NULL DEFAULT 1"),
+    ];
+    let added_updated_at = !existing.contains("updated_at");
+    for (col, ddl) in additions {
+        if !existing.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE watch_history ADD COLUMN {col} {ddl}"),
+                [],
+            )?;
+        }
+    }
+    if added_updated_at {
+        let _ = conn.execute(
+            "UPDATE watch_history
+             SET updated_at = COALESCE(CAST(strftime('%s', played_at) AS INTEGER) * 1000, 0)
+             WHERE updated_at = 0",
+            [],
+        );
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_watch_history_dirty
+            ON watch_history(progress_dirty, updated_at);",
+    )?;
+    Ok(())
+}
+
+fn parse_season_episode(episode_key: &str) -> (Option<i64>, Option<i64>) {
+    let trimmed = episode_key.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('s') {
+        if let Some(pos) = rest.find('e') {
+            let s_part = rest[..pos].trim_end_matches('_');
+            let e_part: String = rest[pos + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let (Ok(s), Ok(e)) = (s_part.parse::<i64>(), e_part.parse::<i64>()) {
+                if (0..500).contains(&s) && (0..10_000).contains(&e) {
+                    return (Some(s), Some(e));
+                }
+            }
+        }
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() >= 2 {
+        let s_str = parts[parts.len() - 2];
+        let e_str = parts[parts.len() - 1];
+        if let (Ok(s), Ok(e)) = (s_str.parse::<i64>(), e_str.parse::<i64>()) {
+            if (0..500).contains(&s) && (0..10_000).contains(&e) {
+                return (Some(s), Some(e));
+            }
+        }
+    }
+    (None, None)
 }
 
 pub fn merge_unique_languages(existing: &[String], incoming: &[String]) -> Vec<String> {

@@ -8,6 +8,7 @@ export interface SyncSession {
   token?: string;
   active_profile_id: string | null;
   last_synced_at: number;
+  last_progress_synced_at?: number;
 }
 
 export interface SyncProfile {
@@ -36,6 +37,13 @@ export interface SyncResponse {
   changes: SyncPlaylistItem[];
 }
 
+export interface ProgressSyncSummary {
+  supported: boolean;
+  pushed: number;
+  pulled: number;
+  server_time: number;
+}
+
 export type SyncStatus = "idle" | "syncing" | "synced" | "offline" | "expired";
 
 export interface UpsertPlaylistInput {
@@ -50,6 +58,31 @@ export interface UpsertPlaylistInput {
 
 const LEGACY_SYNCED_PLAYLISTS_KEY = "winstream.synced_playlists.v1";
 const LEGACY_SYNC_PROFILES_KEY = "winstream.sync_profiles.v1";
+const DIRTY_IDS_KEY = "winstream.sync_dirty_ids.v1";
+
+export function loadDirtyPlaylistIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DIRTY_IDS_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveDirtyPlaylistIds(ids: ReadonlySet<string>): void {
+  try {
+    if (ids.size === 0) {
+      window.localStorage.removeItem(DIRTY_IDS_KEY);
+    } else {
+      window.localStorage.setItem(DIRTY_IDS_KEY, JSON.stringify(Array.from(ids)));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function isSessionExpiredError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -113,12 +146,15 @@ export function getActivePlaylistItems(
 export function getPendingChangesForSync(
   items: SyncPlaylistItem[],
   profileId: string,
-  lastSyncedAt: number
+  lastSyncedAt: number,
+  dirtyIds?: ReadonlySet<string>
 ): SyncPlaylistItem[] {
   return items.filter(
     (item) =>
       item.profile_id === profileId &&
-      (lastSyncedAt === 0 || item.updated_at > lastSyncedAt)
+      (lastSyncedAt === 0 ||
+        item.updated_at > lastSyncedAt ||
+        (dirtyIds?.has(item.id) ?? false))
   );
 }
 
@@ -241,6 +277,12 @@ export function syncPlaylists(
   return invoke<SyncResponse>("sync_playlists", {
     profileId,
     localChanges,
+  });
+}
+
+export function syncProgress(profileId: string): Promise<ProgressSyncSummary> {
+  return invoke<ProgressSyncSummary>("sync_progress", {
+    profileId,
   });
 }
 

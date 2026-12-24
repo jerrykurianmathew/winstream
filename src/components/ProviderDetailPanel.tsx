@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   ArrowLeft,
+  Check,
   Download,
   ExternalLink,
   Film,
@@ -13,6 +14,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   enrichTitleMetadata,
+  markEpisodeWatched,
   pickPreferredQualityUrl,
   probeStreamHealth,
   startDownload,
@@ -49,6 +51,7 @@ function qualityScore(q: string): number {
 interface ProviderDetailPanelProps {
   provider: ProviderInfo;
   item: ProviderMediaItem;
+  initialEpisodeKey?: string;
   backLabel?: string;
   relatedItems?: ProviderMediaItem[];
   onSelectRelated?: (item: ProviderMediaItem) => void;
@@ -58,6 +61,7 @@ interface ProviderDetailPanelProps {
 export function ProviderDetailPanel({
   provider,
   item,
+  initialEpisodeKey,
   backLabel = "Back to Home",
   relatedItems = [],
   onSelectRelated,
@@ -68,6 +72,7 @@ export function ProviderDetailPanel({
     settings,
     activePlayback,
     playStreamRequest,
+    refreshAll,
     pushToast,
   } = useAppStore();
 
@@ -135,7 +140,9 @@ export function ProviderDetailPanel({
                 (e) =>
                   e.season === pendingMatch.season && e.episode === pendingMatch.episode
               )
-            : undefined;
+            : initialEpisodeKey
+              ? res.episodes.find((e) => e.id === initialEpisodeKey)
+              : undefined;
           if (matchedEp) {
             setSelectedSeason(matchedEp.season);
             setSelectedEpisode(matchedEp);
@@ -203,7 +210,7 @@ export function ProviderDetailPanel({
       detailReqIdRef.current += 1;
       streamReqIdRef.current += 1;
     };
-  }, [provider.id, activeMediaId, item.mediaType, item.title, item.year, pushToast]);
+  }, [provider.id, activeMediaId, initialEpisodeKey, item.mediaType, item.title, item.year, pushToast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -438,26 +445,22 @@ export function ProviderDetailPanel({
         <span>{backLabel}</span>
       </button>
 
-      <div className="relative overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114]">
+      <div className="relative rounded-2xl border border-[#27272a] bg-[#111114]">
         {backdropUrl && (
-          <>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
+          >
             <img
               src={backdropUrl}
               alt=""
-              aria-hidden="true"
-              className={`pointer-events-none absolute inset-0 h-full w-full object-cover object-center ${
+              className={`h-full w-full object-cover object-center ${
                 enriched?.backdropUrl ? "opacity-35" : "scale-110 opacity-20 blur-2xl"
               }`}
             />
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#09090b] via-[#09090b]/80 to-[#09090b]/40"
-            />
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#09090b]/95 via-[#09090b]/75 to-[#09090b]/45"
-            />
-          </>
+            <div className="absolute inset-0 bg-gradient-to-t from-[#09090b] via-[#09090b]/80 to-[#09090b]/40" />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#09090b]/95 via-[#09090b]/75 to-[#09090b]/45" />
+          </div>
         )}
 
         <div className="relative z-10 flex flex-col gap-5 p-5 sm:flex-row lg:p-6">
@@ -741,25 +744,81 @@ export function ProviderDetailPanel({
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {seasonEpisodes.map((ep) => {
               const active = selectedEpisode?.id === ep.id;
+              const pluginId = `provider:${provider.id}`;
+              const watched = history.some(
+                (entry) =>
+                  entry.pluginId === pluginId &&
+                  entry.itemId === activeMediaId &&
+                  (entry.episodeKey ?? "") === ep.id &&
+                  entry.completed
+              );
               return (
-                <button
+                <div
                   key={ep.id}
-                  type="button"
-                  onClick={() => void selectEpisode(ep)}
-                  className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-left transition-colors ${
+                  className={`flex items-center justify-between gap-2 rounded-xl border p-3 transition-colors ${
                     active
                       ? "border-indigo-500/60 bg-indigo-500/15 text-[#fafafa]"
                       : "border-[#27272a] bg-[#18181b] text-[#d4d4d8] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
                   }`}
                 >
-                  <div className="min-w-0">
-                    <span className="font-mono text-[11px] font-semibold text-indigo-300">
-                      E{String(ep.episode).padStart(2, "0")}
-                    </span>
-                    <p className="truncate text-[13px] font-medium">{ep.title}</p>
-                  </div>
-                  <Play className="h-4 w-4 shrink-0 text-indigo-400" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void selectEpisode(ep)}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                  >
+                    <Play className="h-4 w-4 shrink-0 text-indigo-400" />
+                    <div className="min-w-0">
+                      <span className="font-mono text-[11px] font-semibold text-indigo-300">
+                        E{String(ep.episode).padStart(2, "0")}
+                      </span>
+                      <p className="truncate text-[13px] font-medium">{ep.title}</p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    title={watched ? "Watched (click to re-sync to Simkl)" : "Mark episode watched & sync to Simkl"}
+                    aria-label={`Mark episode ${ep.episode} watched`}
+                    onClick={() => {
+                      void markEpisodeWatched({
+                        pluginId,
+                        itemId: activeMediaId,
+                        episodeKey: ep.id,
+                        title: details?.title ?? item.title,
+                        episodeTitle: ep.title,
+                        category: isSeries ? "series" : "movies",
+                        seasonNumber: ep.season,
+                        episodeNumber: ep.episode,
+                        posterUrl: details?.poster ?? item.poster ?? undefined,
+                        externalIds: enriched?.imdbId
+                          ? { imdbId: enriched.imdbId }
+                          : undefined,
+                      })
+                        .then((syncedToSimkl) => {
+                          void refreshAll();
+                          pushToast(
+                            "success",
+                            syncedToSimkl
+                              ? `E${String(ep.episode).padStart(2, "0")} marked watched & synced to Simkl`
+                              : `E${String(ep.episode).padStart(2, "0")} marked watched locally`
+                          );
+                        })
+                        .catch((err: unknown) =>
+                          pushToast(
+                            "error",
+                            "Failed to mark watched",
+                            err instanceof Error ? err.message : String(err)
+                          )
+                        );
+                    }}
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                      watched
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                        : "border-[#27272a] bg-[#111114] text-[#71717a] hover:border-indigo-500/40 hover:text-indigo-300"
+                    }`}
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               );
             })}
           </div>

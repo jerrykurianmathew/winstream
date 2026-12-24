@@ -1,16 +1,25 @@
 package com.winstream.desktop
 
 import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Rational
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import kotlin.math.abs
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -67,6 +76,12 @@ data class NativeEpisode(
   val durationSecs: Double,
 )
 
+data class NativeSkipInterval(
+  val label: String,
+  val startSecs: Double,
+  val endSecs: Double,
+)
+
 @OptIn(UnstableApi::class)
 class PlayerActivity : AppCompatActivity() {
 
@@ -88,6 +103,12 @@ class PlayerActivity : AppCompatActivity() {
       AspectRatioFrameLayout.RESIZE_MODE_FIT to "Fit",
       AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom",
       AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill",
+    )
+    private val SUBTITLE_SIZES = listOf(
+      "Small" to 0.036f,
+      "Medium" to 0.0533f,
+      "Large" to 0.072f,
+      "Extra Large" to 0.092f,
     )
   }
 
@@ -114,6 +135,8 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var btnTracks: LinearLayout
   private lateinit var btnSpeed: LinearLayout
   private lateinit var btnResize: ImageButton
+  private lateinit var btnPip: TextView
+  private lateinit var btnSkipInterval: Button
   private lateinit var btnLock: ImageButton
   private lateinit var btnUnlock: LinearLayout
   private lateinit var btnCenterRew: ImageButton
@@ -160,6 +183,13 @@ class PlayerActivity : AppCompatActivity() {
 
   private val sources = mutableListOf<NativeSource>()
   private val episodes = mutableListOf<NativeEpisode>()
+  private val skipIntervals = mutableListOf<NativeSkipInterval>()
+  private val autoSkippedIndices = mutableSetOf<Int>()
+  private var activeSkipInterval: NativeSkipInterval? = null
+  private var autoSkipIntro: Boolean = false
+  private var subtitleSizeIdx: Int = 1
+  private var isInPipMode: Boolean = false
+  private lateinit var audioManager: AudioManager
   private var currentSourceIndex: Int = 0
   private val failedSourceIndices = mutableSetOf<Int>()
   private var currentSpeed: Float = 1.0f
@@ -178,6 +208,7 @@ class PlayerActivity : AppCompatActivity() {
     super.onCreate(savedInstanceState)
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     WindowCompat.setDecorFitsSystemWindows(window, false)
+    audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
     setContentView(R.layout.activity_player)
     hideSystemBars()
 
@@ -205,12 +236,42 @@ class PlayerActivity : AppCompatActivity() {
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) hideSystemBars()
+    if (hasFocus && !isInPipMode) hideSystemBars()
+  }
+
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (player?.isPlaying == true && !isScreenLocked) {
+      enterPipMode()
+    }
+  }
+
+  override fun onPictureInPictureModeChanged(
+    isInPictureInPictureMode: Boolean,
+    newConfig: Configuration,
+  ) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    isInPipMode = isInPictureInPictureMode
+    if (isInPictureInPictureMode) {
+      cancelHudAutoHide()
+      hudContainer.visibility = View.GONE
+      btnUnlock.visibility = View.GONE
+      btnSkipInterval.visibility = View.GONE
+      txtOsd.visibility = View.GONE
+      txtStatusBanner.visibility = View.GONE
+    } else {
+      hideSystemBars()
+      if (!isScreenLocked) {
+        setHudVisible(true, animate = false)
+      }
+    }
   }
 
   override fun onStop() {
     snapshotProgress()
-    player?.pause()
+    if (!isInPipMode) {
+      player?.pause()
+    }
     super.onStop()
   }
 
@@ -292,6 +353,8 @@ class PlayerActivity : AppCompatActivity() {
     btnTracks = findViewById(R.id.btn_tracks)
     btnSpeed = findViewById(R.id.btn_speed)
     btnResize = findViewById(R.id.btn_resize)
+    btnPip = findViewById(R.id.btn_pip)
+    btnSkipInterval = findViewById(R.id.btn_skip_interval)
     btnLock = findViewById(R.id.btn_lock)
     btnUnlock = findViewById(R.id.btn_unlock)
     btnCenterRew = findViewById(R.id.btn_center_rew)
@@ -325,6 +388,20 @@ class PlayerActivity : AppCompatActivity() {
       preferredAudioLang = root.optString("preferredAudioLang", "en").ifBlank { "en" }
       preferredSubtitleLang = root.optString("preferredSubtitleLang", "en").ifBlank { "en" }
       audioPreference = root.optString("audioPreference", "sub").ifBlank { "sub" }
+      autoSkipIntro = root.optBoolean("autoSkipIntro", false)
+
+      val skipArr = root.optJSONArray("skipIntervals") ?: JSONArray()
+      skipIntervals.clear()
+      autoSkippedIndices.clear()
+      for (i in 0 until skipArr.length()) {
+        val sk = skipArr.optJSONObject(i) ?: continue
+        val start = sk.optDouble("startSecs", -1.0)
+        val end = sk.optDouble("endSecs", -1.0)
+        val label = sk.optString("label", "Skip Intro").ifBlank { "Skip Intro" }
+        if (start >= 0.0 && end > start + 2.0) {
+          skipIntervals.add(NativeSkipInterval(label = label, startSecs = start, endSecs = end))
+        }
+      }
 
       val arr = root.optJSONArray("sources") ?: JSONArray()
       sources.clear()
@@ -422,6 +499,19 @@ class PlayerActivity : AppCompatActivity() {
     btnTracks.setOnClickListener { showTracksDialog() }
     btnSpeed.setOnClickListener { showSpeedDialog() }
     btnResize.setOnClickListener { cycleResizeMode() }
+    val pipSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    btnPip.visibility = if (pipSupported) View.VISIBLE else View.GONE
+    btnPip.setOnClickListener { enterPipMode() }
+    btnSkipInterval.setOnClickListener {
+      val interval = activeSkipInterval ?: return@setOnClickListener
+      val exo = player ?: return@setOnClickListener
+      val targetMs = (interval.endSecs * 1000.0).toLong().coerceAtLeast(0L)
+      exo.seekTo(targetMs)
+      lastKnownPosSecs = interval.endSecs
+      btnSkipInterval.visibility = View.GONE
+      showOsd(interval.label.replace("Skip ", "Skipped "))
+    }
     btnLock.setOnClickListener { setScreenLocked(true) }
     btnUnlock.setOnClickListener { setScreenLocked(false) }
     btnEpisodes.setOnClickListener { showEpisodesDialog() }
@@ -503,9 +593,72 @@ class PlayerActivity : AppCompatActivity() {
       }
     })
 
+    val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+    var downX = 0f
+    var downY = 0f
+    var startBrightness = 0.5f
+    var startVolume = 0
+    var maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+    var swipeMode = 0 // 0=none, 1=brightness, 2=volume
+
     touchOverlay.setOnTouchListener { _, event ->
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          downX = event.x
+          downY = event.y
+          swipeMode = 0
+          val attrBright = window.attributes.screenBrightness
+          startBrightness = if (attrBright in 0.01f..1.0f) attrBright else 0.5f
+          maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+          startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        }
+        MotionEvent.ACTION_MOVE -> {
+          if (!isScreenLocked && !isInPipMode) {
+            val dx = event.x - downX
+            val dy = event.y - downY
+            if (swipeMode == 0 && abs(dy) > touchSlop && abs(dy) > abs(dx) * 1.4f) {
+              swipeMode = if (downX < touchOverlay.width * 0.5f) 1 else 2
+            }
+            val heightPx = touchOverlay.height.coerceAtLeast(1).toFloat()
+            val deltaFraction = (-dy) / (heightPx * 0.65f)
+            if (swipeMode == 1) {
+              val next = (startBrightness + deltaFraction).coerceIn(0.05f, 1.0f)
+              val lp = window.attributes
+              lp.screenBrightness = next
+              window.attributes = lp
+              showOsd("Brightness: ${(next * 100f).toInt()}%")
+              return@setOnTouchListener true
+            } else if (swipeMode == 2) {
+              val nextVol = (startVolume + deltaFraction * maxVolume).toInt().coerceIn(0, maxVolume)
+              audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+              val pct = ((nextVol.toFloat() / maxVolume.toFloat()) * 100f).toInt()
+              showOsd("Volume: $pct%")
+              return@setOnTouchListener true
+            }
+          }
+        }
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          if (swipeMode != 0) {
+            swipeMode = 0
+            return@setOnTouchListener true
+          }
+        }
+      }
       gestureDetector.onTouchEvent(event)
       true
+    }
+  }
+
+  private fun enterPipMode() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+    try {
+      val params = PictureInPictureParams.Builder()
+        .setAspectRatio(Rational(16, 9))
+        .build()
+      enterPictureInPictureMode(params)
+    } catch (_: Exception) {
+      showOsd("PiP unavailable")
     }
   }
 
@@ -622,6 +775,32 @@ class PlayerActivity : AppCompatActivity() {
       txtTime.text = "${formatDuration(posMs)} / ${formatDuration(durMs)}"
     } else {
       txtTime.text = formatDuration(posMs)
+    }
+
+    if (isInPipMode || isScreenLocked || skipIntervals.isEmpty()) {
+      btnSkipInterval.visibility = View.GONE
+      activeSkipInterval = null
+      return
+    }
+    val posSecs = posMs / 1000.0
+    val matchIdx = skipIntervals.indexOfFirst { posSecs >= it.startSecs && posSecs < it.endSecs - 1.5 }
+    if (matchIdx >= 0) {
+      val interval = skipIntervals[matchIdx]
+      if (autoSkipIntro && interval.label.contains("Intro", ignoreCase = true) && !autoSkippedIndices.contains(matchIdx)) {
+        autoSkippedIndices.add(matchIdx)
+        exo.seekTo((interval.endSecs * 1000.0).toLong().coerceAtLeast(0L))
+        lastKnownPosSecs = interval.endSecs
+        btnSkipInterval.visibility = View.GONE
+        activeSkipInterval = null
+        showOsd(interval.label.replace("Skip ", "Skipped "))
+      } else {
+        activeSkipInterval = interval
+        btnSkipInterval.text = interval.label
+        btnSkipInterval.visibility = View.VISIBLE
+      }
+    } else {
+      activeSkipInterval = null
+      btnSkipInterval.visibility = View.GONE
     }
   }
 
@@ -921,7 +1100,7 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun showTracksDialog() {
-    val options = arrayOf("Audio Track", "Subtitles", "Video Quality")
+    val options = arrayOf("Audio Track", "Subtitles", "Subtitle Size", "Video Quality")
     showDialogWithHudHold(
       AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
         .setTitle("Tracks & Quality")
@@ -929,10 +1108,27 @@ class PlayerActivity : AppCompatActivity() {
           when (which) {
             0 -> showTrackTypeDialog(C.TRACK_TYPE_AUDIO, "Audio Track", allowDisable = false)
             1 -> showTrackTypeDialog(C.TRACK_TYPE_TEXT, "Subtitles", allowDisable = true)
-            2 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
+            2 -> showSubtitleSizeDialog()
+            3 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
           }
         }
         .setNegativeButton("Close", null)
+    )
+  }
+
+  private fun showSubtitleSizeDialog() {
+    val labels = SUBTITLE_SIZES.map { it.first }.toTypedArray()
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Subtitle Size")
+        .setSingleChoiceItems(labels, subtitleSizeIdx) { dialog, which ->
+          subtitleSizeIdx = which
+          val (label, fraction) = SUBTITLE_SIZES[which]
+          playerView.subtitleView?.setFractionalTextSize(fraction)
+          showOsd("Subtitle Size: $label")
+          dialog.dismiss()
+        }
+        .setNegativeButton("Cancel", null)
     )
   }
 

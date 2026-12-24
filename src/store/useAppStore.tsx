@@ -13,6 +13,7 @@ import {
   hasNativeAndroidPlayer,
   launchNativeAndroidPlayer,
 } from "../lib/androidPlayer";
+import { fetchSkipTimes } from "../lib/features";
 import { isWindowsPlatform } from "../lib/platform";
 import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
 import {
@@ -25,7 +26,9 @@ import {
   getLibrarySnapshot,
   getMediaDetail,
   launchMpv,
+  listHistory,
   onEmbeddedMpvClosed,
+  onHistoryUpdated,
   onLanguageScanProgress,
   onMpvEnded,
   onMpvProgress,
@@ -359,6 +362,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     let unlistenEmbeddedClosed: (() => void) | undefined;
     let unlistenSimkl: (() => void) | undefined;
     let unlistenLanguageScan: (() => void) | undefined;
+    let unlistenHistoryUpdated: (() => void) | undefined;
 
     (async () => {
       try {
@@ -404,10 +408,16 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
         unlistenEnded = await onMpvEnded(() => {
           void refreshAll();
+          window.dispatchEvent(
+            new CustomEvent("winstream:progress-changed", { detail: { immediate: true } })
+          );
         });
 
         unlistenEmbeddedClosed = await onEmbeddedMpvClosed(() => {
           void refreshAll();
+          window.dispatchEvent(
+            new CustomEvent("winstream:progress-changed", { detail: { immediate: true } })
+          );
         });
 
         unlistenSimkl = await onSimklSyncStatus((ev) => {
@@ -425,6 +435,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         unlistenLanguageScan = await onLanguageScanProgress((ev) => {
           setLanguageScanProgress(ev.done ? null : ev);
         });
+
+        unlistenHistoryUpdated = await onHistoryUpdated(() => {
+          void listHistory()
+            .then((next) => setHistory(next))
+            .catch(() => {});
+        });
       } catch {
         // Ignore when running Vite outside Tauri desktop container
       }
@@ -436,6 +452,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       unlistenEmbeddedClosed?.();
       unlistenSimkl?.();
       unlistenLanguageScan?.();
+      unlistenHistoryUpdated?.();
     };
   }, [refreshAll]);
 
@@ -658,6 +675,15 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           setLaunchingPlayback(null);
           setPlayingItemId(null);
 
+          const malId = request.externalIds?.malId;
+          const skipIntervals =
+            malId && request.episodeNumber
+              ? await Promise.race([
+                  fetchSkipTimes(malId, request.episodeNumber).catch(() => []),
+                  new Promise<[]>((resolve) => window.setTimeout(() => resolve([]), 1500)),
+                ])
+              : [];
+
           const result = await launchNativeAndroidPlayer({
             title: request.title,
             episodeKey: request.episodeKey,
@@ -672,6 +698,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             preferredAudioLang: settings.preferredAudioLang,
             preferredSubtitleLang: settings.preferredSubtitleLang,
             audioPreference: settings.audioPreference,
+            autoSkipIntro: settings.autoSkipIntro,
+            skipIntervals: skipIntervals.map((sk) => ({
+              label: sk.label,
+              startSecs: sk.startSecs,
+              endSecs: sk.endSecs,
+            })),
             sources: payloadSources,
             episodes: episodes.map((ep) => ({
               episodeKey: ep.episodeKey,
@@ -1064,6 +1096,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       try {
         await removeHistoryEntry(historyId);
         await refreshAll();
+        window.dispatchEvent(
+          new CustomEvent("winstream:progress-changed", { detail: { immediate: true } })
+        );
         pushToast("info", "Removed from history");
       } catch (err) {
         pushToast("error", "Failed to remove entry", parseIpcError(err).message);
@@ -1076,6 +1111,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     try {
       await clearWatchHistory();
       await refreshAll();
+      window.dispatchEvent(
+        new CustomEvent("winstream:progress-changed", { detail: { immediate: true } })
+      );
       pushToast("info", "Watch history cleared");
     } catch (err) {
       pushToast("error", "Failed to clear history", parseIpcError(err).message);

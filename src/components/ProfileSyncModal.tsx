@@ -1,4 +1,4 @@
-import { Check, Loader2, LogOut, Plus, RefreshCw, User, X } from "lucide-react";
+import { Check, Loader2, LogOut, Pencil, Plus, RefreshCw, Trash2, User, X } from "lucide-react";
 import { useState } from "react";
 import { parseIpcError } from "../lib/tauri";
 import { useSyncStore } from "../store/useSyncStore";
@@ -38,9 +38,12 @@ export function ProfileSyncModal() {
     syncProfiles,
     activeSyncProfile,
     syncStatus,
+    syncError,
     authenticateSync,
     logoutSync,
     createSyncProfile,
+    renameSyncProfile,
+    deleteSyncProfile,
     switchSyncProfile,
     syncActiveProfile,
   } = useSyncStore();
@@ -55,6 +58,10 @@ export function ProfileSyncModal() {
   const [newProfileName, setNewProfileName] = useState("");
   const [newProfileColor, setNewProfileColor] = useState<string>(AVATAR_COLORS[0]);
   const [profileBusy, setProfileBusy] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [editProfileName, setEditProfileName] = useState("");
+  const [editProfileColor, setEditProfileColor] = useState<string>(AVATAR_COLORS[0]);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   if (!syncModalOpen) {
     return null;
@@ -283,32 +290,155 @@ export function ProfileSyncModal() {
                     </p>
                   </div>
                 ) : (
-                  <div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
+                  <div className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
                     {visibleProfiles.map((profile) => {
                       const isActive = profile.id === activeSyncProfile?.id;
+                      const isEditing = editingProfileId === profile.id;
+                      const isConfirmingDelete = confirmDeleteId === profile.id;
                       const initial = profile.name.trim().charAt(0).toUpperCase() || "?";
+
+                      if (isEditing) {
+                        return (
+                          <form
+                            key={profile.id}
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              setProfileBusy(true);
+                              setErrorMsg(null);
+                              void renameSyncProfile(profile.id, editProfileName, editProfileColor)
+                                .then(() => setEditingProfileId(null))
+                                .catch((err) => setErrorMsg(parseIpcError(err).message))
+                                .finally(() => setProfileBusy(false));
+                            }}
+                            className="space-y-2 rounded-lg border border-indigo-500/45 bg-[#09090b] p-2.5"
+                          >
+                            <input
+                              type="text"
+                              value={editProfileName}
+                              onChange={(e) => setEditProfileName(e.target.value)}
+                              maxLength={32}
+                              className="h-8 w-full rounded-md border border-[#27272a] bg-[#111114] px-2.5 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none"
+                            />
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                {AVATAR_COLORS.map((color) => (
+                                  <button
+                                    key={color}
+                                    type="button"
+                                    aria-label={`Select color ${color}`}
+                                    onClick={() => setEditProfileColor(color)}
+                                    className={`h-4 w-4 rounded-full ${
+                                      editProfileColor === color
+                                        ? "scale-110 ring-2 ring-white/80 ring-offset-1 ring-offset-[#09090b]"
+                                        : "opacity-75 hover:opacity-100"
+                                    }`}
+                                    style={{ backgroundColor: color }}
+                                  />
+                                ))}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingProfileId(null)}
+                                  className="h-7 rounded px-2 text-[11px] text-[#a1a1aa] hover:text-[#fafafa]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={profileBusy}
+                                  className="h-7 rounded bg-[#6366f1] px-2.5 text-[11px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        );
+                      }
+
                       return (
-                        <button
+                        <div
                           key={profile.id}
-                          type="button"
-                          onClick={() => void switchSyncProfile(profile.id)}
-                          className={`flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors ${
+                          className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
                             isActive
                               ? "border-indigo-500/45 bg-indigo-500/12 text-[#fafafa]"
                               : "border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-[#3f3f46] hover:text-[#fafafa]"
                           }`}
                         >
-                          <span
-                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[12px] font-semibold text-white"
-                            style={{ backgroundColor: profile.avatar_color }}
+                          <button
+                            type="button"
+                            onClick={() => void switchSyncProfile(profile.id)}
+                            className="flex min-w-0 flex-1 items-center gap-3 text-left"
                           >
-                            {initial}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
-                            {profile.name}
-                          </span>
-                          {isActive && <Check className="h-4 w-4 shrink-0 text-indigo-400" />}
-                        </button>
+                            <span
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[12px] font-semibold text-white"
+                              style={{ backgroundColor: profile.avatar_color }}
+                            >
+                              {initial}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+                              {profile.name}
+                            </span>
+                            {isActive && <Check className="h-4 w-4 shrink-0 text-indigo-400" />}
+                          </button>
+
+                          {isConfirmingDelete ? (
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={profileBusy}
+                                onClick={() => {
+                                  setProfileBusy(true);
+                                  setErrorMsg(null);
+                                  void deleteSyncProfile(profile.id)
+                                    .then(() => setConfirmDeleteId(null))
+                                    .catch((err) => setErrorMsg(parseIpcError(err).message))
+                                    .finally(() => setProfileBusy(false));
+                                }}
+                                className="rounded bg-rose-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-60"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded px-1.5 py-1 text-[10px] text-[#a1a1aa] hover:text-[#fafafa]"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              <button
+                                type="button"
+                                aria-label={`Rename profile ${profile.name}`}
+                                onClick={() => {
+                                  setConfirmDeleteId(null);
+                                  setEditingProfileId(profile.id);
+                                  setEditProfileName(profile.name);
+                                  setEditProfileColor(profile.avatar_color);
+                                }}
+                                className="flex h-7 w-7 items-center justify-center rounded text-[#71717a] hover:bg-[#27272a] hover:text-[#fafafa]"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              {visibleProfiles.length > 1 && (
+                                <button
+                                  type="button"
+                                  aria-label={`Delete profile ${profile.name}`}
+                                  onClick={() => {
+                                    setEditingProfileId(null);
+                                    setConfirmDeleteId(profile.id);
+                                  }}
+                                  className="flex h-7 w-7 items-center justify-center rounded text-[#71717a] hover:bg-rose-500/15 hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -361,6 +491,12 @@ export function ProfileSyncModal() {
               {errorMsg && (
                 <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-300">
                   {errorMsg}
+                </div>
+              )}
+
+              {syncError && (
+                <div className="rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[12px] text-red-300 break-words [overflow-wrap:anywhere]">
+                  {syncError}
                 </div>
               )}
 

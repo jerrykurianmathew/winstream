@@ -81,9 +81,18 @@ def main() -> None:
             '            android:exported="false"\n'
             '            android:launchMode="singleTop"\n'
             '            android:screenOrientation="sensorLandscape"\n'
+            '            android:supportsPictureInPicture="true"\n'
             '            android:theme="@style/Theme.AppCompat.NoActionBar" />\n'
         )
         text = re.sub(r"(</application>)", player_activity_xml + r"\1", text, count=1)
+    elif 'supportsPictureInPicture' not in text:
+        text = re.sub(
+            r'(android:name="\.PlayerActivity"[^>]*?)(/?>)',
+            r'\1\n            android:supportsPictureInPicture="true" \2',
+            text,
+            count=1,
+            flags=re.DOTALL,
+        )
 
     MANIFEST_PATH.write_text(text, encoding="utf-8")
     print(f"Patched {MANIFEST_PATH}")

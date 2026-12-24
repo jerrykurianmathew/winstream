@@ -654,26 +654,22 @@ export function MediaDetailDrawer() {
       {item && (
         <div className="space-y-6">
           {/* Full-width cinematic hero */}
-          <section className="relative overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114]">
+          <section className="relative rounded-2xl border border-[#27272a] bg-[#111114]">
             {heroBackdrop && (
-              <>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
+              >
                 <img
                   src={heroBackdrop}
                   alt=""
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-0 h-full w-full object-cover object-center ${
+                  className={`h-full w-full object-cover object-center ${
                     item.backdropUrl ? "opacity-40" : "scale-110 opacity-25 blur-2xl"
                   }`}
                 />
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#09090b] via-[#09090b]/80 to-[#09090b]/35"
-                />
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#09090b]/95 via-[#09090b]/70 to-[#09090b]/45"
-                />
-              </>
+                <div className="absolute inset-0 bg-gradient-to-t from-[#09090b] via-[#09090b]/80 to-[#09090b]/35" />
+                <div className="absolute inset-0 bg-gradient-to-r from-[#09090b]/95 via-[#09090b]/70 to-[#09090b]/45" />
+              </div>
             )}
 
             <div className="relative z-10 flex flex-col gap-6 p-6 md:flex-row lg:gap-8 lg:p-8">

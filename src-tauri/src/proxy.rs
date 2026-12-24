@@ -72,16 +72,30 @@ impl StreamProxy {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "m4v"))
-            .unwrap_or("mp4");
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "m4v" | "m3u8" | "ts"))
+            .unwrap_or_else(|| "mp4".to_string());
         {
             let mut guard = self.local_files.write().await;
             if guard.len() >= 64 {
                 guard.clear();
             }
-            guard.insert(token.clone(), path.to_path_buf());
+            if ext == "m3u8" {
+                let dir = path.parent().unwrap_or(path).to_path_buf();
+                guard.insert(token.clone(), dir);
+            } else {
+                guard.insert(token.clone(), path.to_path_buf());
+            }
         }
-        Ok(format!("http://127.0.0.1:{port}/f/{token}.{ext}"))
+        if ext == "m3u8" {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("index.m3u8");
+            Ok(format!("http://127.0.0.1:{port}/f/{token}/{fname}"))
+        } else {
+            Ok(format!("http://127.0.0.1:{port}/f/{token}.{ext}"))
+        }
     }
 
     async fn ensure_running(&self) -> Result<u16, AppError> {
@@ -211,7 +225,9 @@ async fn serve_local_file(
     {
         Some("mkv") => "video/x-matroska",
         Some("webm") => "video/webm",
-        Some("m4v") => "video/mp4",
+        Some("m4v") | Some("m4s") => "video/mp4",
+        Some("m3u8") => "application/vnd.apple.mpegurl",
+        Some("ts") => "video/mp2t",
         _ => "video/mp4",
     };
 
@@ -341,6 +357,29 @@ async fn handle_connection(
     }
 
     if let Some(rest) = raw_path.split('?').next().unwrap_or(raw_path).strip_prefix("/f/") {
+        if let Some((tok, subfile)) = rest.split_once('/') {
+            let safe_sub = !subfile.is_empty()
+                && !subfile.contains("..")
+                && subfile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !safe_sub {
+                write_simple_response(&mut writer, 400, "Bad Request", "Invalid local filename")
+                    .await?;
+                return Ok(());
+            }
+            let dir_opt = {
+                let guard = local_files.read().await;
+                guard.get(tok.trim()).cloned()
+            };
+            let Some(dir_path) = dir_opt else {
+                write_simple_response(&mut writer, 404, "Not Found", "Local media token not found")
+                    .await?;
+                return Ok(());
+            };
+            let target = dir_path.join(subfile);
+            return serve_local_file(&mut writer, &target, is_head, range_header.as_deref()).await;
+        }
         let token = rest.split(['.', '/']).next().unwrap_or("").trim();
         let file_opt = {
             let guard = local_files.read().await;

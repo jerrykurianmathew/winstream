@@ -142,6 +142,7 @@ export function BrowseView() {
   const [selectedProviderDetail, setSelectedProviderDetail] = useState<{
     provider: ProviderInfo;
     item: ProviderMediaItem;
+    initialEpisodeKey?: string;
   } | null>(null);
 
   const loadApiFeeds = useCallback(async () => {
@@ -622,6 +623,7 @@ export function BrowseView() {
       <ProviderDetailPanel
         provider={selectedProviderDetail.provider}
         item={selectedProviderDetail.item}
+        initialEpisodeKey={selectedProviderDetail.initialEpisodeKey}
         relatedItems={related}
         onSelectRelated={(rel) =>
           setSelectedProviderDetail({
@@ -807,6 +809,7 @@ export function BrowseView() {
                   };
                 setSelectedProviderDetail({
                   provider,
+                  initialEpisodeKey: entry.episodeKey,
                   item: {
                     id: entry.itemId,
                     title: entry.title,

@@ -212,6 +212,23 @@
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_aspect_fit" />
 
+            <TextView
+                android:id="@+id/btn_pip"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_pill_glass"
+                android:clickable="true"
+                android:contentDescription="Picture in picture"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
+                android:text="PiP"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
             <ImageButton
                 android:id="@+id/btn_lock"
                 android:layout_width="36dp"
@@ -478,6 +495,27 @@
         android:paddingBottom="8dp"
         android:textColor="#FAFAFA"
         android:textSize="13sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- Floating Skip Intro / Outro / Recap button -->
+    <Button
+        android:id="@+id/btn_skip_interval"
+        android:layout_width="wrap_content"
+        android:layout_height="38dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="24dp"
+        android:layout_marginBottom="92dp"
+        android:background="@drawable/bg_pill_indigo"
+        android:elevation="10dp"
+        android:focusable="true"
+        android:minHeight="0dp"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:text="Skip Intro"
+        android:textAllCaps="false"
+        android:textColor="#FFFFFF"
+        android:textSize="12sp"
         android:textStyle="bold"
         android:visibility="gone" />
 

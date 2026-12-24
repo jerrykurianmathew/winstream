@@ -237,7 +237,11 @@ export function VideoPlayerOverlay() {
   );
 
   const handleClose = useCallback(() => {
-    void flushProgress({ paused: true });
+    const vid = videoRef.current;
+    const pos = vid?.currentTime ?? currentTime;
+    const dur = vid && Number.isFinite(vid.duration) ? vid.duration : duration;
+    const isFinished = dur > 0 && (pos / dur) * 100 >= settings.scrobbleThreshold;
+    void flushProgress({ paused: true, ended: isFinished, forcePos: pos });
     setIsFullscreen(false);
     closeBuiltInPlayer();
     void (async () => {

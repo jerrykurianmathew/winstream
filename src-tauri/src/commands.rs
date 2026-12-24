@@ -569,6 +569,11 @@ pub fn toggle_favorite(
 }
 
 #[tauri::command]
+pub fn list_history(state: State<'_, AppState>) -> Result<Vec<WatchHistoryEntry>, AppError> {
+    state.db.list_history(200)
+}
+
+#[tauri::command]
 pub fn remove_history_entry(state: State<'_, AppState>, history_id: String) -> Result<(), AppError> {
     state.db.remove_history_entry(&history_id)
 }
@@ -671,14 +676,23 @@ pub fn record_playback_start(
         request.poster_url.as_deref(),
         resume_secs,
     )?;
+    let _ = state.db.set_history_episode_numbers(
+        &request.plugin_id,
+        &request.item_id,
+        request.episode_key.as_deref(),
+        request.season_number,
+        request.episode_number,
+    );
 
     let tracker: Arc<dyn TrackerProvider> = state.simkl.clone();
+    let db_enrich = state.db.clone();
     let title = request.title;
     let category = request.category;
     let season_number = request.season_number;
     let episode_number = request.episode_number;
     let external_ids = request.external_ids;
     tauri::async_runtime::spawn(async move {
+        let resolved_ids = ensure_external_ids(&db_enrich, &title, category, external_ids).await;
         let _ = tracker
             .scrobble(ScrobbleEvent {
                 action: ScrobbleAction::Start,
@@ -687,7 +701,7 @@ pub fn record_playback_start(
                 season_number,
                 episode_number,
                 progress_pct: 0.0,
-                external_ids,
+                external_ids: resolved_ids,
                 completed: false,
             })
             .await;
@@ -707,7 +721,17 @@ pub fn report_playback_progress(
     } else {
         0.0
     };
-    let completed = report.ended || (report.duration_secs > 0.0 && pct >= threshold);
+    let was_completed = state
+        .db
+        .is_history_completed(
+            &report.plugin_id,
+            &report.item_id,
+            report.episode_key.as_deref(),
+        )
+        .unwrap_or(false);
+    let completed =
+        was_completed || report.ended || (report.duration_secs > 0.0 && pct >= threshold);
+    let newly_completed = !was_completed && completed;
 
     state.db.update_watch_progress(
         &report.plugin_id,
@@ -717,8 +741,15 @@ pub fn report_playback_progress(
         report.duration_secs,
         completed,
     )?;
+    let _ = state.db.set_history_episode_numbers(
+        &report.plugin_id,
+        &report.item_id,
+        report.episode_key.as_deref(),
+        report.season_number,
+        report.episode_number,
+    );
 
-    let action = if report.ended {
+    let action = if report.ended || newly_completed {
         Some(ScrobbleAction::Stop)
     } else {
         report.paused.map(|p| {
@@ -732,7 +763,11 @@ pub fn report_playback_progress(
 
     if let Some(scrobble_action) = action {
         let tracker: Arc<dyn TrackerProvider> = state.simkl.clone();
+        let db_enrich = state.db.clone();
         tauri::async_runtime::spawn(async move {
+            let resolved_ids =
+                ensure_external_ids(&db_enrich, &report.title, report.category, report.external_ids)
+                    .await;
             let _ = tracker
                 .scrobble(ScrobbleEvent {
                     action: scrobble_action,
@@ -740,8 +775,8 @@ pub fn report_playback_progress(
                     category: report.category,
                     season_number: report.season_number,
                     episode_number: report.episode_number,
-                    progress_pct: pct,
-                    external_ids: report.external_ids,
+                    progress_pct: if completed { pct.max(100.0) } else { pct },
+                    external_ids: resolved_ids,
                     completed,
                 })
                 .await;
@@ -1017,6 +1052,166 @@ pub fn save_temp_subtitle_file(
     Ok(out_path.to_string_lossy().to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBackupSummary {
+    pub repositories_restored: usize,
+    pub repositories_skipped: usize,
+    pub history_restored: usize,
+    pub playlists_restored: usize,
+    pub settings_restored: bool,
+}
+
+#[tauri::command]
+pub fn import_full_backup(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<ImportBackupSummary, AppError> {
+    if raw_json.len() > 20 * 1024 * 1024 {
+        return Err(AppError::RepoValidationFailed {
+            message: "Backup file exceeds 20 MB limit".to_string(),
+        });
+    }
+    let root: serde_json::Value = serde_json::from_str(&raw_json).map_err(|e| {
+        AppError::RepoValidationFailed {
+            message: format!("Invalid backup JSON: {e}"),
+        }
+    })?;
+
+    let mut repositories_restored = 0usize;
+    let mut repositories_skipped = 0usize;
+
+    let repo_entries: Option<&Vec<serde_json::Value>> = root
+        .get("repositories")
+        .and_then(|v| {
+            if let Some(arr) = v.as_array() {
+                Some(arr)
+            } else {
+                v.get("repositories").and_then(|inner| inner.as_array())
+            }
+        });
+
+    if let Some(entries) = repo_entries {
+        for entry in entries {
+            let source_type = entry
+                .get("sourceType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("json");
+            let source_url = entry
+                .get("sourceUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let enabled = entry
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let Some(manifest_val) = entry.get("manifest") else {
+                repositories_skipped += 1;
+                continue;
+            };
+            let manifest_str = match serde_json::to_string(manifest_val) {
+                Ok(s) => s,
+                Err(_) => {
+                    repositories_skipped += 1;
+                    continue;
+                }
+            };
+            let parsed_repo: Result<PluginRepository, _> = serde_json::from_str(&manifest_str);
+            match parsed_repo {
+                Ok(repo) => {
+                    if state
+                        .db
+                        .add_parsed_repository(&repo, source_type, source_url, &manifest_str)
+                        .is_ok()
+                    {
+                        if !enabled {
+                            let _ = state.db.toggle_repo(&repo.id, false);
+                        }
+                        repositories_restored += 1;
+                    } else {
+                        repositories_skipped += 1;
+                    }
+                }
+                Err(_) => {
+                    repositories_skipped += 1;
+                }
+            }
+        }
+    }
+
+    let mut history_restored = 0usize;
+    if let Some(hist_val) = root.get("history") {
+        if let Ok(entries) = serde_json::from_value::<Vec<WatchHistoryEntry>>(hist_val.clone()) {
+            let sync_items: Vec<crate::models::SyncProgressItem> = entries
+                .into_iter()
+                .map(|h| {
+                    let ts_ms = chrono::DateTime::parse_from_rfc3339(&h.played_at)
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis());
+                    crate::models::SyncProgressItem {
+                        id: h.id,
+                        profile_id: String::new(),
+                        plugin_id: h.plugin_id,
+                        item_id: h.item_id,
+                        episode_key: h.episode_key.unwrap_or_default(),
+                        title: h.title,
+                        episode_title: h.episode_title,
+                        season_number: h.season_number,
+                        episode_number: h.episode_number,
+                        stream_type: h.stream_type.as_str().to_string(),
+                        quality: h.quality.as_str().to_string(),
+                        category: h.category.as_str().to_string(),
+                        poster_url: h.poster_url,
+                        position_secs: h.position_secs,
+                        duration_secs: h.duration_secs,
+                        completed: h.completed,
+                        updated_at: ts_ms,
+                        deleted_at: None,
+                    }
+                })
+                .collect();
+            history_restored = state.db.merge_remote_watch_progress(&sync_items)?;
+        }
+    }
+
+    let mut playlists_restored = 0usize;
+    if let Some(pl_val) = root.get("syncedPlaylists") {
+        if let Ok(items) =
+            serde_json::from_value::<Vec<crate::sync::SyncPlaylistItem>>(pl_val.clone())
+        {
+            playlists_restored = items.len();
+            if !items.is_empty() {
+                state.db.upsert_synced_playlists(&items)?;
+            }
+        }
+    }
+
+    let mut settings_restored = false;
+    if let Some(settings_val) = root.get("settings") {
+        if let Ok(mut patch) = serde_json::from_value::<AppSettingsPatch>(settings_val.clone()) {
+            // Preserve device-local mpv path and avoid overwriting existing Simkl Client ID with empty value
+            patch.custom_mpv_path = None;
+            if patch
+                .simkl_client_id
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                patch.simkl_client_id = None;
+            }
+            state.db.update_settings(patch)?;
+            settings_restored = true;
+        }
+    }
+
+    Ok(ImportBackupSummary {
+        repositories_restored,
+        repositories_skipped,
+        history_restored,
+        playlists_restored,
+        settings_restored,
+    })
+}
+
 #[tauri::command]
 pub fn export_full_backup(state: State<'_, AppState>) -> Result<String, AppError> {
     let repos = state.db.export_repos_backup()?;
@@ -1033,6 +1228,110 @@ pub fn export_full_backup(state: State<'_, AppState>) -> Result<String, AppError
         "settings": settings,
     });
     serde_json::to_string_pretty(&payload).map_err(AppError::from)
+}
+
+pub(crate) async fn ensure_external_ids(
+    db: &Database,
+    title: &str,
+    category: MediaCategory,
+    existing: Option<ExternalIds>,
+) -> Option<ExternalIds> {
+    if let Some(ref ids) = existing {
+        if crate::tracker::simkl::has_any_id(ids) {
+            return existing;
+        }
+    }
+    let mt = match category {
+        MediaCategory::Series | MediaCategory::Anime => "series",
+        _ => "movie",
+    };
+    let meta = crate::enrichment::resolve_metadata_for_title(db, title, None, mt).await?;
+    let imdb_id = meta.imdb_id?;
+    Some(ExternalIds {
+        imdb_id: Some(imdb_id),
+        ..existing.unwrap_or_default()
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkWatchedPayload {
+    pub plugin_id: String,
+    pub item_id: String,
+    pub episode_key: Option<String>,
+    pub title: String,
+    pub episode_title: Option<String>,
+    pub category: MediaCategory,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub poster_url: Option<String>,
+    pub external_ids: Option<ExternalIds>,
+}
+
+#[tauri::command]
+pub async fn mark_episode_watched(
+    state: State<'_, AppState>,
+    payload: MarkWatchedPayload,
+) -> Result<bool, AppError> {
+    let _ = state.db.record_history_launch(
+        &payload.plugin_id,
+        &payload.item_id,
+        payload.episode_key.as_deref(),
+        &payload.title,
+        payload.episode_title.as_deref(),
+        "",
+        crate::models::StreamType::Mp4,
+        &crate::models::QualityBadge::Hls,
+        payload.category,
+        payload.poster_url.as_deref(),
+        0.0,
+    )?;
+    state.db.update_watch_progress(
+        &payload.plugin_id,
+        &payload.item_id,
+        payload.episode_key.as_deref(),
+        0.0,
+        0.0,
+        true,
+    )?;
+    let _ = state.db.set_history_episode_numbers(
+        &payload.plugin_id,
+        &payload.item_id,
+        payload.episode_key.as_deref(),
+        payload.season_number,
+        payload.episode_number,
+    );
+
+    let resolved_ids = ensure_external_ids(
+        &state.db,
+        &payload.title,
+        payload.category,
+        payload.external_ids,
+    )
+    .await;
+    if resolved_ids.is_none() {
+        return Ok(false);
+    }
+
+    let status = state.simkl.account_status().await?;
+    if !status.connected {
+        return Ok(false);
+    }
+
+    state
+        .simkl
+        .scrobble(ScrobbleEvent {
+            action: ScrobbleAction::Stop,
+            title: payload.title,
+            category: payload.category,
+            season_number: payload.season_number,
+            episode_number: payload.episode_number,
+            progress_pct: 100.0,
+            external_ids: resolved_ids,
+            completed: true,
+        })
+        .await?;
+    Ok(true)
 }
 
 #[cfg(test)]

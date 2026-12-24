@@ -246,39 +246,47 @@ pub fn parse_aniskip_response(body: &Value) -> Vec<SkipInterval> {
     intervals
 }
 
-#[tauri::command]
-pub async fn enrich_title_metadata(
-    state: State<'_, AppState>,
-    title: String,
+pub async fn resolve_metadata_for_title(
+    db: &crate::storage::Database,
+    title: &str,
     year: Option<i32>,
-    media_type: String,
-) -> Result<Option<EnrichedMetadata>, String> {
-    let norm_title = normalize_title_for_match(&title);
+    media_type: &str,
+) -> Option<EnrichedMetadata> {
+    let norm_title = normalize_title_for_match(title);
     if norm_title.len() < 2 {
-        return Ok(None);
+        return None;
     }
     let stremio_type = match media_type.to_ascii_lowercase().as_str() {
         "tv" | "series" | "anime" => "series",
         _ => "movie",
     };
-    let cache_key = format!(
-        "meta:{stremio_type}:{norm_title}:{}",
-        year.unwrap_or(0)
-    );
+    let cache_key = format!("meta:{stremio_type}:{norm_title}:{}", year.unwrap_or(0));
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    if let Ok(Some((cached_json, updated_at))) = state.db.get_external_cache(&cache_key) {
+    if let Ok(Some((cached_json, updated_at))) = db.get_external_cache(&cache_key) {
         if now_ms - updated_at < METADATA_CACHE_TTL_MS {
             if cached_json == "null" {
-                return Ok(None);
+                return None;
             }
             if let Ok(parsed) = serde_json::from_str::<EnrichedMetadata>(&cached_json) {
-                return Ok(Some(parsed));
+                return Some(parsed);
             }
         }
     }
 
-    let client = shared_client()?;
+    // Also match any cached entry for the same title+type when year wasn't provided
+    if year.is_none() {
+        let prefix = format!("meta:{stremio_type}:{norm_title}:");
+        if let Ok(Some(cached_json)) = db.find_external_cache_by_prefix(&prefix) {
+            if cached_json != "null" {
+                if let Ok(parsed) = serde_json::from_str::<EnrichedMetadata>(&cached_json) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+
+    let client = shared_client().ok()?;
     let encoded: String = url::form_urlencoded::byte_serialize(norm_title.as_bytes()).collect();
     let search_url = format!("{CINEMETA_BASE}/catalog/{stremio_type}/top/search={encoded}.json");
 
@@ -287,7 +295,7 @@ pub async fn enrich_title_metadata(
         Ok(_) => None,
         Err(err) => {
             log_warn("enrichment", format!("Cinemeta search failed for '{title}': {err}"));
-            return Ok(None);
+            return None;
         }
     };
 
@@ -296,8 +304,8 @@ pub async fn enrich_title_metadata(
         .and_then(|v| v.get("metas"))
         .and_then(Value::as_array)
     else {
-        let _ = state.db.set_external_cache(&cache_key, "null", now_ms);
-        return Ok(None);
+        let _ = db.set_external_cache(&cache_key, "null", now_ms);
+        return None;
     };
 
     let chosen = metas
@@ -336,8 +344,8 @@ pub async fn enrich_title_metadata(
         .max_by_key(|(score, _, _)| *score);
 
     let Some((_, imdb_id, fallback_meta)) = chosen else {
-        let _ = state.db.set_external_cache(&cache_key, "null", now_ms);
-        return Ok(None);
+        let _ = db.set_external_cache(&cache_key, "null", now_ms);
+        return None;
     };
 
     let detail_url = format!("{CINEMETA_BASE}/meta/{stremio_type}/{imdb_id}.json");
@@ -353,9 +361,19 @@ pub async fn enrich_title_metadata(
     };
 
     if let Ok(raw) = serde_json::to_string(&detail) {
-        let _ = state.db.set_external_cache(&cache_key, &raw, now_ms);
+        let _ = db.set_external_cache(&cache_key, &raw, now_ms);
     }
-    Ok(Some(detail))
+    Some(detail)
+}
+
+#[tauri::command]
+pub async fn enrich_title_metadata(
+    state: State<'_, AppState>,
+    title: String,
+    year: Option<i32>,
+    media_type: String,
+) -> Result<Option<EnrichedMetadata>, String> {
+    Ok(resolve_metadata_for_title(&state.db, &title, year, &media_type).await)
 }
 
 #[tauri::command]

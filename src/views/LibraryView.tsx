@@ -11,6 +11,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { MediaGrid } from "../components/MediaGrid";
+import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
 import {
   deleteDownload,
   formatBytes,
@@ -22,6 +23,11 @@ import {
   type DownloadItem,
 } from "../lib/features";
 import { formatSimklStatusLabel } from "../lib/format";
+import {
+  listProviders,
+  type ProviderInfo,
+  type ProviderMediaItem,
+} from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
 import type { MediaCategory, SimklStatus } from "../types/media";
@@ -43,6 +49,7 @@ const SIMKL_TABS: { id: SimklStatus; label: string }[] = [
 export function LibraryView() {
   const {
     library,
+    repositories,
     simklStatus,
     simklSyncState,
     setSimklModalOpen,
@@ -64,6 +71,17 @@ export function LibraryView() {
   const [tab, setTab] = useState<LibraryTab>({ kind: "favorites" });
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [downloadsLoading, setDownloadsLoading] = useState(false);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [selectedProviderDetail, setSelectedProviderDetail] = useState<{
+    provider: ProviderInfo;
+    item: ProviderMediaItem;
+  } | null>(null);
+
+  useEffect(() => {
+    void listProviders()
+      .then((list) => setProviders(list))
+      .catch(() => {});
+  }, []);
 
   const loadDownloads = useCallback(async () => {
     setDownloadsLoading(true);
@@ -141,6 +159,7 @@ export function LibraryView() {
     try {
       const localUrl = await getLocalStreamUrl(dl.id);
       const isSeries = dl.category === "series" || dl.category === "anime";
+      const isHls = localUrl.toLowerCase().includes(".m3u8");
       await playStreamRequest(
         {
           pluginId: dl.pluginId,
@@ -151,7 +170,7 @@ export function LibraryView() {
           episodeTitle: dl.episodeTitle ?? undefined,
           category: isSeries ? "series" : "movies",
           streamUrl: localUrl,
-          streamType: "mp4",
+          streamType: isHls ? "hls" : "mp4",
           quality: "1080p",
           posterUrl: dl.posterUrl ?? undefined,
           externalIds: {},
@@ -165,6 +184,47 @@ export function LibraryView() {
         err instanceof Error ? err.message : String(err)
       );
     }
+  };
+
+  const openSyncedEntry = (entry: (typeof activeProfilePlaylists)[number]) => {
+    const rawProviderId = entry.provider_id.startsWith("provider:")
+      ? entry.provider_id.slice("provider:".length)
+      : entry.provider_id;
+    const matchedProvider = providers.find(
+      (p) => p.id === rawProviderId || p.id === entry.provider_id
+    );
+    if (matchedProvider || entry.provider_id.startsWith("provider:")) {
+      const provider: ProviderInfo = matchedProvider ?? {
+        id: rawProviderId,
+        name: rawProviderId,
+        kind: "json_rest",
+      };
+      const lowerType = entry.media_type.toLowerCase();
+      setSelectedProviderDetail({
+        provider,
+        item: {
+          id: entry.media_id,
+          title: entry.title,
+          poster: entry.poster_url ?? "",
+          mediaType:
+            lowerType === "series" || lowerType === "tv" || lowerType === "anime"
+              ? "tv"
+              : "movie",
+        },
+      });
+      return;
+    }
+
+    if (repositories.some((r) => r.id === entry.provider_id)) {
+      openDetail(entry.provider_id, entry.media_id);
+      return;
+    }
+
+    pushToast(
+      "info",
+      "Source not installed on this device",
+      `Add repository or provider "${entry.provider_id}" to play "${entry.title}".`
+    );
   };
 
   const renderSyncedGrid = (
@@ -188,16 +248,20 @@ export function LibraryView() {
         {items.map((entry) => (
           <article
             key={entry.id}
-            className="flex flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b]"
+            className="group flex flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] transition-colors hover:border-[#3f3f46]"
           >
-            <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+            <button
+              type="button"
+              onClick={() => openSyncedEntry(entry)}
+              className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500"
+            >
               {entry.poster_url ? (
                 <img
                   src={entry.poster_url}
                   alt={entry.title}
                   loading="lazy"
                   decoding="async"
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-[1.03]"
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center text-[#52525b]">
@@ -207,16 +271,20 @@ export function LibraryView() {
               <span className="absolute top-2.5 left-2.5 rounded-md border border-[#3f3f46] bg-[#09090b]/85 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#fafafa]">
                 {entry.playlist_name}
               </span>
-            </div>
+            </button>
             <div className="flex flex-1 items-start justify-between gap-2 p-3">
-              <div className="min-w-0">
-                <h3 className="line-clamp-1 text-[13px] font-semibold text-[#fafafa]">
+              <button
+                type="button"
+                onClick={() => openSyncedEntry(entry)}
+                className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded"
+              >
+                <h3 className="line-clamp-1 text-[13px] font-semibold text-[#fafafa] group-hover:text-indigo-200">
                   {entry.title}
                 </h3>
                 <p className="mt-0.5 truncate text-[11px] text-[#71717a]">
                   {entry.provider_id} · {entry.media_type}
                 </p>
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={() => softDeleteSyncedPlaylistItem(entry.id)}
@@ -232,6 +300,17 @@ export function LibraryView() {
       </div>
     );
   };
+
+  if (selectedProviderDetail) {
+    return (
+      <ProviderDetailPanel
+        provider={selectedProviderDetail.provider}
+        item={selectedProviderDetail.item}
+        backLabel="Back to Library"
+        onBack={() => setSelectedProviderDetail(null)}
+      />
+    );
+  }
 
   return (
     <section aria-labelledby="library-heading" className="space-y-5">
@@ -417,12 +496,50 @@ export function LibraryView() {
           <EmptyState
             icon={HardDrive}
             title="No offline downloads"
-            description="Click Download on any direct MP4 movie or episode to watch offline with pause & resume support."
+            description="Click Download on any MP4, MKV, or VOD HLS (.m3u8) movie or episode to watch offline with pause & resume support."
             actionLabel="Browse Streams"
             onAction={() => setActiveView("browse")}
           />
         ) : (
           <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#27272a] bg-[#111114] px-4 py-2.5 text-[12px] text-[#a1a1aa]">
+              <span className="tabular-nums">
+                Storage used:{" "}
+                <strong className="text-[#fafafa]">
+                  {formatBytes(
+                    downloads.reduce((sum, d) => sum + d.downloadedBytes, 0)
+                  )}
+                </strong>{" "}
+                · {downloads.filter((d) => d.status === "completed").length} completed /{" "}
+                {downloads.length} total (max 2 concurrent)
+              </span>
+              {downloads.some((d) => d.status === "completed") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const completed = downloads.filter((d) => d.status === "completed");
+                    void Promise.all(completed.map((d) => deleteDownload(d.id)))
+                      .then(() => {
+                        setDownloads((prev) =>
+                          prev.filter((item) => item.status !== "completed")
+                        );
+                        pushToast("info", `Cleared ${completed.length} completed download(s)`);
+                      })
+                      .catch((err: unknown) =>
+                        pushToast(
+                          "error",
+                          "Clear failed",
+                          err instanceof Error ? err.message : String(err)
+                        )
+                      );
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:border-rose-500/40 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Clear Completed</span>
+                </button>
+              )}
+            </div>
             {downloads.map((dl) => {
               const pct =
                 dl.totalBytes > 0

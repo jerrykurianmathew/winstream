@@ -317,6 +317,10 @@ pub struct WatchHistoryEntry {
     pub episode_key: Option<String>,
     pub title: String,
     pub episode_title: Option<String>,
+    #[serde(default)]
+    pub season_number: Option<u32>,
+    #[serde(default)]
+    pub episode_number: Option<u32>,
     pub stream_url: String,
     pub stream_type: StreamType,
     pub quality: QualityBadge,
@@ -326,6 +330,28 @@ pub struct WatchHistoryEntry {
     pub duration_secs: f64,
     pub completed: bool,
     pub played_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SyncProgressItem {
+    pub id: String,
+    pub profile_id: String,
+    pub plugin_id: String,
+    pub item_id: String,
+    pub episode_key: String,
+    pub title: String,
+    pub episode_title: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub stream_type: String,
+    pub quality: String,
+    pub category: String,
+    pub poster_url: Option<String>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub completed: bool,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

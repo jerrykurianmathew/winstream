@@ -144,10 +144,18 @@ impl EmbeddedMpvManager {
                     completed,
                 },
             );
-            if prev.current_time > 1.0 {
+            if prev.current_time > 1.0 || completed {
                 let tracker_stop = tracker.clone();
+                let db_enrich = db.clone();
                 let prev_req = prev.request;
                 tauri::async_runtime::spawn(async move {
+                    let resolved_ids = crate::commands::ensure_external_ids(
+                        &db_enrich,
+                        &prev_req.title,
+                        prev_req.category,
+                        prev_req.external_ids,
+                    )
+                    .await;
                     let _ = tracker_stop
                         .scrobble(ScrobbleEvent {
                             action: ScrobbleAction::Stop,
@@ -155,8 +163,8 @@ impl EmbeddedMpvManager {
                             category: prev_req.category,
                             season_number: prev_req.season_number,
                             episode_number: prev_req.episode_number,
-                            progress_pct: pct,
-                            external_ids: prev_req.external_ids,
+                            progress_pct: if completed { pct.max(100.0) } else { pct },
+                            external_ids: resolved_ids,
                             completed,
                         })
                         .await;
@@ -282,6 +290,13 @@ impl EmbeddedMpvManager {
             payload.request.poster_url.as_deref(),
             resume_secs,
         )?;
+        let _ = db.set_history_episode_numbers(
+            &payload.request.plugin_id,
+            &payload.request.item_id,
+            payload.request.episode_key.as_deref(),
+            payload.request.season_number,
+            payload.request.episode_number,
+        );
 
         let threshold = settings.scrobble_threshold as f64;
         let settings_clone = settings.clone();
@@ -293,7 +308,15 @@ impl EmbeddedMpvManager {
 
         let req_scrobble = req_clone.clone();
         let tracker_scrobble = tracker_clone.clone();
+        let db_start_enrich = db_clone.clone();
         tauri::async_runtime::spawn(async move {
+            let resolved_ids = crate::commands::ensure_external_ids(
+                &db_start_enrich,
+                &req_scrobble.title,
+                req_scrobble.category,
+                req_scrobble.external_ids,
+            )
+            .await;
             let _ = tracker_scrobble
                 .scrobble(ScrobbleEvent {
                     action: ScrobbleAction::Start,
@@ -302,7 +325,7 @@ impl EmbeddedMpvManager {
                     season_number: req_scrobble.season_number,
                     episode_number: req_scrobble.episode_number,
                     progress_pct: 0.0,
-                    external_ids: req_scrobble.external_ids,
+                    external_ids: resolved_ids,
                     completed: false,
                 })
                 .await;
@@ -421,6 +444,13 @@ impl EmbeddedMpvManager {
                     completed,
                 },
             );
+            let resolved_ids = crate::commands::ensure_external_ids(
+                db,
+                &req.title,
+                req.category,
+                req.external_ids,
+            )
+            .await;
             let _ = tracker
                 .scrobble(ScrobbleEvent {
                     action: ScrobbleAction::Stop,
@@ -428,8 +458,8 @@ impl EmbeddedMpvManager {
                     category: req.category,
                     season_number: req.season_number,
                     episode_number: req.episode_number,
-                    progress_pct: pct,
-                    external_ids: req.external_ids,
+                    progress_pct: if completed { pct.max(100.0) } else { pct },
+                    external_ids: resolved_ids,
                     completed,
                 })
                 .await;
@@ -1045,6 +1075,7 @@ async fn run_embedded_pipe_loop(
     let mut force_time_emit = false;
     let mut saved_audio_langs: Vec<String> = Vec::new();
     let mut applied_initial_sub_pref = false;
+    let mut scrobbled_completed = false;
 
     loop {
         tokio::select! {
@@ -1339,6 +1370,10 @@ async fn run_embedded_pipe_loop(
                     if !prev_completed && completed {
                         immediate_emit = true;
                         significant_flush = true;
+                        if !scrobbled_completed {
+                            scrobbled_completed = true;
+                            pause_scrobble = Some((true, snap.current_time, snap.duration));
+                        }
                     }
                     if let Some(ref active_ep_key) = request.episode_key {
                         if let Some(ep) = snap
@@ -1380,23 +1415,41 @@ async fn run_embedded_pipe_loop(
 
                 if let Some((is_paused, pos, dur)) = pause_scrobble {
                     let pct = compute_pct(pos, dur);
-                    let action = if is_paused {
+                    let action = if scrobbled_completed && completed {
+                        ScrobbleAction::Stop
+                    } else if is_paused {
                         ScrobbleAction::Pause
                     } else {
                         ScrobbleAction::Start
                     };
-                    let _ = tracker
-                        .scrobble(ScrobbleEvent {
-                            action,
-                            title: request.title.clone(),
-                            category: request.category,
-                            season_number: request.season_number,
-                            episode_number: request.episode_number,
-                            progress_pct: pct,
-                            external_ids: request.external_ids.clone(),
-                            completed,
-                        })
+                    let tracker_evt = tracker.clone();
+                    let db_evt = db.clone();
+                    let req_title = request.title.clone();
+                    let req_cat = request.category;
+                    let req_se = request.season_number;
+                    let req_ep = request.episode_number;
+                    let req_ids = request.external_ids.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let resolved_ids = crate::commands::ensure_external_ids(
+                            &db_evt,
+                            &req_title,
+                            req_cat,
+                            req_ids,
+                        )
                         .await;
+                        let _ = tracker_evt
+                            .scrobble(ScrobbleEvent {
+                                action,
+                                title: req_title,
+                                category: req_cat,
+                                season_number: req_se,
+                                episode_number: req_ep,
+                                progress_pct: if completed { pct.max(100.0) } else { pct },
+                                external_ids: resolved_ids,
+                                completed,
+                            })
+                            .await;
+                    });
                 }
 
                 if let Some(snap) = updated_snapshot {
