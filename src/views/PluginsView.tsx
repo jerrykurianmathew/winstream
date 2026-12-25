@@ -1,5 +1,7 @@
 import {
   Activity,
+  ChevronDown,
+  ChevronUp,
   Code2,
   FolderGit2,
   Plus,
@@ -62,6 +64,7 @@ export function PluginsView() {
   const [mbUserAgent, setMbUserAgent] = useState("");
   const [mbReferer, setMbReferer] = useState("");
   const [mbError, setMbError] = useState<string | null>(null);
+  const [mbAdvancedOpen, setMbAdvancedOpen] = useState(false);
   const [mbSaving, setMbSaving] = useState(false);
   const [mbClearing, setMbClearing] = useState(false);
 
@@ -142,6 +145,7 @@ export function PluginsView() {
   const handleOpenMovieBoxConfig = async () => {
     setMbError(null);
     setMbSecret("");
+    setMbAdvancedOpen(false);
     try {
       const status = await getMovieBoxConfig();
       setMbStatus(status);
@@ -153,7 +157,7 @@ export function PluginsView() {
     } catch (err: unknown) {
       pushToast(
         "error",
-        "Failed to load MovieBox configuration",
+        "Failed to load MovieBox-Compatible API (Custom) configuration",
         err instanceof Error ? err.message : String(err)
       );
     }
@@ -178,7 +182,7 @@ export function PluginsView() {
       notifyProvidersUpdated();
       setMbSecret("");
       setMbModalOpen(false);
-      pushToast("success", "MovieBox configuration saved (applied immediately)");
+      pushToast("success", "MovieBox-Compatible API (Custom) saved (applied immediately)");
     } catch (err: unknown) {
       setMbError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -200,7 +204,7 @@ export function PluginsView() {
       setMbEncoding(nextStatus.secretEncoding === "base64" ? "base64" : "utf8");
       setMbUserAgent(nextStatus.userAgent);
       setMbReferer(nextStatus.streamReferer);
-      pushToast("success", "Cleared saved MovieBox configuration");
+      pushToast("success", "Cleared saved MovieBox-Compatible API (Custom) configuration");
     } catch (err: unknown) {
       setMbError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -629,7 +633,7 @@ export function PluginsView() {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Configure MovieBox Provider"
+          aria-label="Configure MovieBox-Compatible API (Custom)"
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#09090b]/80 p-4"
           onClick={() => setMbModalOpen(false)}
         >
@@ -640,7 +644,7 @@ export function PluginsView() {
             <div className="flex items-center justify-between border-b border-[#27272a] px-5 py-3.5">
               <div>
                 <h2 className="text-[15px] font-semibold text-[#fafafa]">
-                  Configure MovieBox Provider
+                  Configure MovieBox-Compatible API (Custom)
                 </h2>
                 {mbStatus && (
                   <p className="mt-0.5 text-[11px] text-[#71717a]">
@@ -654,7 +658,7 @@ export function PluginsView() {
               <button
                 type="button"
                 onClick={() => setMbModalOpen(false)}
-                aria-label="Close MovieBox configuration"
+                aria-label="Close MovieBox-Compatible API (Custom) configuration"
                 className="flex h-8 w-8 items-center justify-center rounded-lg text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
               >
                 <X className="h-4 w-4" />
@@ -662,9 +666,10 @@ export function PluginsView() {
             </div>
             <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto p-5">
               <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
-                API hosts and signing keys are <strong>not</strong> obtained automatically from
-                MovieBox. Supply values only for an authorized API endpoint you control or have
-                permission to access. Secrets are saved in OS Credential Manager / Keychain on
+                Requires an authorized compatible API endpoint you control or have permission to
+                access. This adapter is <strong>not</strong> automatically connected to the public
+                MovieBox service, and WinStream does not embed third-party signing secrets or spoof
+                device/IP identities. Secrets are saved in OS Credential Manager / Keychain on
                 Windows &amp; macOS (or an app-private encrypted file whose key sits in{" "}
                 <code className="font-mono">app_data_dir</code> on Android/Linux) and apply
                 immediately without restarting.
@@ -678,7 +683,10 @@ export function PluginsView() {
 
               <label className="space-y-1">
                 <span className="text-[12px] font-medium text-[#fafafa]">
-                  Authorized API Hosts (comma or newline separated)
+                  API Host URL(s){" "}
+                  <span className="text-[11px] font-normal text-[#71717a]">
+                    (comma or newline separated)
+                  </span>
                 </span>
                 <textarea
                   value={mbHostsText}
@@ -690,63 +698,92 @@ export function PluginsView() {
                 />
               </label>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="space-y-1 sm:col-span-2">
-                  <span className="text-[12px] font-medium text-[#fafafa]">
-                    Signing Secret{" "}
-                    <span className="text-[11px] font-normal text-[#71717a]">
-                      ({mbStatus?.hasSecret ? "leave blank to keep current" : "required"})
-                    </span>
+              <label className="space-y-1">
+                <span className="text-[12px] font-medium text-[#fafafa]">
+                  Signing Secret{" "}
+                  <span className="text-[11px] font-normal text-[#71717a]">
+                    ({mbStatus?.hasSecret ? "leave blank to keep current" : "required"})
                   </span>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={mbSecret}
-                    onChange={(e) => setMbSecret(e.target.value)}
-                    placeholder={mbStatus?.hasSecret ? "•••••••• (stored)" : "Enter signing key"}
-                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-                  />
-                </label>
+                </span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={mbSecret}
+                  onChange={(e) => setMbSecret(e.target.value)}
+                  placeholder={mbStatus?.hasSecret ? "•••••••• (stored)" : "Enter signing key"}
+                  className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                />
+              </label>
 
-                <label className="space-y-1">
-                  <span className="text-[12px] font-medium text-[#fafafa]">Encoding</span>
-                  <select
-                    value={mbEncoding}
-                    onChange={(e) => setMbEncoding(e.target.value === "base64" ? "base64" : "utf8")}
-                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              <div className="rounded-lg border border-[#27272a] bg-[#111114]">
+                <button
+                  type="button"
+                  aria-expanded={mbAdvancedOpen}
+                  aria-controls="mb-advanced-options"
+                  onClick={() => setMbAdvancedOpen((open) => !open)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-left text-[12px] font-medium text-[#a1a1aa] hover:text-[#fafafa]"
+                >
+                  <span>Advanced Options</span>
+                  {mbAdvancedOpen ? (
+                    <ChevronUp className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 shrink-0" />
+                  )}
+                </button>
+                {mbAdvancedOpen && (
+                  <div
+                    id="mb-advanced-options"
+                    className="space-y-3 border-t border-[#27272a] p-3"
                   >
-                    <option value="utf8">utf8</option>
-                    <option value="base64">base64</option>
-                  </select>
-                </label>
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-[#fafafa]">
+                        Secret Encoding{" "}
+                        <span className="text-[11px] font-normal text-[#71717a]">
+                          (default: utf8)
+                        </span>
+                      </span>
+                      <select
+                        value={mbEncoding}
+                        onChange={(e) =>
+                          setMbEncoding(e.target.value === "base64" ? "base64" : "utf8")
+                        }
+                        className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                      >
+                        <option value="utf8">utf8</option>
+                        <option value="base64">base64</option>
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-[#fafafa]">
+                        User-Agent{" "}
+                        <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                      </span>
+                      <input
+                        type="text"
+                        value={mbUserAgent}
+                        onChange={(e) => setMbUserAgent(e.target.value)}
+                        placeholder="WinStream/..."
+                        className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-[#fafafa]">
+                        Stream Referer{" "}
+                        <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                      </span>
+                      <input
+                        type="text"
+                        value={mbReferer}
+                        onChange={(e) => setMbReferer(e.target.value)}
+                        placeholder="https://example.com/"
+                        className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
-
-              <label className="space-y-1">
-                <span className="text-[12px] font-medium text-[#fafafa]">
-                  User-Agent <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
-                </span>
-                <input
-                  type="text"
-                  value={mbUserAgent}
-                  onChange={(e) => setMbUserAgent(e.target.value)}
-                  placeholder="WinStream/..."
-                  className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-                />
-              </label>
-
-              <label className="space-y-1">
-                <span className="text-[12px] font-medium text-[#fafafa]">
-                  Stream Referer{" "}
-                  <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
-                </span>
-                <input
-                  type="text"
-                  value={mbReferer}
-                  onChange={(e) => setMbReferer(e.target.value)}
-                  placeholder="https://example.com/"
-                  className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-                />
-              </label>
 
               {mbError && (
                 <div className="break-words [overflow-wrap:anywhere] rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[12px] text-red-300">

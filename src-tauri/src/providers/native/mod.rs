@@ -84,8 +84,8 @@ pub fn builtin_native_providers(
     vec![
         NativeProviderEntry {
             id: "moviebox",
-            name: "MovieBox",
-            description: "Movie & TV API adapter (requires user-supplied authorized API hosts and signing key).",
+            name: "MovieBox-Compatible API (Custom)",
+            description: "Custom adapter requiring an authorized compatible API endpoint and signing key — not automatically connected to the public MovieBox service.",
             default_enabled: false,
             provider: moviebox_provider,
         },

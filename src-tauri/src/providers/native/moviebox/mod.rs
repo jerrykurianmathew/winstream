@@ -310,7 +310,7 @@ impl MovieBoxNativeProvider {
         }
         if cfg.hosts.is_empty() || cfg.signing_secret.is_none() {
             return Err(
-                "MovieBox requires authorized API hosts and signing key (configure in Plugins / Repos, or set WINSTREAM_MOVIEBOX_HOSTS and WINSTREAM_MOVIEBOX_SECRET and restart)."
+                "MovieBox-Compatible API (Custom) is not automatically connected to the public MovieBox service. Configure an authorized compatible API host and signing key in Plugins / Repos, or set WINSTREAM_MOVIEBOX_HOSTS and WINSTREAM_MOVIEBOX_SECRET and restart."
                     .to_string(),
             );
         }
@@ -601,7 +601,7 @@ impl MediaProvider for MovieBoxNativeProvider {
     }
 
     fn name(&self) -> &str {
-        "MovieBox"
+        "MovieBox-Compatible API (Custom)"
     }
 
     fn kind(&self) -> &str {
@@ -791,7 +791,7 @@ impl NativeProviderExt for MovieBoxNativeProvider {
             Some(format!("{} configured host(s) ({src})", cfg.hosts.len()))
         } else {
             Some(
-                "Not configured. Supply your authorized API hosts & signing key via Configure (stored in SecretStore) or WINSTREAM_MOVIEBOX_HOSTS / WINSTREAM_MOVIEBOX_SECRET + restart."
+                "Not configured. Requires an authorized compatible API endpoint & signing key — not automatically connected to the public MovieBox service (use Configure, or set WINSTREAM_MOVIEBOX_HOSTS / WINSTREAM_MOVIEBOX_SECRET + restart)."
                     .to_string(),
             )
         }

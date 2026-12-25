@@ -540,6 +540,15 @@ mod registry_tests {
         assert!(ids.contains(&"dramachi"));
         assert!(ids.contains(&"bdix-circleftp"));
         assert!(ids.contains(&"bdix-dhakaflix"));
+        let mb_status = statuses.iter().find(|s| s.id == "moviebox").unwrap();
+        assert_eq!(mb_status.name, "MovieBox-Compatible API (Custom)");
+        assert!(mb_status
+            .description
+            .contains("not automatically connected to the public MovieBox service"));
+        assert_eq!(
+            reg.moviebox_provider.name(),
+            "MovieBox-Compatible API (Custom)"
+        );
 
         // Default enabled & configured native providers appear in list()
         let active_ids: Vec<String> = reg.list().into_iter().map(|p| p.id).collect();
