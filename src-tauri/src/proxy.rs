@@ -1,5 +1,8 @@
 use crate::error::AppError;
-use crate::repo::{sanitize_headers, validate_http_url, validate_public_http_url};
+use crate::providers::native::{
+    extract_url_origin, has_path_traversal, is_allowed_bdix_url, SsrfSafeDnsResolver, UrlOrigin,
+};
+use crate::repo::{sanitize_headers, validate_public_http_url};
 use reqwest::Client;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -24,6 +27,7 @@ struct ProxySession {
     created_at: Instant,
     default_target: String,
     default_convert_srt: bool,
+    locked_bdix_scope: Option<(UrlOrigin, Option<String>)>,
 }
 
 pub struct StreamProxy {
@@ -32,10 +36,16 @@ pub struct StreamProxy {
     port: Arc<OnceCell<u16>>,
 }
 
-fn build_session_client() -> Client {
+fn build_session_client(allow_bdix: bool) -> Client {
+    let resolver = if allow_bdix {
+        SsrfSafeDnsResolver::bdix_lan()
+    } else {
+        SsrfSafeDnsResolver::public_only()
+    };
     Client::builder()
         .cookie_store(true)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(resolver)
         .http1_only()
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
@@ -44,10 +54,16 @@ fn build_session_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
-fn build_relaxed_session_client() -> Client {
+fn build_relaxed_session_client(allow_bdix: bool) -> Client {
+    let resolver = if allow_bdix {
+        SsrfSafeDnsResolver::bdix_lan()
+    } else {
+        SsrfSafeDnsResolver::public_only()
+    };
     Client::builder()
         .cookie_store(true)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(resolver)
         .http1_only()
         .tcp_nodelay(true)
         .danger_accept_invalid_certs(true)
@@ -55,6 +71,72 @@ fn build_relaxed_session_client() -> Client {
         .read_timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+fn match_bdix_allowlist(
+    raw_url: &str,
+    allowlist: &[(UrlOrigin, Option<String>)],
+) -> Option<(UrlOrigin, Option<String>)> {
+    if !is_allowed_bdix_url(raw_url, false) || has_path_traversal(raw_url) {
+        return None;
+    }
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let origin = extract_url_origin(&parsed)?;
+    allowlist
+        .iter()
+        .find(|(allowed_origin, share_prefix)| {
+            allowed_origin == &origin
+                && share_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| parsed.path().starts_with(prefix))
+        })
+        .cloned()
+}
+
+fn validate_session_target(
+    raw_url: &str,
+    field_name: &str,
+    prev_scheme: Option<&str>,
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
+) -> Result<String, String> {
+    validate_session_target_inner(raw_url, field_name, prev_scheme, locked_bdix_scope, false)
+}
+
+fn validate_session_target_inner(
+    raw_url: &str,
+    field_name: &str,
+    prev_scheme: Option<&str>,
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
+    allow_loopback_for_test: bool,
+) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if let Some((allowed_origin, share_prefix)) = locked_bdix_scope {
+        if !is_allowed_bdix_url(trimmed, allow_loopback_for_test) || has_path_traversal(trimmed) {
+            return Err(format!("{field_name} violates BDIX safety checks"));
+        }
+        let parsed = Url::parse(trimmed).map_err(|e| format!("{field_name} is invalid: {e}"))?;
+        if prev_scheme == Some("https") && parsed.scheme() == "http" {
+            return Err(format!("{field_name} cannot downgrade from https to http"));
+        }
+        if extract_url_origin(&parsed).as_ref() != Some(allowed_origin) {
+            return Err(format!("{field_name} escaped locked BDIX origin"));
+        }
+        if let Some(prefix) = share_prefix {
+            if !parsed.path().starts_with(prefix.as_str()) {
+                return Err(format!("{field_name} escaped locked BDIX share prefix"));
+            }
+        }
+        Ok(trimmed.to_string())
+    } else {
+        let valid = validate_public_http_url(trimmed, field_name)?;
+        if prev_scheme == Some("https") {
+            let parsed = Url::parse(&valid).map_err(|e| format!("{field_name} is invalid: {e}"))?;
+            if parsed.scheme() == "http" {
+                return Err(format!("{field_name} cannot downgrade from https to http"));
+            }
+        }
+        Ok(valid)
+    }
 }
 
 impl StreamProxy {
@@ -136,14 +218,34 @@ impl StreamProxy {
         Ok(*port_ref)
     }
 
+    #[cfg(test)]
     pub async fn register_stream(
         &self,
         stream_url: &str,
         headers: Option<&HashMap<String, String>>,
         convert_srt: bool,
     ) -> Result<String, AppError> {
-        let valid_url = validate_http_url(stream_url, "streamUrl")
-            .map_err(|reason| AppError::InvalidStreamUrl { reason })?;
+        self.register_stream_with_bdix_allowlist(stream_url, headers, convert_srt, &[])
+            .await
+    }
+
+    pub async fn register_stream_with_bdix_allowlist(
+        &self,
+        stream_url: &str,
+        headers: Option<&HashMap<String, String>>,
+        convert_srt: bool,
+        bdix_allowlist: &[(UrlOrigin, Option<String>)],
+    ) -> Result<String, AppError> {
+        let (valid_url, locked_bdix_scope) = match validate_public_http_url(stream_url, "streamUrl") {
+            Ok(public_url) => (public_url, None),
+            Err(public_err) => {
+                if let Some(scope) = match_bdix_allowlist(stream_url, bdix_allowlist) {
+                    (stream_url.trim().to_string(), Some(scope))
+                } else {
+                    return Err(AppError::InvalidStreamUrl { reason: public_err });
+                }
+            }
+        };
 
         let clean_headers = if let Some(h) = headers {
             sanitize_headers(h).map_err(|reason| AppError::InvalidStreamUrl { reason })?
@@ -151,10 +253,11 @@ impl StreamProxy {
             Vec::new()
         };
 
+        let allow_bdix = locked_bdix_scope.is_some();
         let port = self.ensure_running().await?;
         let token = Uuid::new_v4().simple().to_string();
-        let session_client = build_session_client();
-        let relaxed_client = build_relaxed_session_client();
+        let session_client = build_session_client(allow_bdix);
+        let relaxed_client = build_relaxed_session_client(allow_bdix);
         let now = Instant::now();
 
         {
@@ -179,6 +282,7 @@ impl StreamProxy {
                     created_at: now,
                     default_target: valid_url,
                     default_convert_srt: convert_srt,
+                    locked_bdix_scope,
                 },
             );
         }
@@ -430,7 +534,16 @@ async fn handle_connection(
                     .await?;
                 return Ok(());
             };
-            let target = sess.default_target.clone();
+            let Ok(target) = validate_session_target(
+                &sess.default_target,
+                "streamUrl",
+                None,
+                sess.locked_bdix_scope.as_ref(),
+            ) else {
+                write_simple_response(&mut writer, 400, "Bad Request", "Invalid or disallowed target URL")
+                    .await?;
+                return Ok(());
+            };
             let srt_flag = sess.default_convert_srt;
             (short_tok.to_string(), sess, target, srt_flag)
         } else {
@@ -474,7 +587,12 @@ async fn handle_connection(
                 return Ok(());
             };
 
-            let Ok(target) = validate_public_http_url(&raw_target, "url") else {
+            let Ok(target) = validate_session_target(
+                &raw_target,
+                "url",
+                None,
+                sess.locked_bdix_scope.as_ref(),
+            ) else {
                 write_simple_response(&mut writer, 400, "Bad Request", "Invalid or disallowed target URL")
                     .await?;
                 return Ok(());
@@ -495,6 +613,7 @@ async fn handle_connection(
         &session.headers,
         range_header.as_deref(),
         DEFAULT_USER_AGENT,
+        session.locked_bdix_scope.as_ref(),
     )
     .await
     {
@@ -507,6 +626,7 @@ async fn handle_connection(
                 &session.headers,
                 range_header.as_deref(),
                 DEFAULT_USER_AGENT,
+                session.locked_bdix_scope.as_ref(),
             )
             .await
             {
@@ -531,6 +651,7 @@ async fn handle_connection(
             &session.headers,
             range_header.as_deref(),
             FALLBACK_PLAYER_USER_AGENT,
+            session.locked_bdix_scope.as_ref(),
         )
         .await
         {
@@ -706,6 +827,7 @@ async fn send_with_redirects(
     headers: &[(String, String)],
     range: Option<&str>,
     fallback_ua: &str,
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
 ) -> Result<(reqwest::Response, Url), String> {
     let mut current_url =
         Url::parse(start_url).map_err(|e| format!("Invalid target URL: {e}"))?;
@@ -758,7 +880,12 @@ async fn send_with_redirects(
                 let resolved = current_url
                     .join(loc_val.trim())
                     .map_err(|e| format!("Invalid redirect Location URL: {e}"))?;
-                validate_public_http_url(resolved.as_str(), "redirect Location")?;
+                validate_session_target(
+                    resolved.as_str(),
+                    "redirect Location",
+                    Some(current_url.scheme()),
+                    locked_bdix_scope,
+                )?;
                 current_url = resolved;
                 continue;
             }
@@ -1031,5 +1158,125 @@ mod tests {
         assert!(!is_tls_or_cert_error(
             "Upstream connection to cdn.example.com failed: dns error: failed to lookup address"
         ));
+    }
+
+    #[tokio::test]
+    async fn proxy_enforces_public_ssrf_and_scopes_bdix_allowlist() {
+        let proxy = StreamProxy::new();
+        // Global register_stream must block loopback, metadata, and RFC1918.
+        assert!(proxy.register_stream("http://127.0.0.1:8080/a.mp4", None, false).await.is_err());
+        assert!(proxy
+            .register_stream("http://169.254.169.254/latest/meta-data/", None, false)
+            .await
+            .is_err());
+        assert!(proxy
+            .register_stream("http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune.mkv", None, false)
+            .await
+            .is_err());
+
+        // Even if someone mistakenly put loopback/metadata into the allowlist, match rejects it.
+        let bad_allow = vec![
+            (("http".to_string(), "127.0.0.1".to_string(), Some(80)), None),
+            (("http".to_string(), "169.254.169.254".to_string(), Some(80)), None),
+        ];
+        assert!(match_bdix_allowlist("http://127.0.0.1/secret", &bad_allow).is_none());
+        assert!(match_bdix_allowlist("http://169.254.169.254/latest", &bad_allow).is_none());
+
+        // Narrowly scoped DhakaFlix entry allows only matching origin + share prefix.
+        let dhaka_origin = ("http".to_string(), "172.16.50.7".to_string(), Some(80));
+        let allow = vec![(dhaka_origin.clone(), Some("/DHAKA-FLIX-7/".to_string()))];
+        let scope = match_bdix_allowlist(
+            "http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune.mkv",
+            &allow,
+        )
+        .expect("configured DhakaFlix URL must match");
+        assert!(proxy
+            .register_stream_with_bdix_allowlist(
+                "http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune.mkv",
+                None,
+                false,
+                &allow
+            )
+            .await
+            .is_ok());
+        assert!(proxy
+            .register_stream_with_bdix_allowlist(
+                "http://172.16.50.7/OTHER/secret.mkv",
+                None,
+                false,
+                &allow
+            )
+            .await
+            .is_err());
+        assert!(proxy
+            .register_stream_with_bdix_allowlist(
+                "http://172.16.50.7/DHAKA-FLIX-7/../secret.mkv",
+                None,
+                false,
+                &allow
+            )
+            .await
+            .is_err());
+        assert!(proxy
+            .register_stream_with_bdix_allowlist(
+                "http://192.168.1.1/admin",
+                None,
+                false,
+                &allow
+            )
+            .await
+            .is_err());
+
+        // Locked BDIX session cannot pivot to another origin, loopback, metadata, or traversal.
+        assert!(validate_session_target(
+            "http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune2.mkv",
+            "redirect Location",
+            Some("http"),
+            Some(&scope),
+        )
+        .is_ok());
+        assert!(validate_session_target(
+            "http://127.0.0.1/secret",
+            "redirect Location",
+            Some("http"),
+            Some(&scope),
+        )
+        .is_err());
+        assert!(validate_session_target(
+            "http://169.254.169.254/latest",
+            "redirect Location",
+            Some("http"),
+            Some(&scope),
+        )
+        .is_err());
+        assert!(validate_session_target(
+            "http://172.16.50.14/DHAKA-FLIX-14/other.mkv",
+            "redirect Location",
+            Some("http"),
+            Some(&scope),
+        )
+        .is_err());
+        assert!(validate_session_target(
+            "http://172.16.50.7/OTHER/file.mkv",
+            "redirect Location",
+            Some("http"),
+            Some(&scope),
+        )
+        .is_err());
+        assert!(validate_session_target(
+            "http://172.16.50.7/DHAKA-FLIX-7/../secret",
+            "redirect Location",
+            Some("http"),
+            Some(&scope),
+        )
+        .is_err());
+        assert!(validate_session_target_inner(
+            "http://cdn.example.com/seg.ts",
+            "redirect Location",
+            Some("https"),
+            None,
+            false,
+        )
+        .is_err());
     }
 }

@@ -80,6 +80,16 @@ impl SecretStore for OsKeyringStore {
     }
 }
 
+/// Fallback file-backed secret store used on platforms without an OS keyring
+/// backend (Android, Linux, iOS).
+///
+/// Security boundary: `secrets.json` is encrypted with AES-256-CBC + HMAC-SHA256
+/// using domain-separated SHA-256 subkeys derived from `.secrets.key` (32 random
+/// bytes from two `Uuid::new_v4()` values). Because `.secrets.key` is stored
+/// unencrypted alongside `secrets.json` inside `app_data_dir()`, this prevents
+/// casual plaintext inspection and detects tampering, **not** compromise by an
+/// attacker who can read `app_data_dir()` (e.g. unencrypted backup, malware, or
+/// root access). Confidentiality relies on OS app-sandbox / `0o600` permissions.
 #[cfg(any(not(any(windows, target_os = "macos")), test))]
 pub struct AppPrivateFileSecretStore {
     path: PathBuf,

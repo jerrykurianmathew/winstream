@@ -469,6 +469,13 @@ impl NativeProviderExt for DhakaFlixProvider {
             "default"
         }
     }
+
+    fn bdix_allowlist(&self) -> Vec<(UrlOrigin, Option<String>)> {
+        self.servers
+            .iter()
+            .map(|(_, share, origin)| (origin.clone(), Some(share.clone())))
+            .collect()
+    }
 }
 
 #[cfg(test)]

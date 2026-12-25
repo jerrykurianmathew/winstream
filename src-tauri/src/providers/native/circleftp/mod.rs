@@ -392,6 +392,10 @@ impl NativeProviderExt for CircleFtpProvider {
             "default"
         }
     }
+
+    fn bdix_allowlist(&self) -> Vec<(UrlOrigin, Option<String>)> {
+        vec![(self.origin.clone(), None)]
+    }
 }
 
 #[cfg(test)]

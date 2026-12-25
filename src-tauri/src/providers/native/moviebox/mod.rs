@@ -259,7 +259,7 @@ pub struct MovieBoxNativeProvider {
 
 impl MovieBoxNativeProvider {
     pub fn new(config: MovieBoxConfig) -> Self {
-        let client = build_no_redirect_http_client(12, 4, None);
+        let client = build_no_redirect_http_client(12, 4, None, config.allow_private_hosts);
         Self {
             client,
             config: RwLock::new(config),
@@ -988,5 +988,153 @@ mod tests {
         ));
         let err = provider.get_streams("99", None).await.expect_err("placeholder only");
         assert_eq!(err, PLACEHOLDER_ONLY_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn existing_moviebox_arc_switches_host_secret_encoding_ua_and_referer_live() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::sync::Mutex;
+
+        type CapturedRequests = Arc<Mutex<Vec<(String, String, String, String)>>>;
+
+        async fn spawn_capture_server(
+            tag: &'static str,
+            captured: CapturedRequests,
+        ) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let mut ua = String::new();
+                    let mut sig = String::new();
+                    for line in req.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("user-agent") {
+                                ua = v.trim().to_string();
+                            } else if k.eq_ignore_ascii_case("x-tr-signature") {
+                                sig = v.trim().to_string();
+                            }
+                        }
+                    }
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((tag.to_string(), first_line.clone(), ua, sig));
+
+                    let body = if first_line.contains("visitor-login") {
+                        r#"{"data":{"token":"hdr.eyJ1c2VySWQiOiJ7dGFnLnRyaW19IiwiZXhwIjo0MTAyNDQ0ODAwfQ.sig"}}"#
+                            .replace("{tag.trim}", tag)
+                    } else if first_line.contains("play-info/v2") {
+                        format!(
+                            r#"{{"data":{{"streams":[{{"id":"s1","url":"https://cdn.example.com/{tag}.mp4","resolutions":"1080"}}]}}}}"#
+                        )
+                    } else if first_line.contains("resource/v2") || first_line.contains("get-ext-captions") {
+                        r#"{"data":{"list":[],"extCaptions":[]}}"#.to_string()
+                    } else {
+                        format!(
+                            r#"{{"data":{{"results":[{{"subjects":[{{"subjectId":"1","title":"Movie {tag}","subjectType":1}}]}}]}}}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            addr
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let addr_a = spawn_capture_server("A", captured.clone()).await;
+        let addr_b = spawn_capture_server("B", captured.clone()).await;
+
+        let provider = Arc::new(MovieBoxNativeProvider::new(MovieBoxConfig {
+            hosts: vec![format!("http://{addr_a}")],
+            signing_secret: Some(b"alpha-secret".to_vec()),
+            secret_encoding: "utf8".to_string(),
+            user_agent: "AgentA/1.0".to_string(),
+            stream_referer: "https://ref-a.example/".to_string(),
+            source: "ui",
+            secret_source: "secretStore",
+            config_error: None,
+            allow_private_hosts: true,
+        }));
+        let media_arc: Arc<dyn MediaProvider> = provider.clone();
+
+        let streams_a = media_arc.get_streams("1", None).await.expect("streams A");
+        assert_eq!(streams_a[0].referer.as_deref(), Some("https://ref-a.example/"));
+        assert_eq!(streams_a[0].user_agent.as_deref(), Some("AgentA/1.0"));
+        assert!(streams_a[0].url.ends_with("/A.mp4"));
+
+        // Update the SAME registered provider instance live to server B with base64-encoded key.
+        let secret_b = decode_signing_key(&STANDARD.encode(b"beta-secret"), Some("base64")).unwrap();
+        provider.update_config(MovieBoxConfig {
+            hosts: vec![format!("http://{addr_b}")],
+            signing_secret: Some(secret_b),
+            secret_encoding: "base64".to_string(),
+            user_agent: "AgentB/2.0".to_string(),
+            stream_referer: "https://ref-b.example/".to_string(),
+            source: "ui",
+            secret_source: "secretStore",
+            config_error: None,
+            allow_private_hosts: true,
+        });
+
+        let streams_b = media_arc.get_streams("1", None).await.expect("streams B");
+        assert_eq!(streams_b[0].referer.as_deref(), Some("https://ref-b.example/"));
+        assert_eq!(streams_b[0].user_agent.as_deref(), Some("AgentB/2.0"));
+        assert!(streams_b[0].url.ends_with("/B.mp4"));
+
+        let log = captured.lock().unwrap().clone();
+        let b_login = log
+            .iter()
+            .find(|(tag, line, _, _)| tag == "B" && line.contains("visitor-login"))
+            .expect("session must be cleared so B receives visitor-login");
+        assert_eq!(b_login.2, "AgentB/2.0");
+        let ts_ms: u64 = b_login.3.split('|').next().unwrap().parse().unwrap();
+        let expected_sig = sign_canonical_v2(
+            b"beta-secret",
+            "POST",
+            Some("application/json"),
+            Some("application/json"),
+            &format!("http://{addr_b}/wefeed-mobile-bff/user-api/visitor-login"),
+            Some("{}"),
+            ts_ms,
+        )
+        .unwrap();
+        let wrong_sig = sign_canonical_v2(
+            b"alpha-secret",
+            "POST",
+            Some("application/json"),
+            Some("application/json"),
+            &format!("http://{addr_b}/wefeed-mobile-bff/user-api/visitor-login"),
+            Some("{}"),
+            ts_ms,
+        )
+        .unwrap();
+        assert_eq!(b_login.3, expected_sig);
+        assert_ne!(b_login.3, wrong_sig);
+
+        // Clearing config immediately disables the existing Arc.
+        provider.update_config(MovieBoxConfig {
+            hosts: Vec::new(),
+            signing_secret: None,
+            secret_encoding: "utf8".to_string(),
+            user_agent: String::new(),
+            stream_referer: String::new(),
+            source: "unconfigured",
+            secret_source: "none",
+            config_error: None,
+            allow_private_hosts: false,
+        });
+        assert!(media_arc.search("dune").await.is_err());
     }
 }

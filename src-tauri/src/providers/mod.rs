@@ -10,7 +10,7 @@ pub use native::moviebox::{
     MovieBoxConfig, MovieBoxConfigStatus, MovieBoxNativeProvider, MovieBoxPersistedSettings,
 };
 pub use native::NativeProviderStatus;
-use native::{builtin_native_providers, NativeProviderEntry};
+use native::{builtin_native_providers, NativeProviderEntry, UrlOrigin};
 use crate::secrets::{SecretStore, MOVIEBOX_SECRET_KEY};
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
@@ -260,6 +260,16 @@ impl ProviderRegistry {
             self.secrets
                 .set_secret(MOVIEBOX_SECRET_KEY, raw_secret)
                 .map_err(|e| format!("Failed to store MovieBox secret: {e:?}"))?;
+        } else if let Ok(Some(existing)) = self.secrets.get_secret(MOVIEBOX_SECRET_KEY) {
+            if !existing.trim().is_empty() {
+                configurable::decode_signing_key(existing.trim(), Some(&encoding)).map_err(
+                    |e| {
+                        format!(
+                            "Existing stored MovieBox signing key is incompatible with '{encoding}' encoding: {e}"
+                        )
+                    },
+                )?;
+            }
         }
 
         let persisted = MovieBoxPersistedSettings {
@@ -437,6 +447,24 @@ impl ProviderRegistry {
             .collect()
     }
 
+    pub fn enabled_bdix_allowlist(&self) -> Vec<(UrlOrigin, Option<String>)> {
+        let enabled_map = self
+            .native_enabled
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for entry in &self.native_providers {
+            let is_enabled = enabled_map
+                .get(entry.id)
+                .copied()
+                .unwrap_or(entry.default_enabled);
+            if is_enabled {
+                out.extend(entry.provider.bdix_allowlist());
+            }
+        }
+        out
+    }
+
     pub fn list_arcs(&self) -> Vec<Arc<dyn MediaProvider>> {
         let mut out = Vec::new();
         if let Ok(guard) = self.providers.read() {
@@ -593,6 +621,69 @@ mod registry_tests {
         reg.clear_moviebox_config().expect("clear config");
         assert!(!reg.get_moviebox_config().has_secret);
         assert_eq!(secrets.get_secret(MOVIEBOX_SECRET_KEY).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn moviebox_live_save_and_clear_updates_existing_registered_arc() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = std::env::temp_dir().join(format!("ws_mb_live_{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
+        reg.set_native_enabled("moviebox", true).expect("enable moviebox");
+
+        reg.save_moviebox_config(
+            vec!["https://a.example.com".to_string()],
+            Some("alpha-key".to_string()),
+            Some("utf8".to_string()),
+            Some("AgentA/1.0".to_string()),
+            Some("https://ref-a.example.com".to_string()),
+        )
+        .expect("save config A");
+
+        let live_arc = reg.get("moviebox").expect("moviebox active");
+        let mb_ptr_before = Arc::as_ptr(&reg.moviebox_provider);
+
+        // Reject incompatible encoding change while keeping existing secret.
+        assert!(reg
+            .save_moviebox_config(
+                vec!["https://a.example.com".to_string()],
+                None,
+                Some("base64".to_string()),
+                None,
+                None,
+            )
+            .is_err());
+
+        // Save config B with base64 secret, new host, new UA, new Referer.
+        let b64_beta = STANDARD.encode(b"beta-key");
+        reg.save_moviebox_config(
+            vec!["https://b.example.com".to_string()],
+            Some(b64_beta),
+            Some("base64".to_string()),
+            Some("AgentB/2.0".to_string()),
+            Some("https://ref-b.example.com".to_string()),
+        )
+        .expect("save config B");
+
+        let live_arc_after = reg.get("moviebox").expect("moviebox still active");
+        assert!(
+            Arc::ptr_eq(&live_arc, &live_arc_after),
+            "registry must update the already-registered MovieBox Arc in place"
+        );
+        assert_eq!(mb_ptr_before, Arc::as_ptr(&reg.moviebox_provider));
+        let snap = reg.moviebox_provider.config_snapshot();
+        assert_eq!(snap.hosts, vec!["https://b.example.com".to_string()]);
+        assert_eq!(snap.signing_secret.as_deref(), Some(b"beta-key".as_slice()));
+        assert_eq!(snap.secret_encoding, "base64");
+        assert_eq!(snap.user_agent, "AgentB/2.0");
+        assert_eq!(snap.stream_referer, "https://ref-b.example.com");
+
+        // Clearing config updates the existing Arc immediately so search fails.
+        reg.clear_moviebox_config().expect("clear moviebox config");
+        assert!(!reg.moviebox_provider.config_snapshot().is_configured());
+        assert!(live_arc.search("dune").await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

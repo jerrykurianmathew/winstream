@@ -728,9 +728,15 @@ pub async fn create_stream_proxy(
     headers: Option<HashMap<String, String>>,
     convert_srt: Option<bool>,
 ) -> Result<String, AppError> {
+    let bdix_allowlist = state.providers.enabled_bdix_allowlist();
     state
         .proxy
-        .register_stream(&url, headers.as_ref(), convert_srt.unwrap_or(false))
+        .register_stream_with_bdix_allowlist(
+            &url,
+            headers.as_ref(),
+            convert_srt.unwrap_or(false),
+            &bdix_allowlist,
+        )
         .await
 }
 

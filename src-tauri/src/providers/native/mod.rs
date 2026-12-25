@@ -35,6 +35,10 @@ pub trait NativeProviderExt: MediaProvider {
     fn supports_ui_config(&self) -> bool {
         false
     }
+
+    fn bdix_allowlist(&self) -> Vec<(UrlOrigin, Option<String>)> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone)]
@@ -140,7 +144,7 @@ fn has_blocked_hostname(lower_host: &str) -> bool {
         || lower_host == "metadata.google.internal"
 }
 
-fn is_disallowed_bdix_ip(ip: IpAddr) -> bool {
+pub fn is_disallowed_bdix_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback()
@@ -286,12 +290,130 @@ pub async fn verify_public_dns_host(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+type LookupAddrsFn = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn default_lookup_addrs(host: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>> {
+    Box::pin(async move {
+        let iter = tokio::net::lookup_host((host.as_str(), 0)).await?;
+        Ok(iter.collect())
+    })
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: Vec<std::net::SocketAddr>,
+    allow_rfc1918_bdix: bool,
+) -> Result<Vec<std::net::SocketAddr>, std::io::Error> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS resolution returned no addresses for '{host}'"),
+        ));
+    }
+    for addr in &addrs {
+        let blocked = if allow_rfc1918_bdix {
+            is_disallowed_bdix_ip(addr.ip())
+        } else {
+            is_disallowed_ssrf_ip(addr.ip())
+        };
+        if blocked {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Blocked host '{host}': DNS resolved to disallowed IP '{}'",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+/// Connect-time DNS resolver for `reqwest` that validates every resolved IP
+/// against SSRF rules immediately before TCP connect, eliminating DNS-rebinding
+/// TOCTOU gaps between a pre-flight lookup and the actual connection.
+pub struct SsrfSafeDnsResolver {
+    allow_rfc1918_bdix: bool,
+    lookup: LookupAddrsFn,
+}
+
+impl SsrfSafeDnsResolver {
+    pub fn public_only() -> Arc<Self> {
+        Arc::new(Self {
+            allow_rfc1918_bdix: false,
+            lookup: Arc::new(default_lookup_addrs),
+        })
+    }
+
+    pub fn bdix_lan() -> Arc<Self> {
+        Arc::new(Self {
+            allow_rfc1918_bdix: true,
+            lookup: Arc::new(default_lookup_addrs),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_lookup(allow_rfc1918_bdix: bool, lookup: LookupAddrsFn) -> Arc<Self> {
+        Arc::new(Self {
+            allow_rfc1918_bdix,
+            lookup,
+        })
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_matches(['[', ']']).trim_end_matches('.').to_string();
+        let allow_bdix = self.allow_rfc1918_bdix;
+        let lookup = self.lookup.clone();
+        Box::pin(async move {
+            if has_blocked_hostname(&host.to_ascii_lowercase()) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked internal/local host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                let addr = std::net::SocketAddr::new(ip, 0);
+                let ok = validate_resolved_addrs(&host, vec![addr], allow_bdix)?;
+                return Ok(Box::new(ok.into_iter()) as reqwest::dns::Addrs);
+            }
+            let raw_addrs = (lookup)(host.clone()).await?;
+            let valid = validate_resolved_addrs(&host, raw_addrs, allow_bdix)?;
+            Ok(Box::new(valid.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 pub fn build_native_http_client(
     timeout_secs: u64,
     connect_timeout_secs: u64,
     user_agent: Option<&str>,
     allow_private_redirects: bool,
     allow_https_downgrade: bool,
+) -> Client {
+    let resolver = (!allow_private_redirects).then(SsrfSafeDnsResolver::public_only);
+    build_native_http_client_inner(
+        timeout_secs,
+        connect_timeout_secs,
+        user_agent,
+        allow_private_redirects,
+        allow_https_downgrade,
+        resolver,
+    )
+}
+
+fn build_native_http_client_inner(
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+    user_agent: Option<&str>,
+    allow_private_redirects: bool,
+    allow_https_downgrade: bool,
+    dns_resolver: Option<Arc<SsrfSafeDnsResolver>>,
 ) -> Client {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
@@ -316,6 +438,9 @@ pub fn build_native_http_client(
             attempt.follow()
         }));
 
+    if let Some(resolver) = dns_resolver {
+        builder = builder.dns_resolver(resolver);
+    }
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -357,6 +482,9 @@ pub fn build_origin_locked_http_client(
             attempt.follow()
         }));
 
+    if !allow_loopback_for_test {
+        builder = builder.dns_resolver(SsrfSafeDnsResolver::bdix_lan());
+    }
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -367,11 +495,15 @@ pub fn build_no_redirect_http_client(
     timeout_secs: u64,
     connect_timeout_secs: u64,
     user_agent: Option<&str>,
+    allow_private_dns: bool,
 ) -> Client {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(connect_timeout_secs))
         .redirect(reqwest::redirect::Policy::none());
+    if !allow_private_dns {
+        builder = builder.dns_resolver(SsrfSafeDnsResolver::public_only());
+    }
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -796,5 +928,94 @@ mod tests {
         assert!(has_path_traversal("http://172.16.50.7/DHAKA-FLIX-7/%252e%252e/secret"));
         assert!(has_path_traversal("/movies/..\\secret.mkv"));
         assert!(!has_path_traversal("http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune.mkv"));
+    }
+
+    #[test]
+    fn public_and_bdix_dns_validators_reject_ssrf_and_mixed_answers() {
+        let sa = |s: &str| std::net::SocketAddr::new(s.parse::<IpAddr>().unwrap(), 80);
+
+        // Public-only rejects private, loopback, metadata, mapped IPv4, and mixed answers
+        assert!(validate_resolved_addrs("a.test", vec![sa("93.184.216.34")], false).is_ok());
+        assert!(validate_resolved_addrs("a.test", vec![sa("127.0.0.1")], false).is_err());
+        assert!(validate_resolved_addrs("a.test", vec![sa("169.254.169.254")], false).is_err());
+        assert!(validate_resolved_addrs("a.test", vec![sa("10.0.0.1")], false).is_err());
+        assert!(validate_resolved_addrs("a.test", vec![sa("::ffff:127.0.0.1")], false).is_err());
+        assert!(
+            validate_resolved_addrs("a.test", vec![sa("93.184.216.34"), sa("127.0.0.1")], false)
+                .is_err()
+        );
+        assert!(validate_resolved_addrs("a.test", Vec::new(), false).is_err());
+
+        // BDIX allows RFC1918 LAN IPs while still blocking loopback, metadata, and mixed answers
+        assert!(validate_resolved_addrs("bdix.test", vec![sa("172.16.50.7")], true).is_ok());
+        assert!(validate_resolved_addrs("bdix.test", vec![sa("127.0.0.1")], true).is_err());
+        assert!(validate_resolved_addrs("bdix.test", vec![sa("169.254.169.254")], true).is_err());
+        assert!(validate_resolved_addrs("bdix.test", vec![sa("::1")], true).is_err());
+        assert!(validate_resolved_addrs("bdix.test", vec![sa("::ffff:127.0.0.1")], true).is_err());
+        assert!(
+            validate_resolved_addrs("bdix.test", vec![sa("172.16.50.7"), sa("169.254.169.254")], true)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_http_client_blocks_dns_rebinding_at_connect_time() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let rebind_to_loopback = Arc::new(AtomicBool::new(false));
+        let lookup_calls = Arc::new(AtomicUsize::new(0));
+        let flip = rebind_to_loopback.clone();
+        let calls_bg = lookup_calls.clone();
+        let port = addr.port();
+        let resolver = SsrfSafeDnsResolver::with_lookup(
+            false,
+            Arc::new(move |_host| {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                let to_loopback = flip.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if to_loopback {
+                        Ok(vec![std::net::SocketAddr::new(
+                            "127.0.0.1".parse().unwrap(),
+                            port,
+                        )])
+                    } else {
+                        Ok(vec![std::net::SocketAddr::new(
+                            "93.184.216.34".parse().unwrap(),
+                            port,
+                        )])
+                    }
+                })
+            }),
+        );
+
+        // First DNS lookup returns a public IP (passes validation).
+        let first_ok = reqwest::dns::Resolve::resolve(
+            resolver.as_ref(),
+            "rebind.example.test".parse().unwrap(),
+        )
+        .await;
+        assert!(first_ok.is_ok());
+
+        // DNS then rebinds to 127.0.0.1:<port> before reqwest opens the TCP socket.
+        rebind_to_loopback.store(true, Ordering::SeqCst);
+        let client = build_native_http_client_inner(5, 2, None, false, false, Some(resolver));
+        let err = client
+            .get(format!("http://rebind.example.test:{port}/secret"))
+            .send()
+            .await
+            .expect_err("dns rebinding to loopback must fail before connect");
+        assert!(err.is_connect() || err.to_string().contains("disallowed IP") || err.to_string().contains("dns"));
+        assert!(lookup_calls.load(Ordering::SeqCst) >= 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "loopback listener must never receive a connection");
     }
 }

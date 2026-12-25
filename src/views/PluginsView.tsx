@@ -664,8 +664,10 @@ export function PluginsView() {
               <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
                 API hosts and signing keys are <strong>not</strong> obtained automatically from
                 MovieBox. Supply values only for an authorized API endpoint you control or have
-                permission to access. Secrets are saved in your OS keychain / encrypted SecretStore
-                and apply immediately without restarting.
+                permission to access. Secrets are saved in OS Credential Manager / Keychain on
+                Windows &amp; macOS (or an app-private encrypted file whose key sits in{" "}
+                <code className="font-mono">app_data_dir</code> on Android/Linux) and apply
+                immediately without restarting.
               </p>
 
               {mbStatus?.configError && (
