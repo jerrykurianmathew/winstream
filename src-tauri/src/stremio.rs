@@ -1,3 +1,4 @@
+use crate::diagnostics;
 use crate::error::AppError;
 use crate::m3u::slugify;
 use crate::models::{
@@ -102,6 +103,21 @@ fn map_stremio_type_to_category(stremio_type: &str) -> MediaCategory {
     }
 }
 
+fn redacted_addon_host(raw_url: &str) -> String {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| "unknown-host".to_string())
+}
+
+fn summarize_reqwest_err(err: reqwest::Error) -> String {
+    if err.is_timeout() {
+        "timeout".to_string()
+    } else {
+        err.without_url().to_string()
+    }
+}
+
 static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 fn build_http_client(_timeout_secs: u64) -> Client {
@@ -111,7 +127,7 @@ fn build_http_client(_timeout_secs: u64) -> Client {
                 .pool_max_idle_per_host(8)
                 .tcp_nodelay(true)
                 .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(25))
                 .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_else(|_| Client::new())
@@ -274,32 +290,68 @@ pub async fn fetch_stremio_addon_with_stats(
                     Ok(resp) => {
                         let status = resp.status();
                         if status.is_success() {
-                            if let Ok(body) = resp.json::<Value>().await {
-                                drop(permit);
-                                return Some((
-                                    target.idx,
-                                    target.c_type,
-                                    target.section_name,
-                                    target.forced_genre,
-                                    body,
-                                ));
-                            }
-                            should_retry = attempt == 0;
-                        } else if status.as_u16() == 429 || status.is_server_error() {
-                            if status.as_u16() == 429 {
-                                if let Some(secs) = resp
-                                    .headers()
-                                    .get("retry-after")
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(|s| s.trim().parse::<u64>().ok())
-                                {
-                                    retry_delay_ms = secs.clamp(1, 4) * 1000;
+                            match resp.json::<Value>().await {
+                                Ok(body) => {
+                                    drop(permit);
+                                    return Some((
+                                        target.idx,
+                                        target.c_type,
+                                        target.section_name,
+                                        target.forced_genre,
+                                        body,
+                                    ));
+                                }
+                                Err(err) => {
+                                    diagnostics::log_warn(
+                                        "stremio",
+                                        format!(
+                                            "catalog {}/{} ({}) JSON decode failed: {}",
+                                            target.c_type,
+                                            target.section_name,
+                                            redacted_addon_host(&target.url),
+                                            summarize_reqwest_err(err)
+                                        ),
+                                    );
+                                    should_retry = attempt == 0;
                                 }
                             }
-                            should_retry = attempt == 0;
+                        } else {
+                            diagnostics::log_warn(
+                                "stremio",
+                                format!(
+                                    "catalog {}/{} ({}) returned HTTP {}",
+                                    target.c_type,
+                                    target.section_name,
+                                    redacted_addon_host(&target.url),
+                                    status.as_u16()
+                                ),
+                            );
+                            if status.as_u16() == 429 || status.is_server_error() {
+                                if status.as_u16() == 429 {
+                                    if let Some(secs) = resp
+                                        .headers()
+                                        .get("retry-after")
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(|s| s.trim().parse::<u64>().ok())
+                                    {
+                                        retry_delay_ms = secs.clamp(1, 4) * 1000;
+                                    }
+                                }
+                                should_retry = attempt == 0;
+                            }
                         }
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        diagnostics::log_warn(
+                            "stremio",
+                            format!(
+                                "catalog {}/{} ({}) request failed: {}",
+                                target.c_type,
+                                target.section_name,
+                                redacted_addon_host(&target.url),
+                                summarize_reqwest_err(err)
+                            ),
+                        );
                         should_retry = attempt == 0;
                     }
                 }
@@ -762,21 +814,50 @@ pub async fn resolve_stremio_meta(
     }
 
     if let Some((cand_type, url)) = primary_url {
-        if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(6)).send().await {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.json::<Value>().await {
-                    if let Some(meta) = body
-                        .get("meta")
-                        .filter(|m| m.as_object().is_some_and(|obj| !obj.is_empty()))
-                    {
-                        let mut resolved = parse_stremio_meta_value(meta);
-                        resolved.resolved_type = Some(cand_type);
-                        if is_meaningful_stremio_meta(meta) {
-                            return Some(resolved);
+        let host = redacted_addon_host(&url);
+        match http.get(&url).timeout(Duration::from_secs(18)).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.json::<Value>().await {
+                        Ok(body) => {
+                            if let Some(meta) = body
+                                .get("meta")
+                                .filter(|m| m.as_object().is_some_and(|obj| !obj.is_empty()))
+                            {
+                                let mut resolved = parse_stremio_meta_value(meta);
+                                resolved.resolved_type = Some(cand_type);
+                                if is_meaningful_stremio_meta(meta) {
+                                    return Some(resolved);
+                                }
+                                fallback_meta = Some(resolved);
+                            }
                         }
-                        fallback_meta = Some(resolved);
+                        Err(err) => {
+                            diagnostics::log_warn(
+                                "stremio",
+                                format!(
+                                    "meta {cand_type} ({host}) JSON decode failed: {}",
+                                    summarize_reqwest_err(err)
+                                ),
+                            );
+                        }
                     }
+                } else {
+                    diagnostics::log_warn(
+                        "stremio",
+                        format!("meta {cand_type} ({host}) returned HTTP {}", status.as_u16()),
+                    );
                 }
+            }
+            Err(err) => {
+                diagnostics::log_warn(
+                    "stremio",
+                    format!(
+                        "meta {cand_type} ({host}) request failed: {}",
+                        summarize_reqwest_err(err)
+                    ),
+                );
             }
         }
     }
@@ -785,16 +866,41 @@ pub async fn resolve_stremio_meta(
     for (cand_type, url) in rest_urls.into_iter().take(6) {
         let client = http.clone();
         join.spawn(async move {
-            let resp = client
-                .get(&url)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
+            let host = redacted_addon_host(&url);
+            let resp = match client.get(&url).timeout(Duration::from_secs(18)).send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    diagnostics::log_warn(
+                        "stremio",
+                        format!(
+                            "meta {cand_type} ({host}) request failed: {}",
+                            summarize_reqwest_err(err)
+                        ),
+                    );
+                    return None;
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                diagnostics::log_warn(
+                    "stremio",
+                    format!("meta {cand_type} ({host}) returned HTTP {}", status.as_u16()),
+                );
                 return None;
             }
-            let body = resp.json::<Value>().await.ok()?;
+            let body = match resp.json::<Value>().await {
+                Ok(b) => b,
+                Err(err) => {
+                    diagnostics::log_warn(
+                        "stremio",
+                        format!(
+                            "meta {cand_type} ({host}) JSON decode failed: {}",
+                            summarize_reqwest_err(err)
+                        ),
+                    );
+                    return None;
+                }
+            };
             let meta = body
                 .get("meta")
                 .filter(|m| m.as_object().is_some_and(|obj| !obj.is_empty()))?;
@@ -932,7 +1038,30 @@ pub async fn resolve_stremio_streams_and_subs(
     stremio_type: &str,
     video_id: &str,
 ) -> (Vec<StreamSource>, usize) {
-    resolve_stremio_streams_and_subs_with_timeout(addons, stremio_type, video_id, 8).await
+    resolve_stremio_streams_and_subs_with_timeout(addons, stremio_type, video_id, 12).await
+}
+
+pub fn any_addon_declares_stream_resource(addons: &[(String, String, String)]) -> bool {
+    addons.iter().any(|(_, _, raw_manifest)| {
+        serde_json::from_str::<Value>(raw_manifest)
+            .ok()
+            .and_then(|manifest| {
+                manifest
+                    .get("resources")
+                    .and_then(Value::as_array)
+                    .map(|resources| {
+                        resources.iter().any(|res| {
+                            res.as_str() == Some("stream")
+                                || res
+                                    .as_object()
+                                    .and_then(|obj| obj.get("name"))
+                                    .and_then(Value::as_str)
+                                    == Some("stream")
+                        })
+                    })
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn any_addon_supports_stream(
@@ -994,7 +1123,7 @@ pub async fn resolve_stremio_streams_with_fallback(
         let addons_owned = addons.to_vec();
         let vid = video_id.to_string();
         join.spawn(async move {
-            resolve_stremio_streams_and_subs_with_timeout(&addons_owned, &alt_type, &vid, 6).await
+            resolve_stremio_streams_and_subs_with_timeout(&addons_owned, &alt_type, &vid, 8).await
         });
     }
 
@@ -1040,17 +1169,61 @@ pub async fn resolve_stremio_streams_and_subs_with_timeout(
                 encode_path_segment(video_id)
             );
             let name = addon_name.clone();
+            let req_type = stremio_type.to_string();
             stream_join.spawn(async move {
-                let resp = client
+                let host = redacted_addon_host(&url);
+                let resp = match client
                     .get(&url)
                     .timeout(Duration::from_secs(stream_timeout_secs))
                     .send()
                     .await
-                    .ok()?;
-                if !resp.status().is_success() {
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        diagnostics::log_warn(
+                            "stremio",
+                            format!(
+                                "stream {req_type} ({name} @ {host}) request failed: {}",
+                                summarize_reqwest_err(err)
+                            ),
+                        );
+                        return None;
+                    }
+                };
+                let status = resp.status();
+                if !status.is_success() {
+                    diagnostics::log_warn(
+                        "stremio",
+                        format!(
+                            "stream {req_type} ({name} @ {host}) returned HTTP {}",
+                            status.as_u16()
+                        ),
+                    );
                     return None;
                 }
-                let body = resp.json::<Value>().await.ok()?;
+                let body = match resp.json::<Value>().await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        diagnostics::log_warn(
+                            "stremio",
+                            format!(
+                                "stream {req_type} ({name} @ {host}) JSON decode failed: {}",
+                                summarize_reqwest_err(err)
+                            ),
+                        );
+                        return None;
+                    }
+                };
+                let count = body
+                    .get("streams")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if count == 0 {
+                    diagnostics::log_info(
+                        "stremio",
+                        format!("stream {req_type} ({name} @ {host}) returned 0 stream(s)"),
+                    );
+                }
                 Some((name, body))
             });
         }
@@ -2333,5 +2506,44 @@ mod tests {
             ),
             QualityBadge::Uhd4k
         );
+    }
+
+    #[test]
+    fn detects_whether_any_stremio_addon_declares_stream_resource() {
+        let catalog_only = vec![(
+            "catalog-addon".to_string(),
+            "https://catalog.example/manifest.json".to_string(),
+            r#"{"id":"pw.ers.netflix-catalog","resources":["catalog"],"types":["movie"]}"#
+                .to_string(),
+        )];
+        assert!(!any_addon_declares_stream_resource(&catalog_only));
+        assert!(!any_addon_declares_stream_resource(&[]));
+
+        let stream_str = vec![(
+            "stream-addon".to_string(),
+            "https://stream.example/manifest.json".to_string(),
+            r#"{"id":"org.example.stream","resources":["catalog","stream"],"types":["movie"]}"#
+                .to_string(),
+        )];
+        assert!(any_addon_declares_stream_resource(&stream_str));
+
+        let stream_obj = vec![(
+            "stream-obj-addon".to_string(),
+            "https://stream2.example/manifest.json".to_string(),
+            r#"{"id":"org.example.stream2","resources":[{"name":"stream","types":["movie"],"idPrefixes":["tt"]}]}"#
+                .to_string(),
+        )];
+        assert!(any_addon_declares_stream_resource(&stream_obj));
+    }
+
+    #[test]
+    fn redacts_addon_paths_and_tokens_when_formatting_log_hosts() {
+        let host = redacted_addon_host(
+            "https://cncverse.dpdns.org/secret-profile-token/stream/other/cnc:abc.json?key=xyz",
+        );
+        assert_eq!(host, "cncverse.dpdns.org");
+        assert!(!host.contains("secret-profile-token"));
+        assert!(!host.contains("xyz"));
+        assert_eq!(redacted_addon_host("not-a-url"), "unknown-host");
     }
 }

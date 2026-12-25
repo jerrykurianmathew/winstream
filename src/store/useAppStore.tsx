@@ -858,6 +858,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
           let epSources = targetEp.sources;
           let skippedP2p = 0;
+          let noStreamAddons = false;
           if (epSources.length === 0) {
             const resolved = await resolveMediaStreams(
               item.pluginId,
@@ -868,6 +869,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             );
             epSources = resolved.sources;
             skippedP2p = resolved.skippedP2pCount;
+            noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
           }
 
           epSources = sortSourcesByAudioPreference(
@@ -881,10 +883,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             openDetail(item.pluginId, item.itemId);
             pushToast(
               "info",
-              "No direct HTTP stream found",
+              noStreamAddons ? "No stream addons installed" : "No direct HTTP stream found",
               skippedP2p > 0
                 ? `${skippedP2p} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
-                : "Select an episode or install a Stremio HTTP stream addon"
+                : noStreamAddons
+                  ? "Install an HTTP/HLS stream addon in Plugins / Repos, or add a provider/extension."
+                  : "Select an episode or install a Stremio HTTP stream addon"
             );
             return;
           }
@@ -924,6 +928,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
         let resolvedSources = detail.sources;
         let skippedP2p = 0;
+        let noStreamAddons = Boolean(detail.noStreamAddonsInstalled);
 
         if (resolvedSources.length === 0 && !item.streamUrl) {
           const resolved = await resolveMediaStreams(
@@ -935,6 +940,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           );
           resolvedSources = resolved.sources;
           skippedP2p = resolved.skippedP2pCount;
+          noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
         }
 
         resolvedSources = sortSourcesByAudioPreference(
@@ -949,10 +955,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           openDetail(item.pluginId, item.itemId);
           pushToast(
             "info",
-            "No playable HTTP stream found",
+            noStreamAddons ? "No stream addons installed" : "No playable HTTP stream found",
             skippedP2p > 0
               ? `${skippedP2p} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
-              : "Install a Stremio HTTP stream addon to stream this title"
+              : noStreamAddons
+                ? "Install an HTTP/HLS stream addon in Plugins / Repos, or add a provider/extension."
+                : "Install a Stremio HTTP stream addon to stream this title"
           );
           return;
         }

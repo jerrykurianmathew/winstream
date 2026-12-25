@@ -7,6 +7,7 @@ import {
   Film,
   Loader2,
   Play,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -53,6 +54,7 @@ export function MediaDetailDrawer() {
   const {
     detailTarget,
     closeDetail,
+    setActiveView,
     playStreamRequest,
     setLaunchingPlayback,
     playingItemId,
@@ -277,6 +279,7 @@ export function MediaDetailDrawer() {
     let sourcesList = orderedSources;
     let url = src?.url ?? item.streamUrl;
     let skippedP2p = 0;
+    let noStreamAddons = Boolean(detail.noStreamAddonsInstalled);
 
     if (!url) {
       setResolvingPrimary(true);
@@ -294,6 +297,7 @@ export function MediaDetailDrawer() {
           detail.stremioType
         );
         skippedP2p = resolved.skippedP2pCount;
+        noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
         if (resolved.sources.length > 0) {
           sourcesList = sortSourcesByAudioPreference(
             resolved.sources,
@@ -305,7 +309,22 @@ export function MediaDetailDrawer() {
           setSelectedSourceIdx(0);
           setDetail((prev) =>
             prev && prev.item.itemId === item.itemId
-              ? { ...prev, sources: sourcesList }
+              ? {
+                  ...prev,
+                  sources: sourcesList,
+                  skippedP2pCount: 0,
+                  noStreamAddonsInstalled: false,
+                }
+              : prev
+          );
+        } else {
+          setDetail((prev) =>
+            prev && prev.item.itemId === item.itemId
+              ? {
+                  ...prev,
+                  skippedP2pCount: skippedP2p,
+                  noStreamAddonsInstalled: noStreamAddons,
+                }
               : prev
           );
         }
@@ -322,10 +341,12 @@ export function MediaDetailDrawer() {
       setLaunchingPlayback(null);
       pushToast(
         "info",
-        "No HTTP stream source found",
+        noStreamAddons ? "No stream addons installed" : "No HTTP stream source found",
         skippedP2p > 0
           ? `${skippedP2p} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
-          : "Install a Stremio HTTP stream addon in Plugins / Repos to stream this title."
+          : noStreamAddons
+            ? "Install an HTTP/HLS stream addon in Plugins / Repos, or add a REST provider / JS extension."
+            : "Install a Stremio HTTP stream addon in Plugins / Repos to stream this title."
       );
       return;
     }
@@ -358,6 +379,7 @@ export function MediaDetailDrawer() {
 
     let epSources = ep.sources;
     let skippedP2p = 0;
+    let noStreamAddons = Boolean(detail?.noStreamAddonsInstalled);
     if (epSources.length === 0) {
       setResolvingEpKey(ep.episodeKey);
       setLaunchingPlayback({
@@ -375,6 +397,7 @@ export function MediaDetailDrawer() {
         );
         epSources = resolved.sources;
         skippedP2p = resolved.skippedP2pCount;
+        noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
       } catch (err) {
         setLaunchingPlayback(null);
         pushToast("error", "Failed to resolve episode stream", parseIpcError(err).message);
@@ -394,10 +417,12 @@ export function MediaDetailDrawer() {
       setLaunchingPlayback(null);
       pushToast(
         "info",
-        "No HTTP stream available",
+        noStreamAddons ? "No stream addons installed" : "No HTTP stream available",
         skippedP2p > 0
           ? `${skippedP2p} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
-          : "No installed Stremio stream addon returned an HTTP stream for this episode"
+          : noStreamAddons
+            ? "Install an HTTP/HLS stream addon in Plugins / Repos, or add a REST provider / JS extension."
+            : "No installed Stremio stream addon returned an HTTP stream for this episode"
       );
       return;
     }
@@ -462,17 +487,34 @@ export function MediaDetailDrawer() {
         setSelectedSourceIdx(0);
         setDetail((prev) =>
           prev && prev.item.itemId === item.itemId
-            ? { ...prev, sources: sorted }
+            ? {
+                ...prev,
+                sources: sorted,
+                skippedP2pCount: 0,
+                noStreamAddonsInstalled: false,
+              }
             : prev
         );
         pushToast("success", `Found ${sorted.length} playable source(s)`);
       } else {
+        const noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
+        setDetail((prev) =>
+          prev && prev.item.itemId === item.itemId
+            ? {
+                ...prev,
+                skippedP2pCount: resolved.skippedP2pCount,
+                noStreamAddonsInstalled: noStreamAddons,
+              }
+            : prev
+        );
         pushToast(
           "info",
-          "No playable HTTP/HLS streams found",
+          noStreamAddons ? "No stream addons installed" : "No playable HTTP/HLS streams found",
           resolved.skippedP2pCount > 0
             ? `${resolved.skippedP2pCount} P2P/torrent stream(s) skipped (HTTP/HLS addons required)`
-            : "This title may not have HTTP stream links available yet."
+            : noStreamAddons
+              ? "Install an HTTP/HLS stream addon in Plugins / Repos, or add a REST provider / JS extension."
+              : "This title may not have HTTP stream links available yet."
         );
       }
     } catch (err) {
@@ -590,6 +632,16 @@ export function MediaDetailDrawer() {
       : `Play ${primaryEpisode.episodeKey}`
     : null;
   const showResumeIcon = hasEpisodes ? primaryEpIsResume : Boolean(primaryResumeSecs);
+  const hasKnownStream = Boolean(
+    item?.streamUrl ||
+      (detail?.sources.length ?? 0) > 0 ||
+      detail?.seasons.some((s) => s.episodes.some((ep) => ep.sources.length > 0))
+  );
+  const posterQualityBadge = activeSource?.quality ?? (hasKnownStream ? item?.quality : null);
+  const handleOpenPlugins = () => {
+    closeDetail();
+    setActiveView("plugins");
+  };
   const audioLangs = item ? resolveItemAudioLanguages(item, detail?.sources) : [];
   const audioBannerBadge = formatCompactAudioBadge(audioLangs);
   const heroBackdrop = item?.backdropUrl ?? item?.posterUrl;
@@ -698,9 +750,11 @@ export function MediaDetailDrawer() {
                     )}
                   </div>
                 )}
-                <span className="absolute top-2.5 left-2.5 rounded-md border border-[#3f3f46] bg-[#09090b]/85 px-2 py-0.5 text-[11px] font-semibold text-[#fafafa]">
-                  {item.quality}
-                </span>
+                {posterQualityBadge && (
+                  <span className="absolute top-2.5 left-2.5 rounded-md border border-[#3f3f46] bg-[#09090b]/85 px-2 py-0.5 text-[11px] font-semibold text-[#fafafa]">
+                    {posterQualityBadge}
+                  </span>
+                )}
                 {audioBannerBadge && (
                   <span
                     title={`Audio: ${audioLangs.join(", ")}`}
@@ -966,32 +1020,55 @@ export function MediaDetailDrawer() {
             </div>
           )}
 
-          {/* Multi-Source Selector (Movies / Live) */}
+          {/* Multi-Source Selector / Empty Source Banner */}
           {detail &&
-            !hasEpisodes &&
-            item.category !== "series" &&
-            detail.sources.length === 0 &&
-            !item.streamUrl && (
+            ((!hasEpisodes &&
+              item.category !== "series" &&
+              detail.sources.length === 0 &&
+              !item.streamUrl) ||
+              ((hasEpisodes || item.category === "series") &&
+                detail.noStreamAddonsInstalled &&
+                !hasKnownStream)) && (
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-[13px] font-medium text-[#fafafa]">
-                    No playable HTTP/HLS streams available yet
+                    {(detail.skippedP2pCount ?? 0) > 0
+                      ? "Only P2P/torrent streams returned"
+                      : detail.noStreamAddonsInstalled
+                        ? "No stream addons installed"
+                        : "No playable HTTP/HLS streams available yet"}
                   </p>
                   <p className="text-[12px] leading-relaxed text-[#a1a1aa]">
-                    No playable HTTP/HLS streams were returned by your installed addons for this
-                    title. Catalogs can list upcoming, theatrical-only, or currently unavailable
-                    titles before stream links exist.
+                    {(detail.skippedP2pCount ?? 0) > 0
+                      ? `${detail.skippedP2pCount} P2P/torrent stream(s) were skipped because WinStream requires HTTP/HLS stream addons for playback.`
+                      : detail.noStreamAddonsInstalled
+                        ? "Your installed Stremio addons only provide catalogs. Install an HTTP/HLS stream addon in Plugins / Repos, or configure a REST provider / JS extension, to play this title."
+                        : "No playable HTTP/HLS streams were returned by your installed addons for this title. Catalogs can list upcoming, theatrical-only, or currently unavailable titles before stream links exist."}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={retryingSources}
-                  onClick={() => void handleRetrySources()}
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[#3f3f46] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-indigo-500/50 hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${retryingSources ? "animate-spin" : ""}`} />
-                  <span>{retryingSources ? "Checking..." : "Retry Sources"}</span>
-                </button>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {detail.noStreamAddonsInstalled && (
+                    <button
+                      type="button"
+                      onClick={handleOpenPlugins}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-[#4f46e5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                    >
+                      <Puzzle className="h-3.5 w-3.5" />
+                      <span>Open Plugins / Repos</span>
+                    </button>
+                  )}
+                  {!hasEpisodes && item.category !== "series" && (
+                    <button
+                      type="button"
+                      disabled={retryingSources}
+                      onClick={() => void handleRetrySources()}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[#3f3f46] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-indigo-500/50 hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${retryingSources ? "animate-spin" : ""}`} />
+                      <span>{retryingSources ? "Checking..." : "Retry Sources"}</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

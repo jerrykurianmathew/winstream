@@ -149,6 +149,7 @@ export interface EpisodeDetail {
 export interface ResolvedStreamsResult {
   sources: StreamSource[];
   skippedP2pCount: number;
+  noStreamAddonsInstalled?: boolean;
 }
 
 export interface SeasonDetail {
@@ -163,6 +164,8 @@ export interface MediaDetail {
   seasons: SeasonDetail[];
   simklStatus?: SimklStatus;
   stremioType?: string;
+  skippedP2pCount?: number;
+  noStreamAddonsInstalled?: boolean;
 }
 
 export interface WatchHistoryEntry {

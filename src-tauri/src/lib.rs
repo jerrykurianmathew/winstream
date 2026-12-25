@@ -11,6 +11,7 @@ mod providers;
 mod proxy;
 mod repo;
 mod secrets;
+mod stream_fallback;
 mod stremio;
 mod storage;
 mod sync;

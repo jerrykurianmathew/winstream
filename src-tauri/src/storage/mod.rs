@@ -659,8 +659,7 @@ impl Database {
             }
         }
 
-        let should_prune = prune_missing && (!repo.items.is_empty() || existing_map.is_empty());
-        if should_prune {
+        if prune_missing {
             for old_id in &existing_order {
                 if !seen_ids.contains(old_id) {
                     tx.execute(
@@ -1038,6 +1037,8 @@ impl Database {
             seasons,
             simkl_status,
             stremio_type: None,
+            skipped_p2p_count: 0,
+            no_stream_addons_installed: false,
         })
     }
 

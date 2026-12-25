@@ -237,6 +237,13 @@ impl ProviderRegistry {
             .collect()
     }
 
+    pub fn list_arcs(&self) -> Vec<Arc<dyn MediaProvider>> {
+        let Ok(guard) = self.providers.read() else {
+            return Vec::new();
+        };
+        guard.iter().cloned().collect()
+    }
+
     pub fn get(&self, provider_id: &str) -> Result<Arc<dyn MediaProvider>, String> {
         let guard = self
             .providers

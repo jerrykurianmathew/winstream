@@ -598,3 +598,60 @@ use super::*;
         assert!(rewatch.completed);
         assert_eq!(rewatch.position_secs, 0.0);
     }
+
+    #[test]
+    fn empty_refresh_respects_prune_missing_flag() {
+        let db = Database::open_in_memory().expect("open db");
+        let initial_json = r#"{
+          "repoVersion": 1,
+          "id": "empty-prune-repo",
+          "name": "Empty Prune Repo",
+          "items": [
+            {
+              "id": "stale-1",
+              "title": "Stale Title",
+              "category": "movies",
+              "quality": "HLS",
+              "aspectRatio": "2:3"
+            }
+          ]
+        }"#;
+        let initial_repo: PluginRepository = serde_json::from_str(initial_json).unwrap();
+        db.add_parsed_repository(&initial_repo, "stremio", None, initial_json)
+            .unwrap();
+        assert_eq!(db.query_catalog("", "all", 50, 0).unwrap().items.len(), 1);
+
+        let empty_json = r#"{
+          "repoVersion": 1,
+          "id": "empty-prune-repo",
+          "name": "Empty Prune Repo",
+          "items": []
+        }"#;
+        let empty_repo: PluginRepository = serde_json::from_str(empty_json).unwrap();
+
+        // With prune_missing = false (e.g. transient catalog outage), stale items stay
+        db.refresh_parsed_repository_with_options(
+            "empty-prune-repo",
+            &empty_repo,
+            "stremio",
+            None,
+            empty_json,
+            false,
+        )
+        .unwrap();
+        assert_eq!(db.query_catalog("", "all", 50, 0).unwrap().items.len(), 1);
+
+        // With prune_missing = true (e.g. manifest declares 0 catalogs), stale items clear
+        let refreshed = db
+            .refresh_parsed_repository_with_options(
+                "empty-prune-repo",
+                &empty_repo,
+                "stremio",
+                None,
+                empty_json,
+                true,
+            )
+            .unwrap();
+        assert_eq!(refreshed.item_count, 0);
+        assert!(db.query_catalog("", "all", 50, 0).unwrap().items.is_empty());
+    }

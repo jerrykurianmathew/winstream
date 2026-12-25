@@ -287,6 +287,8 @@ pub struct EpisodeDetail {
 pub struct ResolvedStreamsResult {
     pub sources: Vec<StreamSource>,
     pub skipped_p2p_count: usize,
+    #[serde(default)]
+    pub no_stream_addons_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,6 +307,10 @@ pub struct MediaDetail {
     pub seasons: Vec<SeasonDetail>,
     pub simkl_status: Option<SimklStatus>,
     pub stremio_type: Option<String>,
+    #[serde(default)]
+    pub skipped_p2p_count: usize,
+    #[serde(default)]
+    pub no_stream_addons_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

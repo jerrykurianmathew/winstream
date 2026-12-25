@@ -17,10 +17,11 @@ use crate::providers::{
 use crate::proxy::StreamProxy;
 use crate::repo::{fetch_remote_repo_json, validate_http_url};
 use crate::secrets::SecretStore;
+use crate::stream_fallback::fallback_resolve_streams;
 use crate::stremio::{
-    enrich_item_language_from_metadata, extract_audio_languages_from_source_label,
-    extract_audio_languages_from_title_or_label, fetch_stremio_addon,
-    fetch_stremio_addon_with_stats, is_cloudstream_repo, is_stremio_manifest,
+    any_addon_declares_stream_resource, enrich_item_language_from_metadata,
+    extract_audio_languages_from_source_label, extract_audio_languages_from_title_or_label,
+    fetch_stremio_addon, fetch_stremio_addon_with_stats, is_cloudstream_repo, is_stremio_manifest,
     map_category_to_stremio_type, normalize_stremio_url, resolve_stremio_meta,
     resolve_stremio_streams_and_subs_with_timeout, resolve_stremio_streams_with_fallback,
 };
@@ -190,6 +191,7 @@ pub async fn get_media_detail(
     let mut detail = state.db.get_media_detail(&plugin_id, &item_id)?;
     let source_type = state.db.get_repo_source_type(&plugin_id)?;
     let stremio_addons = state.db.list_enabled_stremio_manifests()?;
+    let has_stream_addon = any_addon_declares_stream_resource(&stremio_addons);
     let mut discovered_audio = extract_audio_languages_from_title_or_label(&detail.item.title);
 
     if source_type.as_deref() == Some("stremio") && !stremio_addons.is_empty() {
@@ -202,11 +204,12 @@ pub async fn get_media_detail(
         let mut effective_type = initial_type.clone();
         let mut single_video_id: Option<String> = None;
 
-        let should_prefetch_streams = detail.seasons.is_empty()
+        let should_prefetch_streams = has_stream_addon
+            && detail.seasons.is_empty()
             && detail.sources.is_empty()
             && !initial_type.eq_ignore_ascii_case("series");
 
-        let fetch_result = tokio::time::timeout(Duration::from_secs(12), async {
+        let fetch_result = tokio::time::timeout(Duration::from_secs(22), async {
             if should_prefetch_streams {
                 let (meta_opt, stream_res) = tokio::join!(
                     resolve_stremio_meta(&stremio_addons, &plugin_id, &initial_type, &item_id),
@@ -214,7 +217,7 @@ pub async fn get_media_detail(
                         &stremio_addons,
                         &initial_type,
                         &item_id,
-                        8
+                        12
                     )
                 );
                 (meta_opt, Some(stream_res))
@@ -228,7 +231,8 @@ pub async fn get_media_detail(
         .await;
 
         let (meta_opt, prefetched_streams) = fetch_result.unwrap_or((None, None));
-        let mut initial_sources = prefetched_streams.map(|(s, _)| s).unwrap_or_default();
+        let (mut initial_sources, mut skipped_p2p_count) =
+            prefetched_streams.unwrap_or_default();
 
         if let Some(meta) = meta_opt {
             effective_type = meta
@@ -281,21 +285,22 @@ pub async fn get_media_detail(
         detail.stremio_type = Some(effective_type.clone());
 
         if detail.seasons.is_empty() && detail.sources.is_empty() {
-            if initial_sources.is_empty() {
+            if has_stream_addon && initial_sources.is_empty() {
                 let target_id = single_video_id.as_deref().unwrap_or(&item_id);
                 let primary_changed =
                     target_id != item_id || !effective_type.eq_ignore_ascii_case(&initial_type);
                 if !should_prefetch_streams || primary_changed {
-                    let (found, _) = resolve_stremio_streams_and_subs_with_timeout(
+                    let (found, found_skipped) = resolve_stremio_streams_and_subs_with_timeout(
                         &stremio_addons,
                         &effective_type,
                         target_id,
-                        6,
+                        10,
                     )
                     .await;
                     initial_sources = found;
+                    skipped_p2p_count = found_skipped;
                 }
-                if initial_sources.is_empty() {
+                if initial_sources.is_empty() && skipped_p2p_count == 0 {
                     if let Some(tt_id) = detail
                         .item
                         .external_ids
@@ -304,20 +309,52 @@ pub async fn get_media_detail(
                         .map(str::trim)
                         .filter(|s| s.starts_with("tt") && *s != target_id && *s != item_id)
                     {
-                        let (imdb_sources, _) = resolve_stremio_streams_and_subs_with_timeout(
-                            &stremio_addons,
-                            &effective_type,
-                            tt_id,
-                            6,
-                        )
-                        .await;
+                        let (imdb_sources, imdb_skipped) =
+                            resolve_stremio_streams_and_subs_with_timeout(
+                                &stremio_addons,
+                                &effective_type,
+                                tt_id,
+                                10,
+                            )
+                            .await;
                         initial_sources = imdb_sources;
+                        skipped_p2p_count = imdb_skipped;
                     }
                 }
             }
             detail.sources = initial_sources;
+            detail.skipped_p2p_count = skipped_p2p_count;
         }
     }
+
+    if detail.seasons.is_empty()
+        && detail.sources.is_empty()
+        && detail.skipped_p2p_count == 0
+        && detail.item.stream_url.is_none()
+        && detail.item.category != MediaCategory::Series
+        && detail.item.category != MediaCategory::Live
+    {
+        let fallback_sources = fallback_resolve_streams(
+            &state.providers,
+            &state.extensions,
+            &plugin_id,
+            &detail.item.title,
+            detail.item.year,
+            detail.item.category,
+            None,
+            10,
+        )
+        .await;
+        if !fallback_sources.is_empty() {
+            detail.sources = fallback_sources;
+        }
+    }
+
+    detail.no_stream_addons_installed = source_type.as_deref() == Some("stremio")
+        && detail.sources.is_empty()
+        && detail.skipped_p2p_count == 0
+        && detail.item.stream_url.is_none()
+        && !has_stream_addon;
 
     for src in &detail.sources {
         discovered_audio.extend(extract_audio_languages_from_source_label(&src.label));
@@ -353,16 +390,12 @@ pub async fn resolve_media_streams(
         return Ok(ResolvedStreamsResult {
             sources: detail.sources,
             skipped_p2p_count: 0,
+            no_stream_addons_installed: false,
         });
     }
 
     let addons = state.db.list_enabled_stremio_manifests()?;
-    if addons.is_empty() {
-        return Ok(ResolvedStreamsResult {
-            sources: Vec::new(),
-            skipped_p2p_count: 0,
-        });
-    }
+    let has_stream_addon = any_addon_declares_stream_resource(&addons);
 
     let target_id = stremio_video_id.as_deref().unwrap_or(&item_id);
     let stream_cache_key = (plugin_id.clone(), item_id.clone(), target_id.to_string());
@@ -372,38 +405,76 @@ pub async fn resolve_media_streams(
         }
     }
 
-    let primary_type = stremio_type
-        .as_deref()
-        .or(detail.item.stremio_type.as_deref())
-        .unwrap_or_else(|| map_category_to_stremio_type(category));
-
-    let (mut sources, mut skipped_p2p_count) =
-        resolve_stremio_streams_with_fallback(&addons, primary_type, target_id).await;
-
-    if stremio_video_id.is_none() && sources.is_empty() && skipped_p2p_count == 0 {
-        if let Some(tt_id) = detail
-            .item
-            .external_ids
-            .imdb_id
+    let (mut sources, mut skipped_p2p_count) = if !addons.is_empty() && has_stream_addon {
+        let primary_type = stremio_type
             .as_deref()
-            .map(str::trim)
-            .filter(|s| s.starts_with("tt") && *s != target_id)
-        {
-            let (imdb_sources, imdb_skipped) =
-                resolve_stremio_streams_with_fallback(&addons, primary_type, tt_id).await;
-            sources = imdb_sources;
-            skipped_p2p_count = imdb_skipped;
+            .or(detail.item.stremio_type.as_deref())
+            .unwrap_or_else(|| map_category_to_stremio_type(category));
+
+        let (mut stremio_sources, mut stremio_skipped) =
+            resolve_stremio_streams_with_fallback(&addons, primary_type, target_id).await;
+
+        if stremio_video_id.is_none() && stremio_sources.is_empty() && stremio_skipped == 0 {
+            if let Some(tt_id) = detail
+                .item
+                .external_ids
+                .imdb_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("tt") && *s != target_id)
+            {
+                let (imdb_sources, imdb_skipped) =
+                    resolve_stremio_streams_with_fallback(&addons, primary_type, tt_id).await;
+                stremio_sources = imdb_sources;
+                stremio_skipped = imdb_skipped;
+            }
+        }
+        (stremio_sources, stremio_skipped)
+    } else {
+        (Vec::new(), 0)
+    };
+
+    if sources.is_empty() && skipped_p2p_count == 0 {
+        let fallback_sources = fallback_resolve_streams(
+            &state.providers,
+            &state.extensions,
+            &plugin_id,
+            &detail.item.title,
+            detail.item.year,
+            category,
+            stremio_video_id.as_deref(),
+            12,
+        )
+        .await;
+        if !fallback_sources.is_empty() {
+            sources = fallback_sources;
+            skipped_p2p_count = 0;
         }
     }
+
+    let no_stream_addons_installed =
+        sources.is_empty() && skipped_p2p_count == 0 && !has_stream_addon;
 
     let result = ResolvedStreamsResult {
         sources,
         skipped_p2p_count,
+        no_stream_addons_installed,
     };
     if !result.sources.is_empty() {
         state.stream_cache.insert(stream_cache_key, result.clone());
     }
     Ok(result)
+}
+
+pub(crate) fn should_prune_stremio_items(
+    total_targets: usize,
+    succeeded_targets: usize,
+    item_count: usize,
+) -> bool {
+    if total_targets == 0 {
+        return true;
+    }
+    succeeded_targets == total_targets && item_count > 0
 }
 
 async fn parse_ingested_source(
@@ -433,9 +504,11 @@ async fn parse_ingested_source(
         };
         if track_completeness {
             let outcome = fetch_stremio_addon_with_stats(url, raw_text).await?;
-            let prune_missing = outcome.total_targets > 0
-                && outcome.succeeded_targets == outcome.total_targets
-                && !outcome.repo.items.is_empty();
+            let prune_missing = should_prune_stremio_items(
+                outcome.total_targets,
+                outcome.succeeded_targets,
+                outcome.repo.items.len(),
+            );
             return Ok((
                 outcome.repo,
                 "stremio".to_string(),
@@ -1362,5 +1435,17 @@ mod tests {
         assert_eq!(cache.get(&"x".to_string()), Some(99));
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(cache.get(&"x".to_string()), None);
+    }
+
+    #[test]
+    fn stremio_prune_policy_clears_when_manifest_has_zero_catalogs() {
+        // Manifest explicitly lists 0 catalogs (e.g. all sources disabled or stream-only)
+        assert!(should_prune_stremio_items(0, 0, 0));
+        // All declared catalogs succeeded and returned items
+        assert!(should_prune_stremio_items(4, 4, 120));
+        // Partial catalog failure keeps cached items
+        assert!(!should_prune_stremio_items(4, 3, 90));
+        // Declared catalogs unexpectedly all returned 0 items — guard against transient outage
+        assert!(!should_prune_stremio_items(4, 4, 0));
     }
 }
