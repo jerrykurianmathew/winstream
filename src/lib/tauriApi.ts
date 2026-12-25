@@ -25,9 +25,27 @@ export interface NativeProviderStatus {
   defaultEnabled: boolean;
   configured: boolean;
   statusNote?: string | null;
+  envVars?: string[];
+  configSource?: string;
+  requiresRestartForEnv?: boolean;
+  supportsUiConfig?: boolean;
   hasHome?: boolean;
   hasMovies?: boolean;
   hasSeries?: boolean;
+}
+
+export interface MovieBoxConfigStatus {
+  configured: boolean;
+  configSource: string;
+  hasSecret: boolean;
+  secretSource: string;
+  hosts: string[];
+  secretEncoding: string;
+  userAgent: string;
+  streamReferer: string;
+  envVars: string[];
+  requiresRestartForEnv: boolean;
+  configError?: string | null;
 }
 
 export type ProviderFeedKind = "home" | "movies" | "series";
@@ -103,6 +121,30 @@ export function toggleNativeProvider(
   enabled: boolean
 ): Promise<NativeProviderStatus[]> {
   return invoke<NativeProviderStatus[]>("toggle_native_provider", { providerId, enabled });
+}
+
+export function getMovieBoxConfig(): Promise<MovieBoxConfigStatus> {
+  return invoke<MovieBoxConfigStatus>("get_moviebox_config");
+}
+
+export function saveMovieBoxConfig(params: {
+  hosts: string[];
+  secret?: string | null;
+  secretEncoding?: string | null;
+  userAgent?: string | null;
+  streamReferer?: string | null;
+}): Promise<NativeProviderStatus[]> {
+  return invoke<NativeProviderStatus[]>("save_moviebox_config", {
+    hosts: params.hosts,
+    secret: params.secret ?? null,
+    secretEncoding: params.secretEncoding ?? null,
+    userAgent: params.userAgent ?? null,
+    streamReferer: params.streamReferer ?? null,
+  });
+}
+
+export function clearMovieBoxConfig(): Promise<NativeProviderStatus[]> {
+  return invoke<NativeProviderStatus[]>("clear_moviebox_config");
 }
 
 export function getProvidersConfigPath(): Promise<string> {

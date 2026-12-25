@@ -1,3 +1,6 @@
+use crate::providers::configurable::{
+    build_canonical_v2_payload, compute_signature_with_key_bytes,
+};
 use crate::providers::native::{
     extract_4digit_year, format_size_label, is_public_https_or_http_url,
 };
@@ -6,15 +9,12 @@ use crate::providers::{
     ProviderStreamSource, ProviderSubtitleTrack,
 };
 use base64::Engine;
-use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
-
-type HmacMd5 = Hmac<Md5>;
 
 const SIGNATURE_BODY_MAX_BYTES: usize = 102_400;
 pub const PLACEHOLDER_ONLY_MESSAGE: &str =
@@ -102,26 +102,9 @@ pub fn generate_x_client_token(timestamp_ms: u64) -> String {
     format!("{ts_str},{}", md5_hex(reversed.as_bytes()))
 }
 
-fn sorted_query_string(url: &str) -> String {
-    let Ok(parsed) = Url::parse(url) else {
-        return String::new();
-    };
-    let mut params: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (k, v) in parsed.query_pairs() {
-        params
-            .entry(k.into_owned())
-            .or_default()
-            .push(v.into_owned());
-    }
-    let mut parts = Vec::new();
-    for (k, vals) in params {
-        for v in vals {
-            parts.push(format!("{k}={v}"));
-        }
-    }
-    parts.join("&")
-}
-
+/// Builds the canonical v2 signing string by delegating directly to
+/// `configurable::build_canonical_v2_payload` so both `json_rest` and native
+/// `moviebox` providers share one exact signing implementation.
 pub fn build_canonical_string(
     method: &str,
     accept: Option<&str>,
@@ -130,38 +113,25 @@ pub fn build_canonical_string(
     body: Option<&str>,
     timestamp_ms: u64,
 ) -> String {
-    let canonical_url = if let Ok(parsed) = Url::parse(url) {
-        let query = sorted_query_string(url);
-        if query.is_empty() {
-            parsed.path().to_string()
-        } else {
-            format!("{}?{query}", parsed.path())
-        }
-    } else {
-        url.to_string()
+    let (path, query) = match Url::parse(url) {
+        Ok(parsed) => (
+            parsed.path().to_string(),
+            parsed.query().unwrap_or("").to_string(),
+        ),
+        Err(_) => match url.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (url.to_string(), String::new()),
+        },
     };
-
-    let (body_hash, body_len) = match body.map(str::as_bytes) {
-        Some(bytes) => {
-            let truncated = if bytes.len() > SIGNATURE_BODY_MAX_BYTES {
-                &bytes[..SIGNATURE_BODY_MAX_BYTES]
-            } else {
-                bytes
-            };
-            (md5_hex(truncated), bytes.len().to_string())
-        }
-        None => (String::new(), String::new()),
-    };
-
-    format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        method.to_ascii_uppercase(),
+    build_canonical_v2_payload(
+        method,
         accept.unwrap_or(""),
         content_type.unwrap_or(""),
-        body_len,
-        timestamp_ms,
-        body_hash,
-        canonical_url
+        body.unwrap_or(""),
+        &timestamp_ms.to_string(),
+        SIGNATURE_BODY_MAX_BYTES,
+        &path,
+        &query,
     )
 }
 
@@ -175,10 +145,7 @@ pub fn sign_canonical_v2(
     timestamp_ms: u64,
 ) -> Result<String, String> {
     let canonical = build_canonical_string(method, accept, content_type, url, body, timestamp_ms);
-    let mut mac = HmacMd5::new_from_slice(secret)
-        .map_err(|e| format!("Invalid MovieBox signing key: {e}"))?;
-    mac.update(canonical.as_bytes());
-    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+    let sig_b64 = compute_signature_with_key_bytes("hmac-md5", "base64", secret, &canonical)?;
     Ok(format!("{timestamp_ms}|2|{sig_b64}"))
 }
 
@@ -836,6 +803,28 @@ mod tests {
         assert_eq!(parts[0], "1700000000000");
         assert_eq!(parts[1], "2");
         assert!(!parts[2].is_empty());
+
+        // Exact parity with configurable::build_canonical_v2_payload (including raw percent-encoded query)
+        let url = "https://api.example.com/search?z=a%20b&a=1";
+        let via_moviebox = build_canonical_string(
+            "POST",
+            Some("application/json"),
+            Some("application/json"),
+            url,
+            Some(r#"{"q":"hi"}"#),
+            1_700_000_000_000,
+        );
+        let via_configurable = build_canonical_v2_payload(
+            "POST",
+            "application/json",
+            "application/json",
+            r#"{"q":"hi"}"#,
+            "1700000000000",
+            SIGNATURE_BODY_MAX_BYTES,
+            "/search",
+            "z=a%20b&a=1",
+        );
+        assert_eq!(via_moviebox, via_configurable);
     }
 
     #[test]

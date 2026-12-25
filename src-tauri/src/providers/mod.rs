@@ -5,8 +5,14 @@ pub mod native;
 use async_trait::async_trait;
 use config::{default_providers_config, validate_providers_config, ProvidersConfigFile};
 use configurable::ConfigurableJsonProvider;
+pub use native::moviebox::{
+    normalize_secret_encoding, validate_moviebox_hosts, validate_moviebox_referer,
+    MovieBoxConfig, MovieBoxConfigStatus, MovieBoxNativeProvider, MovieBoxPersistedSettings,
+};
 pub use native::NativeProviderStatus;
 use native::{builtin_native_providers, NativeProviderEntry};
+use crate::secrets::{SecretStore, MOVIEBOX_SECRET_KEY};
+use serde_json::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -121,13 +127,45 @@ pub trait MediaProvider: Send + Sync {
 pub struct ProviderRegistry {
     config_path: PathBuf,
     native_states_path: PathBuf,
+    secrets: Arc<dyn SecretStore>,
     providers: RwLock<Vec<Arc<dyn MediaProvider>>>,
     native_providers: Vec<NativeProviderEntry>,
+    moviebox_provider: Arc<MovieBoxNativeProvider>,
     native_enabled: RwLock<HashMap<String, bool>>,
+    moviebox_settings: RwLock<Option<MovieBoxPersistedSettings>>,
+}
+
+fn load_native_state_file(path: &Path) -> (HashMap<String, bool>, Option<MovieBoxPersistedSettings>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (HashMap::new(), None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return (HashMap::new(), None);
+    };
+    // Support both new structured format `{ "enabled": {...}, "moviebox": {...} }`
+    // and legacy flat `{ "provider-id": true }` map.
+    if let Some(enabled_obj) = val.get("enabled").and_then(Value::as_object) {
+        let enabled = enabled_obj
+            .iter()
+            .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+            .collect();
+        let mb = val
+            .get("moviebox")
+            .and_then(|m| serde_json::from_value::<MovieBoxPersistedSettings>(m.clone()).ok());
+        (enabled, mb)
+    } else if let Some(obj) = val.as_object() {
+        let enabled = obj
+            .iter()
+            .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+            .collect();
+        (enabled, None)
+    } else {
+        (HashMap::new(), None)
+    }
 }
 
 impl ProviderRegistry {
-    pub fn load_or_init(app_data_dir: &Path) -> Result<Self, String> {
+    pub fn load_or_init(app_data_dir: &Path, secrets: Arc<dyn SecretStore>) -> Result<Self, String> {
         std::fs::create_dir_all(app_data_dir)
             .map_err(|e| format!("Failed to create app data directory: {e}"))?;
         let config_path = app_data_dir.join("providers.json");
@@ -141,11 +179,11 @@ impl ProviderRegistry {
                 .map_err(|e| format!("Failed to write default providers.json: {e}"))?;
         }
 
-        let native_providers = builtin_native_providers();
-        let persisted_states: HashMap<String, bool> = std::fs::read_to_string(&native_states_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<HashMap<String, bool>>(&raw).ok())
-            .unwrap_or_default();
+        let (persisted_states, mb_settings) = load_native_state_file(&native_states_path);
+        let stored_secret = secrets.get_secret(MOVIEBOX_SECRET_KEY).ok().flatten();
+        let mb_cfg = MovieBoxConfig::resolve(mb_settings.as_ref(), stored_secret.as_deref());
+        let moviebox_provider = Arc::new(MovieBoxNativeProvider::new(mb_cfg));
+        let native_providers = builtin_native_providers(moviebox_provider.clone());
 
         let mut initial_enabled = HashMap::new();
         for entry in &native_providers {
@@ -159,12 +197,105 @@ impl ProviderRegistry {
         let registry = Self {
             config_path,
             native_states_path,
+            secrets,
             providers: RwLock::new(Vec::new()),
             native_providers,
+            moviebox_provider,
             native_enabled: RwLock::new(initial_enabled),
+            moviebox_settings: RwLock::new(mb_settings),
         };
         registry.reload()?;
         Ok(registry)
+    }
+
+    fn persist_native_state(&self) -> Result<(), String> {
+        let enabled = self
+            .native_enabled
+            .read()
+            .map_err(|_| "Native provider state lock poisoned".to_string())?
+            .clone();
+        let mb = self
+            .moviebox_settings
+            .read()
+            .map_err(|_| "MovieBox settings lock poisoned".to_string())?
+            .clone();
+        let payload = serde_json::json!({
+            "enabled": enabled,
+            "moviebox": mb,
+        });
+        let pretty = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("Failed to serialize native_providers.json: {e}"))?;
+        let tmp_path = self.native_states_path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, pretty)
+            .map_err(|e| format!("Failed to write temp native_providers.json: {e}"))?;
+        std::fs::rename(&tmp_path, &self.native_states_path)
+            .map_err(|e| format!("Failed to replace native_providers.json: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_moviebox_config(&self) -> MovieBoxConfigStatus {
+        self.moviebox_provider.status_snapshot()
+    }
+
+    pub fn save_moviebox_config(
+        &self,
+        hosts: Vec<String>,
+        secret: Option<String>,
+        secret_encoding: Option<String>,
+        user_agent: Option<String>,
+        stream_referer: Option<String>,
+    ) -> Result<Vec<NativeProviderStatus>, String> {
+        let valid_hosts = validate_moviebox_hosts(&hosts, false)?;
+        let encoding = normalize_secret_encoding(secret_encoding.as_deref())?;
+        let referer = validate_moviebox_referer(stream_referer.as_deref().unwrap_or(""), false)?;
+        let ua = user_agent
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        if let Some(raw_secret) = secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            // Verify key decodes cleanly before persisting to SecretStore.
+            configurable::decode_signing_key(raw_secret, Some(&encoding))
+                .map_err(|e| format!("Invalid MovieBox signing key: {e}"))?;
+            self.secrets
+                .set_secret(MOVIEBOX_SECRET_KEY, raw_secret)
+                .map_err(|e| format!("Failed to store MovieBox secret: {e:?}"))?;
+        }
+
+        let persisted = MovieBoxPersistedSettings {
+            hosts: valid_hosts,
+            secret_encoding: encoding,
+            user_agent: ua,
+            stream_referer: referer,
+        };
+        {
+            let mut guard = self
+                .moviebox_settings
+                .write()
+                .map_err(|_| "MovieBox settings lock poisoned".to_string())?;
+            *guard = Some(persisted.clone());
+        }
+        self.persist_native_state()?;
+
+        let stored_secret = self.secrets.get_secret(MOVIEBOX_SECRET_KEY).ok().flatten();
+        let resolved = MovieBoxConfig::resolve(Some(&persisted), stored_secret.as_deref());
+        self.moviebox_provider.update_config(resolved);
+        Ok(self.list_native_status())
+    }
+
+    pub fn clear_moviebox_config(&self) -> Result<Vec<NativeProviderStatus>, String> {
+        let _ = self.secrets.delete_secret(MOVIEBOX_SECRET_KEY);
+        {
+            let mut guard = self
+                .moviebox_settings
+                .write()
+                .map_err(|_| "MovieBox settings lock poisoned".to_string())?;
+            *guard = None;
+        }
+        self.persist_native_state()?;
+        let resolved = MovieBoxConfig::resolve(None, None);
+        self.moviebox_provider.update_config(resolved);
+        Ok(self.list_native_status())
     }
 
     pub fn list_native_status(&self) -> Vec<NativeProviderStatus> {
@@ -189,6 +320,15 @@ impl ProviderRegistry {
                     default_enabled: entry.default_enabled,
                     configured: entry.provider.is_configured(),
                     status_note: entry.provider.runtime_note(),
+                    env_vars: entry
+                        .provider
+                        .env_vars()
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                    config_source: entry.provider.config_source().to_string(),
+                    requires_restart_for_env: true,
+                    supports_ui_config: entry.provider.supports_ui_config(),
                     has_home,
                     has_movies,
                     has_series,
@@ -206,21 +346,14 @@ impl ProviderRegistry {
         let Some(entry) = self.native_providers.iter().find(|e| e.id == clean) else {
             return Err(format!("Unknown native provider '{clean}'."));
         };
-        let snapshot = {
+        {
             let mut guard = self
                 .native_enabled
                 .write()
                 .map_err(|_| "Native provider state lock poisoned".to_string())?;
             guard.insert(entry.id.to_string(), enabled);
-            guard.clone()
-        };
-        let pretty = serde_json::to_string_pretty(&snapshot)
-            .map_err(|e| format!("Failed to serialize native_providers.json: {e}"))?;
-        let tmp_path = self.native_states_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, pretty)
-            .map_err(|e| format!("Failed to write temp native_providers.json: {e}"))?;
-        std::fs::rename(&tmp_path, &self.native_states_path)
-            .map_err(|e| format!("Failed to replace native_providers.json: {e}"))?;
+        }
+        self.persist_native_state()?;
         Ok(self.list_native_status())
     }
 
@@ -364,11 +497,13 @@ impl ProviderRegistry {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+    use crate::secrets::InMemorySecretStore;
 
     #[test]
     fn registers_builtin_native_providers_and_persists_toggle_state() {
         let dir = std::env::temp_dir().join(format!("ws_native_reg_{}", uuid::Uuid::new_v4()));
-        let reg = ProviderRegistry::load_or_init(&dir).expect("init registry");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
 
         let statuses = reg.list_native_status();
         let ids: Vec<&str> = statuses.iter().map(|s| s.id.as_str()).collect();
@@ -383,12 +518,13 @@ mod registry_tests {
         assert!(active_ids.contains(&"fourkhdhub".to_string()));
         assert!(active_ids.contains(&"dramachi".to_string()));
         assert!(!active_ids.contains(&"bdix-circleftp".to_string()));
+        assert!(!active_ids.contains(&"moviebox".to_string()));
 
         // Toggle 4KHDHub off and CircleFTP on, verify reload persists
         reg.set_native_enabled("fourkhdhub", false).unwrap();
         reg.set_native_enabled("bdix-circleftp", true).unwrap();
 
-        let reloaded = ProviderRegistry::load_or_init(&dir).expect("reload registry");
+        let reloaded = ProviderRegistry::load_or_init(&dir, secrets).expect("reload registry");
         let reloaded_ids: Vec<String> = reloaded.list().into_iter().map(|p| p.id).collect();
         assert!(!reloaded_ids.contains(&"fourkhdhub".to_string()));
         assert!(reloaded_ids.contains(&"bdix-circleftp".to_string()));
@@ -398,9 +534,93 @@ mod registry_tests {
     }
 
     #[test]
+    fn moviebox_secret_store_config_never_writes_plaintext_secret_to_disk() {
+        let dir = std::env::temp_dir().join(format!("ws_mb_secret_{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
+
+        assert!(!reg.get_moviebox_config().configured);
+        assert!(reg
+            .save_moviebox_config(
+                vec!["http://127.0.0.1:8080".to_string()],
+                Some("super-secret-value".to_string()),
+                Some("utf8".to_string()),
+                None,
+                None,
+            )
+            .is_err());
+        assert!(reg
+            .save_moviebox_config(
+                vec!["https://api.example.com".to_string()],
+                Some("not!valid!base64".to_string()),
+                Some("base64".to_string()),
+                None,
+                None,
+            )
+            .is_err());
+        assert!(reg
+            .save_moviebox_config(
+                vec!["https://api.example.com".to_string()],
+                Some("super-secret-value".to_string()),
+                Some("hex".to_string()),
+                None,
+                None,
+            )
+            .is_err());
+
+        reg.save_moviebox_config(
+            vec!["https://api.example.com".to_string()],
+            Some("super-secret-value".to_string()),
+            Some("utf8".to_string()),
+            Some("CustomAgent/1.0".to_string()),
+            Some("https://ref.example.com".to_string()),
+        )
+        .expect("save valid moviebox config");
+
+        let status = reg.get_moviebox_config();
+        assert!(status.configured);
+        assert!(status.has_secret);
+        assert_eq!(status.secret_source, "secretStore");
+        assert_eq!(
+            secrets.get_secret(MOVIEBOX_SECRET_KEY).unwrap().as_deref(),
+            Some("super-secret-value")
+        );
+
+        let disk_json = std::fs::read_to_string(dir.join("native_providers.json")).unwrap();
+        assert!(!disk_json.contains("super-secret-value"));
+
+        // Clear restores unconfigured state immediately
+        reg.clear_moviebox_config().expect("clear config");
+        assert!(!reg.get_moviebox_config().has_secret);
+        assert_eq!(secrets.get_secret(MOVIEBOX_SECRET_KEY).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_native_providers_flat_map_loads_cleanly() {
+        let dir = std::env::temp_dir().join(format!("ws_native_legacy_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("native_providers.json"),
+            r#"{"fourkhdhub": false, "bdix-circleftp": true}"#,
+        )
+        .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets).expect("init legacy registry");
+        let statuses = reg.list_native_status();
+        let fkh = statuses.iter().find(|s| s.id == "fourkhdhub").unwrap();
+        let cftp = statuses.iter().find(|s| s.id == "bdix-circleftp").unwrap();
+        assert!(!fkh.enabled);
+        assert!(cftp.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unknown_native_provider_toggle_returns_error() {
         let dir = std::env::temp_dir().join(format!("ws_native_unknown_{}", uuid::Uuid::new_v4()));
-        let reg = ProviderRegistry::load_or_init(&dir).expect("init registry");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets).expect("init registry");
         assert!(reg.set_native_enabled("does-not-exist", true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

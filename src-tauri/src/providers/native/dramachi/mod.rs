@@ -3,8 +3,8 @@ pub mod models;
 use crate::diagnostics;
 use crate::providers::native::{
     absolutize_url, build_native_http_client, encode_query_value, extract_4digit_year,
-    is_public_https_or_http_url, parse_episode_key_pair, parse_resolution, parse_size_bytes,
-    format_size_label, read_capped_bytes, NativeProviderExt,
+    format_size_label, is_public_https_or_http_url, parse_episode_key_pair, parse_resolution,
+    parse_size_bytes, read_capped_bytes, verify_public_dns_host, NativeProviderExt,
 };
 use crate::providers::{
     MediaProvider, ProviderDubVariant, ProviderEpisode, ProviderMediaDetails, ProviderMediaItem,
@@ -39,20 +39,33 @@ impl DramachiProvider {
     pub fn from_env() -> Self {
         let base = std::env::var("WINSTREAM_DRAMACHI_URL")
             .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-        Self::with_base_url(base, false)
+        Self::with_base_url(base, false).unwrap_or_else(|_| {
+            Self::with_base_url(DEFAULT_BASE_URL, false).expect("valid default URL")
+        })
     }
 
-    pub fn with_base_url(base_url: impl Into<String>, allow_private: bool) -> Self {
-        Self {
+    pub fn with_base_url(base_url: impl Into<String>, allow_private: bool) -> Result<Self, String> {
+        let raw = base_url.into();
+        let trimmed = raw.trim().to_string();
+        if !is_public_https_or_http_url(&trimmed, !allow_private, allow_private) {
+            return Err(format!("Unsafe or invalid Dramachi base URL '{trimmed}'."));
+        }
+        Ok(Self {
             client: build_native_http_client(15, 5, None, allow_private, allow_private),
-            base_url: base_url.into(),
+            base_url: trimmed,
             title_cache: Arc::new(Mutex::new(None)),
             eplist_cache: Arc::new(Mutex::new(HashMap::new())),
             allow_private,
-        }
+        })
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, String> {
+        if !is_public_https_or_http_url(url, !self.allow_private, self.allow_private) {
+            return Err("Blocked unsafe Dramachi request URL.".to_string());
+        }
+        if !self.allow_private {
+            verify_public_dns_host(url).await?;
+        }
         let resp = self
             .client
             .get(url)
@@ -65,7 +78,10 @@ impl DramachiProvider {
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Dramachi JSON: {e}"))
     }
 
-    async fn fetch_title_details(&self, title_id: &str) -> Result<DramachiTitleDetailsResponse, String> {
+    async fn fetch_title_details(
+        &self,
+        title_id: &str,
+    ) -> Result<DramachiTitleDetailsResponse, String> {
         if let Ok(guard) = self.title_cache.lock() {
             if let Some((cached_id, at, data)) = guard.as_ref() {
                 if cached_id == title_id && at.elapsed() < CACHE_TTL {
@@ -129,21 +145,29 @@ impl DramachiProvider {
             .host_info
             .ok_or_else(|| "Dramachi getFile missing hostInfo".to_string())?
             .host;
+        let clean_host = host.trim().trim_end_matches('/');
+        if !is_valid_cdn_hostname(clean_host) {
+            return Err("Dramachi getFile returned an invalid CDN host.".to_string());
+        }
         let raw_url = data
             .file_info
             .and_then(|mut f| f.drain(..).next())
             .and_then(|fi| fi.url)
             .ok_or_else(|| "Dramachi getFile missing fileInfo.url".to_string())?;
-        let stream_url = format!(
-            "https://{}/cdn/{}",
-            host.trim().trim_end_matches('/'),
-            raw_url.trim_start_matches('/')
-        );
+        let stream_url = format!("https://{clean_host}/cdn/{}", raw_url.trim_start_matches('/'));
         if !is_public_https_or_http_url(&stream_url, !self.allow_private, self.allow_private) {
             return Err("Dramachi getFile returned an unsafe stream host.".to_string());
         }
         Ok(stream_url)
     }
+}
+
+fn is_valid_cdn_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.contains("://")
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '@'))
 }
 
 fn extract_leading_season_number(name: &str) -> Option<u32> {
@@ -287,7 +311,8 @@ impl MediaProvider for DramachiProvider {
             keys.sort_by_key(|k| extract_leading_season_number(k).unwrap_or(u32::MAX));
 
             for season_key in &keys {
-                if let Some(versions) = seasons_map.get(season_key).and_then(|g| g.versions.as_ref()) {
+                if let Some(versions) = seasons_map.get(season_key).and_then(|g| g.versions.as_ref())
+                {
                     for v in versions {
                         let label = if seasons_map.len() > 1 {
                             format!("{season_key}: {}", v.version_name)
@@ -323,6 +348,7 @@ impl MediaProvider for DramachiProvider {
                     let this_base = self.base_url.clone();
                     let tid = title_id.to_string();
                     let permit_sem = sem.clone();
+                    let allow_private = self.allow_private;
                     tasks.spawn(async move {
                         let Ok(_permit) = permit_sem.acquire_owned().await else {
                             return Vec::new();
@@ -332,6 +358,12 @@ impl MediaProvider for DramachiProvider {
                             encode_query_value(&rip),
                             encode_query_value(&tid)
                         );
+                        if !is_public_https_or_http_url(&url, !allow_private, allow_private) {
+                            return Vec::new();
+                        }
+                        if !allow_private && verify_public_dns_host(&url).await.is_err() {
+                            return Vec::new();
+                        }
                         let Ok(resp) = this_client.get(&url).send().await else {
                             return Vec::new();
                         };
@@ -344,8 +376,15 @@ impl MediaProvider for DramachiProvider {
                         };
                         let mut seen_ep = HashSet::new();
                         let mut out = Vec::new();
-                        for (idx, ep) in list.episode_list.unwrap_or_default().into_iter().take(5000).enumerate() {
-                            let ep_num = parse_episode_number(&ep.f_title).unwrap_or((idx + 1) as u32);
+                        for (idx, ep) in list
+                            .episode_list
+                            .unwrap_or_default()
+                            .into_iter()
+                            .take(5000)
+                            .enumerate()
+                        {
+                            let ep_num =
+                                parse_episode_number(&ep.f_title).unwrap_or((idx + 1) as u32);
                             if seen_ep.insert(ep_num) {
                                 out.push(ProviderEpisode {
                                     id: format!("{season_num}:{ep_num}"),
@@ -468,7 +507,10 @@ impl MediaProvider for DramachiProvider {
                     });
                 }
                 Err(err) => {
-                    diagnostics::log_warn("dramachi", format!("getFile failed for fid {}: {err}", ep.fid));
+                    diagnostics::log_warn(
+                        "dramachi",
+                        format!("getFile failed for fid {}: {err}", ep.fid),
+                    );
                 }
             }
         }
@@ -484,12 +526,38 @@ impl NativeProviderExt for DramachiProvider {
     fn runtime_note(&self) -> Option<String> {
         Some("Public JSON API with dub variants.".to_string())
     }
+
+    fn env_vars(&self) -> &'static [&'static str] {
+        &["WINSTREAM_DRAMACHI_URL"]
+    }
+
+    fn config_source(&self) -> &'static str {
+        if std::env::var("WINSTREAM_DRAMACHI_URL").is_ok() {
+            "env"
+        } else {
+            "default"
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn rejects_unsafe_dramachi_base_urls_and_cdn_hosts() {
+        assert!(DramachiProvider::with_base_url("http://api.nodeobjects.com/", false).is_err());
+        assert!(DramachiProvider::with_base_url("https://127.0.0.1/", false).is_err());
+        assert!(DramachiProvider::with_base_url("https://169.254.169.254/", false).is_err());
+        assert!(DramachiProvider::with_base_url("https://user:pass@api.nodeobjects.com/", false).is_err());
+        assert!(DramachiProvider::with_base_url("https://api.nodeobjects.com/", false).is_ok());
+
+        assert!(is_valid_cdn_hostname("cdn.dramachi.example"));
+        assert!(!is_valid_cdn_hostname("evil@127.0.0.1"));
+        assert!(!is_valid_cdn_hostname("cdn.example/../../x"));
+        assert!(!is_valid_cdn_hostname("https://cdn.example"));
+    }
 
     #[test]
     fn parses_dramachi_episode_and_season_labels() {
@@ -501,11 +569,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dramachi_mock_server_search_details_dubs_and_streams() {
+    async fn dramachi_mock_server_multi_season_dubs_and_unsafe_cdn_rejection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -516,9 +584,13 @@ mod tests {
                 let body = if first_line.contains("interface=search") {
                     r#"{"data":[{"id":"d1","title":"Signal","content":"series","year":"2016","thumb":"signal.jpg"}]}"#
                 } else if first_line.contains("interface=title_v2") {
-                    r#"{"album":[{"title":"Signal","content":"series","storyline":"Walkie talkie mystery"}],"seasons":{"Season 01":{"versions":[{"version_name":"Original","rip":"s1_orig"},{"version_name":"English Dub","rip":"s1_eng"}]}}}"#
+                    r#"{"album":[{"title":"Signal","content":"series","storyline":"Walkie talkie mystery"}],"seasons":{"Season 01":{"versions":[{"version_name":"Original","rip":"s1_orig"},{"version_name":"English Dub","rip":"s1_eng"}]},"Season 02":{"versions":[{"version_name":"Original","rip":"s2_orig"}]}}}"#
+                } else if first_line.contains("season=s2_orig") {
+                    r#"{"episode_list":[{"f_title":"Signal S02E01 720p","fid":"f2","disk":"disk1","quality":"720p","size":"500 MB"}]}"#
                 } else if first_line.contains("interface=eplist") {
                     r#"{"episode_list":[{"f_title":"Signal S01E01 1080p","fid":"f1","disk":"disk1","quality":"1080p","size":"900 MB"}]}"#
+                } else if first_line.contains("fid=f2") {
+                    r#"{"hostInfo":{"host":"evil@127.0.0.1"},"fileInfo":[{"url":"bad.mkv"}]}"#
                 } else {
                     r#"{"hostInfo":{"host":"cdn.dramachi.example"},"fileInfo":[{"url":"signal-ep1.mkv"}]}"#
                 };
@@ -531,19 +603,23 @@ mod tests {
             }
         });
 
-        let provider = DramachiProvider::with_base_url(format!("http://{addr}/"), true);
+        let provider = DramachiProvider::with_base_url(format!("http://{addr}/"), true).unwrap();
         let items = provider.search("signal").await.expect("search");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].media_type, "tv");
 
         let details = provider.get_details("d1").await.expect("details");
-        assert_eq!(details.dubs.len(), 2);
-        assert_eq!(details.episodes.len(), 1);
+        assert_eq!(details.dubs.len(), 3);
+        assert_eq!(details.episodes.len(), 2);
         assert_eq!(details.episodes[0].id, "1:1");
+        assert_eq!(details.episodes[1].id, "2:1");
 
         let streams = provider.get_streams("d1::s1_eng", Some("1:1")).await.expect("streams");
         assert_eq!(streams.len(), 1);
         assert_eq!(streams[0].url, "https://cdn.dramachi.example/cdn/signal-ep1.mkv");
         assert!(streams[0].quality.contains("1080p"));
+
+        // Malicious hostInfo.host must be rejected
+        assert!(provider.get_streams("d1::s2_orig", Some("2:1")).await.is_err());
     }
 }

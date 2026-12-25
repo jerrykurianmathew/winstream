@@ -162,3 +162,41 @@ Supported placeholders: `{query}`, `{id}`, `{episode_id}`.
     "header_format": "{timestamp_ms}|2|{signature}"
   }
   ```
+
+---
+
+## Built-in Native Providers
+
+In addition to configurable `json_rest` entries in `providers.json`, WinStream ships five compiled Rust native providers toggled under **Plugins / Repos → Built-in Native Providers** (persisted in `native_providers.json`).
+
+| Provider ID | Default Enabled | Environment Variables | Notes |
+| --- | --- | --- | --- |
+| `moviebox` | No | `WINSTREAM_MOVIEBOX_HOSTS`, `WINSTREAM_MOVIEBOX_SECRET`, `WINSTREAM_MOVIEBOX_SECRET_ENCODING`, `WINSTREAM_MOVIEBOX_USER_AGENT`, `WINSTREAM_MOVIEBOX_REFERER` | Requires user-supplied authorized API hosts and signing key. Can also be configured in-app via **Configure** (stored in `SecretStore`). |
+| `fourkhdhub` | Yes | `WINSTREAM_FOURKHDHUB_URL` (fallback alias: `MOVIEBOX_FOURKHDHUB_URL`) | Optional base URL override (default `https://4khdhub.one/`). Must be a public HTTP(S) URL. |
+| `dramachi` | Yes | `WINSTREAM_DRAMACHI_URL` | Optional base URL override (default `https://api.nodeobjects.com/`). Must be a public HTTP(S) URL. |
+| `bdix-circleftp` | No | `WINSTREAM_CIRCLEFTP_URL` | Optional base URL override (default `http://new.circleftp.net:5000`). Reachable on Bangladesh BDIX ISP networks. |
+| `bdix-dhakaflix` | No | `WINSTREAM_DHAKAFLIX_URL` | Optional override for default BDIX servers (`http://172.16.50.7`, `172.16.50.14`, `172.16.50.12`). |
+
+### Restart Behavior & Precedence
+
+- **Environment variables:** Read when WinStream initializes providers at startup. Changing any `WINSTREAM_*` or `MOVIEBOX_FOURKHDHUB_URL` environment variable **requires restarting WinStream** to take effect.
+- **In-app MovieBox configuration (`Configure`):** Saved immediately into `SecretStore` (OS Credential Manager / Keychain on Windows & macOS, encrypted `secrets.json` elsewhere) plus non-secret settings in `native_providers.json`, then applied live with **no restart required**.
+- **Precedence for MovieBox:** Non-empty values saved via **Configure** / `SecretStore` take precedence over environment variables. Clearing saved MovieBox config falls back to environment variables if set.
+
+### MovieBox Requirements (`WINSTREAM_MOVIEBOX_HOSTS` & `WINSTREAM_MOVIEBOX_SECRET`)
+
+These values are **not** obtained automatically from MovieBox, and WinStream does not embed, extract, or hardcode third-party APK signing material, default secrets, or spoofed headers. You must supply values for an authorized API endpoint you own or have permission to access:
+
+- **`WINSTREAM_MOVIEBOX_HOSTS`** (required): Comma-separated (or newline-separated in the UI) public `http://` or `https://` base URLs without embedded credentials (`user:pass@`), loopback, link-local, or private RFC1918 addresses.
+- **`WINSTREAM_MOVIEBOX_SECRET`** (required): Signing secret used by the shared `canonical_v2` HMAC-MD5 Base64 signing helper (`src-tauri/src/providers/configurable.rs`).
+- **`WINSTREAM_MOVIEBOX_SECRET_ENCODING`** (optional): `utf8` (default) or `base64`.
+- **`WINSTREAM_MOVIEBOX_USER_AGENT`** (optional): Custom `User-Agent` header (defaults to `WinStream/<version>`).
+- **`WINSTREAM_MOVIEBOX_REFERER`** (optional): Public HTTP(S) `Referer` header attached to resolved streams.
+
+If either required value is missing or invalid, MovieBox stays visibly marked as **Needs config** (or **Waiting for config** when toggled on) and is not queried in Search until configured. All outbound MovieBox requests validate public DNS/IP targets and disable HTTP redirects (`Policy::none()`) to prevent Bearer token leakage or signature invalidation.
+
+### BDIX Network Access & SSRF Protections
+
+- **Public providers (`moviebox`, `fourkhdhub`, `dramachi`):** Validate initial configured URLs, resolver URLs, and resolved DNS addresses against loopback, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, multicast, and private RFC1918 ranges. Dramachi also validates `hostInfo.host` before constructing CDN URLs.
+- **BDIX providers (`bdix-circleftp`, `bdix-dhakaflix`):** Intentionally permit RFC1918 LAN addresses required by BDIX ISP servers (`172.16.50.x`, `new.circleftp.net:5000`), while still blocking loopback (`127.0.0.0/8`, `::1`, IPv4-mapped IPv6), link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0`, `::`), multicast/broadcast, `.local`/`.internal`/`localhost`, embedded credentials, and path traversal (`..`, `\`). HTTP redirects are strictly locked to the configured server origin(s), and DhakaFlix `media_id` values must match a configured server origin and share prefix.
+- **Built-in `StreamProxy`:** Remains strictly hardened against private/RFC1918 IPs. DhakaFlix streams on `172.16.50.x` should be played directly or via `mpv` rather than routed through the local HTTP proxy.

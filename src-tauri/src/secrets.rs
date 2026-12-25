@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub const KEYRING_SERVICE: &str = "WinStream";
 pub const SIMKL_TOKEN_KEY: &str = "simkl_oauth";
 pub const SYNC_TOKEN_KEY: &str = "winstream_sync_token";
+pub const MOVIEBOX_SECRET_KEY: &str = "native_moviebox_secret";
 
 pub trait SecretStore: Send + Sync {
     fn get_secret(&self, key: &str) -> Result<Option<String>, AppError>;

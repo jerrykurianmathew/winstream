@@ -11,8 +11,8 @@ use crate::player::embedded::EmbeddedMpvManager;
 use crate::player::stream_dispatch::dispatch_play_stream;
 use crate::player::PlayerBackend;
 use crate::providers::{
-    NativeProviderStatus, PlayStreamResult, ProviderInfo, ProviderMediaDetails, ProviderMediaItem,
-    ProviderRegistry, ProviderStreamSource,
+    MovieBoxConfigStatus, NativeProviderStatus, PlayStreamResult, ProviderInfo,
+    ProviderMediaDetails, ProviderMediaItem, ProviderRegistry, ProviderStreamSource,
 };
 use crate::proxy::StreamProxy;
 use crate::repo::{fetch_remote_repo_json, validate_http_url};
@@ -1038,6 +1038,38 @@ pub fn toggle_native_provider(
 ) -> Result<Vec<NativeProviderStatus>, String> {
     state.stream_cache.clear();
     state.providers.set_native_enabled(&provider_id, enabled)
+}
+
+#[tauri::command]
+pub fn get_moviebox_config(state: State<'_, AppState>) -> MovieBoxConfigStatus {
+    state.providers.get_moviebox_config()
+}
+
+#[tauri::command]
+pub fn save_moviebox_config(
+    state: State<'_, AppState>,
+    hosts: Vec<String>,
+    secret: Option<String>,
+    secret_encoding: Option<String>,
+    user_agent: Option<String>,
+    stream_referer: Option<String>,
+) -> Result<Vec<NativeProviderStatus>, String> {
+    state.stream_cache.clear();
+    state.providers.save_moviebox_config(
+        hosts,
+        secret,
+        secret_encoding,
+        user_agent,
+        stream_referer,
+    )
+}
+
+#[tauri::command]
+pub fn clear_moviebox_config(
+    state: State<'_, AppState>,
+) -> Result<Vec<NativeProviderStatus>, String> {
+    state.stream_cache.clear();
+    state.providers.clear_moviebox_config()
 }
 
 #[tauri::command]

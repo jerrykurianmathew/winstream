@@ -2,8 +2,9 @@ pub mod hubcloud;
 pub mod parser;
 
 use crate::providers::native::{
-    build_native_http_client, format_size_label, parse_episode_key_pair, read_capped_bytes,
-    read_capped_text, NativeProviderExt, DEFAULT_BROWSER_UA,
+    build_native_http_client, format_size_label, is_public_https_or_http_url,
+    parse_episode_key_pair, read_capped_bytes, read_capped_text, verify_public_dns_host,
+    NativeProviderExt, DEFAULT_BROWSER_UA,
 };
 use crate::providers::{
     MediaProvider, ProviderMediaDetails, ProviderMediaItem, ProviderStreamSource,
@@ -39,10 +40,10 @@ impl FourKHdHubProvider {
     }
 
     pub fn with_base_url(base: &str, allow_private: bool) -> Result<Self, String> {
-        let base_url = Url::parse(base).map_err(|e| format!("Invalid 4KHDHub URL '{base}': {e}"))?;
-        if !allow_private && base_url.scheme() != "https" {
-            return Err("4KHDHub base URL must use https://".to_string());
+        if !is_public_https_or_http_url(base, !allow_private, allow_private) {
+            return Err(format!("Unsafe or invalid 4KHDHub base URL '{base}'"));
         }
+        let base_url = Url::parse(base).map_err(|e| format!("Invalid 4KHDHub URL '{base}': {e}"))?;
         let client = build_native_http_client(18, 5, Some(DEFAULT_BROWSER_UA), allow_private, allow_private);
         Ok(Self {
             client,
@@ -64,6 +65,12 @@ impl FourKHdHubProvider {
     }
 
     async fn fetch_text(&self, url: Url) -> Result<String, String> {
+        if !is_public_https_or_http_url(url.as_str(), !self.allow_private, self.allow_private) {
+            return Err("Blocked unsafe 4KHDHub request URL".to_string());
+        }
+        if !self.allow_private {
+            verify_public_dns_host(url.as_str()).await?;
+        }
         let resp = self
             .client
             .get(url)
@@ -94,6 +101,9 @@ impl FourKHdHubProvider {
 
     async fn preflight_mirror(&self, url: &str, referer: &str) -> Result<(String, bool), String> {
         let valid = hubcloud::validate_playback_url(url, self.allow_private)?;
+        if !self.allow_private {
+            verify_public_dns_host(&valid).await?;
+        }
         let resp = tokio::time::timeout(
             Duration::from_millis(3500),
             self.client
@@ -333,7 +343,21 @@ impl MediaProvider for FourKHdHubProvider {
 
 impl NativeProviderExt for FourKHdHubProvider {
     fn runtime_note(&self) -> Option<String> {
-        Some(self.base_url.host_str().unwrap_or("4khdhub").to_string())
+        Some(format!("Host: {}", self.base_url.host_str().unwrap_or("4khdhub")))
+    }
+
+    fn env_vars(&self) -> &'static [&'static str] {
+        &["WINSTREAM_FOURKHDHUB_URL", "MOVIEBOX_FOURKHDHUB_URL"]
+    }
+
+    fn config_source(&self) -> &'static str {
+        if std::env::var("WINSTREAM_FOURKHDHUB_URL").is_ok()
+            || std::env::var("MOVIEBOX_FOURKHDHUB_URL").is_ok()
+        {
+            "env"
+        } else {
+            "default"
+        }
     }
 }
 
@@ -341,6 +365,15 @@ impl NativeProviderExt for FourKHdHubProvider {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn rejects_unsafe_fourkhdhub_base_urls() {
+        assert!(FourKHdHubProvider::with_base_url("http://4khdhub.one/", false).is_err());
+        assert!(FourKHdHubProvider::with_base_url("https://127.0.0.1:8443/", false).is_err());
+        assert!(FourKHdHubProvider::with_base_url("https://169.254.169.254/", false).is_err());
+        assert!(FourKHdHubProvider::with_base_url("https://user:pass@4khdhub.one/", false).is_err());
+        assert!(FourKHdHubProvider::with_base_url("https://4khdhub.one/", false).is_ok());
+    }
 
     #[tokio::test]
     async fn fourkhdhub_mock_server_end_to_end_and_rejects_expired_mirrors() {
@@ -396,5 +429,13 @@ mod tests {
         assert!(streams[0].url.ends_with("/video.mkv"));
         assert!(streams[0].quality.contains("1080p"));
         assert!(streams[0].quality.contains("HEVC"));
+        assert_eq!(
+            streams[0].referer.as_deref(),
+            Some(base.trim_end_matches('/'))
+        );
+        assert_eq!(
+            streams[0].user_agent.as_deref(),
+            Some(DEFAULT_BROWSER_UA)
+        );
     }
 }

@@ -1,5 +1,6 @@
 use crate::providers::native::{
     is_public_https_or_http_url, percent_encode_path_segment, read_capped_text,
+    verify_public_dns_host,
 };
 use base64::Engine;
 use reqwest::Client;
@@ -16,7 +17,23 @@ static SEL_LINKS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn resolve_hubcloud(client: &Client, drive_url: &str) -> Result<Vec<(String, String)>, String> {
-    validate_hubcloud_url(drive_url)?;
+    resolve_hubcloud_with_options(client, drive_url, false).await
+}
+
+pub async fn resolve_hubcloud_with_options(
+    client: &Client,
+    drive_url: &str,
+    allow_private: bool,
+) -> Result<Vec<(String, String)>, String> {
+    if !allow_private {
+        validate_hubcloud_url(drive_url)?;
+        if !is_public_https_or_http_url(drive_url, true, false) {
+            return Err("HubCloud URL rejected by SSRF guard".to_string());
+        }
+        verify_public_dns_host(drive_url).await?;
+    } else if !is_public_https_or_http_url(drive_url, false, true) {
+        return Err("Invalid HubCloud URL".to_string());
+    }
     let resp = client
         .get(drive_url)
         .send()
@@ -29,12 +46,15 @@ pub async fn resolve_hubcloud(client: &Client, drive_url: &str) -> Result<Vec<(S
         let doc = Html::parse_document(&drive_html);
         doc.select(&SEL_DOWNLOAD)
             .filter_map(|node| node.value().attr("href"))
-            .find(|href| href.starts_with("https://"))
+            .find(|href| href.starts_with("https://") || (allow_private && href.starts_with("http://")))
             .map(ToString::to_string)
             .ok_or_else(|| "HubCloud resolver link missing".to_string())?
     };
-    if !is_public_https_or_http_url(&resolver_url, true, false) {
+    if !is_public_https_or_http_url(&resolver_url, !allow_private, allow_private) {
         return Err("HubCloud resolver URL rejected".to_string());
+    }
+    if !allow_private {
+        verify_public_dns_host(&resolver_url).await?;
     }
 
     let resp = client
@@ -58,12 +78,12 @@ pub async fn resolve_hubcloud(client: &Client, drive_url: &str) -> Result<Vec<(S
         };
         let label = node.text().collect::<String>();
         if let Some(unwrapped) = unwrap_watch_online_url(href) {
-            if let Ok(valid) = validate_playback_url(&unwrapped, false) {
+            if let Ok(valid) = validate_playback_url(&unwrapped, allow_private) {
                 candidates.push((score_mirror(&valid, "Watch Online"), valid, "Watch Online".to_string()));
                 continue;
             }
         }
-        if let Ok(url) = validate_playback_url(href, false) {
+        if let Ok(url) = validate_playback_url(href, allow_private) {
             let final_url = pixeldrain_api_url(&url).unwrap_or(url);
             let clean = clean_label(&label);
             candidates.push((score_mirror(&final_url, &clean), final_url, clean));
@@ -84,7 +104,23 @@ pub async fn resolve_hubcloud(client: &Client, drive_url: &str) -> Result<Vec<(S
 }
 
 pub async fn resolve_hubdrive(client: &Client, drive_url: &str) -> Result<Vec<(String, String)>, String> {
-    validate_hubdrive_url(drive_url)?;
+    resolve_hubdrive_with_options(client, drive_url, false).await
+}
+
+pub async fn resolve_hubdrive_with_options(
+    client: &Client,
+    drive_url: &str,
+    allow_private: bool,
+) -> Result<Vec<(String, String)>, String> {
+    if !allow_private {
+        validate_hubdrive_url(drive_url)?;
+        if !is_public_https_or_http_url(drive_url, true, false) {
+            return Err("HubDrive URL rejected by SSRF guard".to_string());
+        }
+        verify_public_dns_host(drive_url).await?;
+    } else if !is_public_https_or_http_url(drive_url, false, true) {
+        return Err("Invalid HubDrive URL".to_string());
+    }
     let resp = client
         .get(drive_url)
         .send()
@@ -95,11 +131,27 @@ pub async fn resolve_hubdrive(client: &Client, drive_url: &str) -> Result<Vec<(S
     let html = read_capped_text(resp, MAX_PAGE_BYTES).await?;
     let hubcloud_url = extract_hubcloud_drive_url(&html)
         .ok_or_else(|| "HubDrive HubCloud mirror missing".to_string())?;
-    resolve_hubcloud(client, &hubcloud_url).await
+    resolve_hubcloud_with_options(client, &hubcloud_url, allow_private).await
 }
 
 pub async fn resolve_greenmotors(client: &Client, page_url: &str) -> Result<Vec<(String, String)>, String> {
-    validate_greenmotors_url(page_url)?;
+    resolve_greenmotors_with_options(client, page_url, false).await
+}
+
+pub async fn resolve_greenmotors_with_options(
+    client: &Client,
+    page_url: &str,
+    allow_private: bool,
+) -> Result<Vec<(String, String)>, String> {
+    if !allow_private {
+        validate_greenmotors_url(page_url)?;
+        if !is_public_https_or_http_url(page_url, true, false) {
+            return Err("GreenMotors URL rejected by SSRF guard".to_string());
+        }
+        verify_public_dns_host(page_url).await?;
+    } else if !is_public_https_or_http_url(page_url, false, true) {
+        return Err("Invalid GreenMotors URL".to_string());
+    }
     let resp = client
         .get(page_url)
         .send()
@@ -111,11 +163,11 @@ pub async fn resolve_greenmotors(client: &Client, page_url: &str) -> Result<Vec<
     let target = unpack_greenmotors_url(&html)
         .ok_or_else(|| "GreenMotors mirror target missing".to_string())?;
     if target.contains("hubcloud.") {
-        resolve_hubcloud(client, &target).await
+        resolve_hubcloud_with_options(client, &target, allow_private).await
     } else if target.contains("hubdrive.") {
-        resolve_hubdrive(client, &target).await
+        resolve_hubdrive_with_options(client, &target, allow_private).await
     } else {
-        validate_playback_url(&target, false).map(|url| vec![(url, "Direct".to_string())])
+        validate_playback_url(&target, allow_private).map(|url| vec![(url, "Direct".to_string())])
     }
 }
 
@@ -406,6 +458,62 @@ mod tests {
         )
         .expect("encodes spaces");
         assert!(spaces.contains("My%20Show/Ep%2001.mkv"));
+    }
+
+    #[tokio::test]
+    async fn resolvers_reject_unsafe_initial_urls_when_private_disallowed() {
+        let client = Client::new();
+        assert!(
+            resolve_hubcloud_with_options(&client, "http://127.0.0.1:8080/drive/abc", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_hubdrive_with_options(&client, "http://169.254.169.254/file/1", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_greenmotors_with_options(&client, "https://user:pass@greenmotors.net/v/1", false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolves_multi_hop_hubcloud_mirror_and_normalizes_pixeldrain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/drive/abc") {
+                    format!(r#"<a id="download" href="http://{addr}/download/step2">Generate</a>"#)
+                } else {
+                    r#"<script>const p = "https://pixeldrain.dev/u/AbC_123";</script><a href="https://r2.cloudflarestorage.com/movie.mkv">FSL Server 10Gbps</a>"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::new();
+        let out = resolve_hubcloud_with_options(&client, &format!("http://{addr}/drive/abc"), true)
+            .await
+            .expect("multi-hop hubcloud");
+        assert_eq!(out.len(), 2);
+        assert!(out[0].0.contains("cloudflarestorage.com"));
+        assert_eq!(out[1].0, "https://pixeldrain.dev/api/file/AbC_123?download");
     }
 
     #[test]

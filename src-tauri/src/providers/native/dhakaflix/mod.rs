@@ -1,9 +1,10 @@
 use crate::diagnostics;
 use crate::providers::native::{
-    build_native_http_client, detect_audio_language, detect_codec, detect_resolution_label,
-    extract_4digit_year, format_size_label, parse_episode_key_pair, parse_resolution,
-    parse_season_episode, percent_decode_lossy, read_capped_bytes, read_capped_text,
-    NativeProviderExt, DEFAULT_BROWSER_UA,
+    build_origin_locked_http_client, detect_audio_language, detect_codec, detect_resolution_label,
+    extract_4digit_year, extract_url_origin, format_size_label, has_path_traversal,
+    is_allowed_bdix_url, parse_episode_key_pair, parse_resolution, parse_season_episode,
+    percent_decode_lossy, read_capped_bytes, read_capped_text, NativeProviderExt, UrlOrigin,
+    DEFAULT_BROWSER_UA,
 };
 use crate::providers::{
     MediaProvider, ProviderMediaDetails, ProviderMediaItem, ProviderStreamSource,
@@ -26,7 +27,8 @@ const DEAD_TTL: Duration = Duration::from_secs(60);
 
 pub struct DhakaFlixProvider {
     client: reqwest::Client,
-    servers: Vec<(String, String)>,
+    servers: Vec<(String, String, UrlOrigin)>,
+    allow_loopback_for_test: bool,
     recent_fails: Arc<RwLock<HashMap<String, Instant>>>,
 }
 
@@ -42,24 +44,80 @@ impl DhakaFlixProvider {
                 .map(|(b, p)| ((*b).to_string(), (*p).to_string()))
                 .collect(),
         };
-        Self::with_servers(servers)
+        Self::with_servers(servers).unwrap_or_else(|_| {
+            Self::with_servers(
+                DEFAULT_SERVERS
+                    .iter()
+                    .map(|(b, p)| ((*b).to_string(), (*p).to_string()))
+                    .collect(),
+            )
+            .expect("valid default BDIX servers")
+        })
     }
 
-    pub fn with_servers(servers: Vec<(String, String)>) -> Self {
-        Self {
-            client: build_native_http_client(5, 2, Some(DEFAULT_BROWSER_UA), true, true),
-            servers,
-            recent_fails: Arc::new(RwLock::new(HashMap::new())),
+    pub fn with_servers(servers: Vec<(String, String)>) -> Result<Self, String> {
+        Self::with_servers_inner(servers, false)
+    }
+
+    fn with_servers_inner(
+        servers: Vec<(String, String)>,
+        allow_loopback_for_test: bool,
+    ) -> Result<Self, String> {
+        let mut validated = Vec::new();
+        let mut origins = Vec::new();
+        for (base, share) in servers {
+            let clean_base = base.trim().trim_end_matches('/').to_string();
+            if !is_allowed_bdix_url(&clean_base, allow_loopback_for_test) {
+                return Err(format!(
+                    "Unsafe or invalid DhakaFlix server URL '{clean_base}'. Loopback, link-local/metadata, and credentialed URLs are blocked."
+                ));
+            }
+            let parsed = Url::parse(&clean_base)
+                .map_err(|e| format!("Invalid DhakaFlix URL '{clean_base}': {e}"))?;
+            let origin = extract_url_origin(&parsed)
+                .ok_or_else(|| format!("Invalid DhakaFlix origin '{clean_base}'"))?;
+            let clean_share = if share.trim_matches('/').is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}/", share.trim_matches('/'))
+            };
+            origins.push(origin.clone());
+            validated.push((clean_base, clean_share, origin));
         }
+        if validated.is_empty() {
+            return Err("DhakaFlix requires at least one configured server.".to_string());
+        }
+        let client = build_origin_locked_http_client(
+            5,
+            2,
+            Some(DEFAULT_BROWSER_UA),
+            origins,
+            allow_loopback_for_test,
+        );
+        Ok(Self {
+            client,
+            servers: validated,
+            allow_loopback_for_test,
+            recent_fails: Arc::new(RwLock::new(HashMap::new())),
+        })
     }
 
     fn healthy_servers(&self) -> Vec<(String, String)> {
         let guard = self.recent_fails.read().unwrap_or_else(|e| e.into_inner());
         self.servers
             .iter()
-            .filter(|(base, _)| guard.get(base).is_none_or(|at| at.elapsed() >= DEAD_TTL))
-            .cloned()
+            .filter(|(base, _, _)| guard.get(base).is_none_or(|at| at.elapsed() >= DEAD_TTL))
+            .map(|(b, p, _)| (b.clone(), p.clone()))
             .collect()
+    }
+
+    fn match_configured_server(&self, raw_base: &str) -> Option<&(String, String, UrlOrigin)> {
+        if !is_allowed_bdix_url(raw_base, self.allow_loopback_for_test) {
+            return None;
+        }
+        let parsed = Url::parse(raw_base).ok()?;
+        let origin = extract_url_origin(&parsed)?;
+        self.servers.iter().find(|(_, _, o)| o == &origin)
     }
 }
 
@@ -89,13 +147,23 @@ fn parse_dhakaflix_id(id: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn join_under_share(base_url: &str, share_prefix: &str, href: &str) -> Option<String> {
-    let base = Url::parse(base_url).ok()?;
-    let joined = base.join(href).ok()?;
-    if joined.host_str() != base.host_str() {
+fn join_under_share(
+    base_url: &str,
+    expected_origin: &UrlOrigin,
+    share_prefix: &str,
+    href: &str,
+    allow_loopback_for_test: bool,
+) -> Option<String> {
+    if has_path_traversal(href) {
         return None;
     }
-    if !joined.path().starts_with(share_prefix) {
+    let base = Url::parse(base_url).ok()?;
+    let joined = base.join(href).ok()?;
+    if !is_allowed_bdix_url(joined.as_str(), allow_loopback_for_test)
+        || has_path_traversal(joined.as_str())
+        || extract_url_origin(&joined).as_ref() != Some(expected_origin)
+        || !joined.path().starts_with(share_prefix)
+    {
         return None;
     }
     Some(joined.to_string())
@@ -154,8 +222,12 @@ impl MediaProvider for DhakaFlixProvider {
             let client = self.client.clone();
             let fails = self.recent_fails.clone();
             let q = trimmed.to_string();
+            let allow_loopback = self.allow_loopback_for_test;
             join.spawn(async move {
                 let url = format!("{base_url}{href}");
+                if !is_allowed_bdix_url(&url, allow_loopback) {
+                    return (Vec::new(), false);
+                }
                 let body = json!({
                     "action": "get",
                     "search": { "href": href, "pattern": q, "ignorecase": true }
@@ -252,12 +324,16 @@ impl MediaProvider for DhakaFlixProvider {
     }
 
     async fn get_details(&self, media_id: &str) -> Result<ProviderMediaDetails, String> {
-        let mut title = "Unknown".to_string();
-        if let Some((_, path)) = parse_dhakaflix_id(media_id) {
-            if let Some(last) = path.split('/').rfind(|p| !p.is_empty()) {
-                title = percent_decode_lossy(last);
-            }
+        let (raw_base, path) =
+            parse_dhakaflix_id(media_id).ok_or_else(|| "Invalid DhakaFlix item id.".to_string())?;
+        if self.match_configured_server(raw_base).is_none() {
+            return Err("DhakaFlix item id does not match a configured BDIX server.".to_string());
         }
+        let title = path
+            .split('/')
+            .rfind(|p| !p.is_empty())
+            .map(percent_decode_lossy)
+            .unwrap_or_else(|| "Unknown".to_string());
         let (clean_title, _) = parse_title_and_year(&title);
         Ok(ProviderMediaDetails {
             id: media_id.to_string(),
@@ -275,16 +351,22 @@ impl MediaProvider for DhakaFlixProvider {
         media_id: &str,
         episode_id: Option<&str>,
     ) -> Result<Vec<ProviderStreamSource>, String> {
-        let Some((base_url, path)) = parse_dhakaflix_id(media_id) else {
+        let Some((raw_base, path)) = parse_dhakaflix_id(media_id) else {
             return Err("Invalid DhakaFlix item id.".to_string());
         };
-        let share_prefix = self
-            .servers
-            .iter()
-            .find(|(b, _)| b == base_url)
-            .map(|(_, h)| h.as_str())
-            .unwrap_or("/");
+        // Reject any media_id whose origin is not in the configured BDIX server allowlist.
+        let Some((base_url, share_prefix, expected_origin)) = self.match_configured_server(raw_base)
+        else {
+            return Err("Blocked DhakaFlix item id: host is not in configured BDIX servers.".to_string());
+        };
+        if has_path_traversal(path) || !path.starts_with(share_prefix.as_str()) {
+            return Err("Blocked DhakaFlix item id: invalid share path.".to_string());
+        }
+
         let api_url = format!("{base_url}{share_prefix}");
+        if !is_allowed_bdix_url(&api_url, self.allow_loopback_for_test) {
+            return Err("Blocked unsafe DhakaFlix API URL.".to_string());
+        }
         let body = json!({
             "action": "get",
             "items": { "href": path, "what": 1 }
@@ -331,7 +413,13 @@ impl MediaProvider for DhakaFlixProvider {
                     continue;
                 }
             }
-            let Some(stream_url) = join_under_share(base_url, share_prefix, href) else {
+            let Some(stream_url) = join_under_share(
+                base_url,
+                expected_origin,
+                share_prefix,
+                href,
+                self.allow_loopback_for_test,
+            ) else {
                 continue;
             };
             let mut parts = Vec::new();
@@ -367,7 +455,19 @@ impl MediaProvider for DhakaFlixProvider {
 
 impl NativeProviderExt for DhakaFlixProvider {
     fn runtime_note(&self) -> Option<String> {
-        Some("Requires Bangladesh BDIX private LAN access (172.16.50.x).".to_string())
+        Some("Requires Bangladesh BDIX LAN (origin-locked, loopback/metadata blocked).".to_string())
+    }
+
+    fn env_vars(&self) -> &'static [&'static str] {
+        &["WINSTREAM_DHAKAFLIX_URL"]
+    }
+
+    fn config_source(&self) -> &'static str {
+        if std::env::var("WINSTREAM_DHAKAFLIX_URL").is_ok() {
+            "env"
+        } else {
+            "default"
+        }
     }
 }
 
@@ -377,14 +477,61 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn parses_dhakaflix_ids_and_share_containment() {
-        let (base, path) =
-            parse_dhakaflix_id("http://172.16.50.7:/DHAKA-FLIX-7/Movies/Dune/").unwrap();
-        assert_eq!(base, "http://172.16.50.7");
-        assert_eq!(path, "/DHAKA-FLIX-7/Movies/Dune/");
-        assert!(join_under_share("http://172.16.50.7", "/DHAKA-FLIX-7/", "/DHAKA-FLIX-7/a.mkv").is_some());
-        assert!(join_under_share("http://172.16.50.7", "/DHAKA-FLIX-7/", "/OTHER/a.mkv").is_none());
-        assert!(join_under_share("http://172.16.50.7", "/DHAKA-FLIX-7/", "http://evil.com/a.mkv").is_none());
+    fn validates_bdix_servers_and_share_containment() {
+        assert!(DhakaFlixProvider::with_servers(vec![("http://127.0.0.1:9200".into(), "/".into())]).is_err());
+        assert!(DhakaFlixProvider::with_servers(vec![("http://169.254.169.254".into(), "/".into())]).is_err());
+        assert!(DhakaFlixProvider::with_servers(vec![("http://172.16.50.7".into(), "/DHAKA-FLIX-7/".into())]).is_ok());
+
+        let origin = extract_url_origin(&Url::parse("http://172.16.50.7").unwrap()).unwrap();
+        assert!(join_under_share("http://172.16.50.7", &origin, "/DHAKA-FLIX-7/", "/DHAKA-FLIX-7/a.mkv", false).is_some());
+        assert!(join_under_share("http://172.16.50.7", &origin, "/DHAKA-FLIX-7/", "/DHAKA-FLIX-7/../secret.mkv", false).is_none());
+        assert!(join_under_share("http://172.16.50.7", &origin, "/DHAKA-FLIX-7/", "/OTHER/a.mkv", false).is_none());
+        assert!(join_under_share("http://172.16.50.7", &origin, "/DHAKA-FLIX-7/", "http://172.16.50.7:8080/DHAKA-FLIX-7/a.mkv", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn dhakaflix_rejects_forged_media_id_targeting_unconfigured_host_or_traversal() {
+        let provider = DhakaFlixProvider::with_servers(vec![(
+            "http://172.16.50.7".to_string(),
+            "/DHAKA-FLIX-7/".to_string(),
+        )])
+        .unwrap();
+        assert!(provider
+            .get_streams("http://127.0.0.1:9200:/_search", None)
+            .await
+            .is_err());
+        assert!(provider
+            .get_streams("http://172.16.50.7:/DHAKA-FLIX-7/../../etc/passwd", None)
+            .await
+            .is_err());
+        assert!(provider
+            .get_streams("http://172.16.50.7:/OTHER-SHARE/movie/", None)
+            .await
+            .is_err());
+        assert!(provider
+            .get_details("http://169.254.169.254:/latest/meta-data/")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn dhakaflix_blocks_redirect_to_localhost_or_other_origin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let provider = DhakaFlixProvider::with_servers_inner(
+            vec![(format!("http://{addr}"), "/".to_string())],
+            true,
+        )
+        .unwrap();
+        assert!(provider.search("inception").await.is_err());
     }
 
     #[tokio::test]
@@ -413,7 +560,11 @@ mod tests {
             }
         });
 
-        let provider = DhakaFlixProvider::with_servers(vec![(format!("http://{addr}"), "/".to_string())]);
+        let provider = DhakaFlixProvider::with_servers_inner(
+            vec![(format!("http://{addr}"), "/".to_string())],
+            true,
+        )
+        .unwrap();
         let items = provider.search("inception").await.expect("search");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Inception");

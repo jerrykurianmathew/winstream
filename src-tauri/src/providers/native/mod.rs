@@ -23,6 +23,18 @@ pub trait NativeProviderExt: MediaProvider {
     fn runtime_note(&self) -> Option<String> {
         None
     }
+
+    fn env_vars(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn config_source(&self) -> &'static str {
+        "default"
+    }
+
+    fn supports_ui_config(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -47,6 +59,14 @@ pub struct NativeProviderStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_note: Option<String>,
     #[serde(default)]
+    pub env_vars: Vec<String>,
+    #[serde(default)]
+    pub config_source: String,
+    #[serde(default)]
+    pub requires_restart_for_env: bool,
+    #[serde(default)]
+    pub supports_ui_config: bool,
+    #[serde(default)]
     pub has_home: bool,
     #[serde(default)]
     pub has_movies: bool,
@@ -54,14 +74,16 @@ pub struct NativeProviderStatus {
     pub has_series: bool,
 }
 
-pub fn builtin_native_providers() -> Vec<NativeProviderEntry> {
+pub fn builtin_native_providers(
+    moviebox_provider: Arc<moviebox::MovieBoxNativeProvider>,
+) -> Vec<NativeProviderEntry> {
     vec![
         NativeProviderEntry {
             id: "moviebox",
             name: "MovieBox",
-            description: "Movie & TV API adapter (requires user-supplied signing credentials).",
+            description: "Movie & TV API adapter (requires user-supplied authorized API hosts and signing key).",
             default_enabled: false,
-            provider: Arc::new(moviebox::MovieBoxNativeProvider::from_env()),
+            provider: moviebox_provider,
         },
         NativeProviderEntry {
             id: "fourkhdhub",
@@ -94,10 +116,63 @@ pub fn builtin_native_providers() -> Vec<NativeProviderEntry> {
     ]
 }
 
+pub type UrlOrigin = (String, String, Option<u16>);
+
+pub fn extract_url_origin(url: &Url) -> Option<UrlOrigin> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, url.port_or_known_default()))
+}
+
+fn has_blocked_hostname(lower_host: &str) -> bool {
+    lower_host.is_empty()
+        || lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+        || lower_host == "metadata.google.internal"
+}
+
+fn is_disallowed_bdix_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_bdix_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn is_public_https_or_http_url(raw: &str, require_https: bool, allow_private: bool) -> bool {
-    let Ok(url) = Url::parse(raw.trim()) else {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
         return false;
     };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     let scheme = url.scheme();
     if require_https && scheme != "https" {
         return false;
@@ -112,19 +187,103 @@ pub fn is_public_https_or_http_url(raw: &str, require_https: bool, allow_private
         return true;
     }
     let lower = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower == "metadata.google.internal"
-    {
+    if has_blocked_hostname(&lower) {
         return false;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
         return !is_disallowed_ssrf_ip(ip);
     }
     true
+}
+
+/// Validates a BDIX provider URL: allows legitimate ISP/RFC1918 LAN addresses
+/// (e.g. `172.16.50.x`, `new.circleftp.net:5000`) while blocking loopback,
+/// link-local / cloud metadata (`169.254.169.254`), unspecified, multicast,
+/// localhost/internal hostnames, and embedded URL credentials.
+pub fn is_allowed_bdix_url(raw: &str, allow_loopback_for_test: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if allow_loopback_for_test {
+        return true;
+    }
+    let lower = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if has_blocked_hostname(&lower) {
+        return false;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return !is_disallowed_bdix_ip(ip);
+    }
+    true
+}
+
+pub fn has_path_traversal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_scheme = if let Some(idx) = trimmed.find("://") {
+        let rest = &trimmed[idx + 3..];
+        match rest.find('/') {
+            Some(slash) => &rest[slash..],
+            None => "",
+        }
+    } else {
+        trimmed
+    };
+    let path_only = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let decoded_once = percent_decode_lossy(path_only);
+    let decoded_twice = percent_decode_lossy(&decoded_once);
+    for candidate in [path_only, decoded_once.as_str(), decoded_twice.as_str()] {
+        if candidate.contains('\\') || candidate.split('/').any(|seg| seg == "..") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a domain name (if not already an IP literal) and verifies that no
+/// resolved address points to loopback, private, link-local, or metadata space.
+pub async fn verify_public_dns_host(raw_url: &str) -> Result<(), String> {
+    let url = Url::parse(raw_url.trim()).map_err(|e| format!("Invalid URL '{raw_url}': {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("URL missing host: '{raw_url}'"))?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_disallowed_ssrf_ip(ip) {
+            Err(format!("Blocked non-public IP '{ip}'"))
+        } else {
+            Ok(())
+        };
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+    for addr in addrs {
+        if is_disallowed_ssrf_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked host '{host}': resolves to non-public IP '{}'",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn build_native_http_client(
@@ -157,6 +316,62 @@ pub fn build_native_http_client(
             attempt.follow()
         }));
 
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
+}
+
+pub fn build_origin_locked_http_client(
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+    user_agent: Option<&str>,
+    allowed_origins: Vec<UrlOrigin>,
+    allow_loopback_for_test: bool,
+) -> Client {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let target = attempt.url();
+            if !is_allowed_bdix_url(target.as_str(), allow_loopback_for_test) {
+                return attempt.stop();
+            }
+            if target.scheme() == "http"
+                && attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|prev| prev.scheme() == "https")
+            {
+                return attempt.stop();
+            }
+            let Some(origin) = extract_url_origin(target) else {
+                return attempt.stop();
+            };
+            if !allowed_origins.contains(&origin) {
+                return attempt.stop();
+            }
+            attempt.follow()
+        }));
+
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
+}
+
+pub fn build_no_redirect_http_client(
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+    user_agent: Option<&str>,
+) -> Client {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -552,11 +767,34 @@ mod tests {
     }
 
     #[test]
-    fn ssrf_guard_blocks_loopback_and_private_ips() {
+    fn ssrf_guard_blocks_loopback_private_userinfo_and_metadata_ips() {
         assert!(!is_public_https_or_http_url("http://127.0.0.1/file.mkv", false, false));
+        assert!(!is_public_https_or_http_url("http://[::1]/file.mkv", false, false));
+        assert!(!is_public_https_or_http_url("http://169.254.169.254/latest/meta-data/", false, false));
+        assert!(!is_public_https_or_http_url("https://metadata.google.internal/", true, false));
+        assert!(!is_public_https_or_http_url("https://user:pass@cdn.example.com/v.mp4", true, false));
         assert!(!is_public_https_or_http_url("https://localhost/file.mkv", true, false));
         assert!(!is_public_https_or_http_url("https://192.168.1.5/file.mkv", true, false));
+        assert!(!is_public_https_or_http_url("file:///etc/passwd", false, false));
         assert!(is_public_https_or_http_url("https://cdn.example.com/file.mkv", true, false));
         assert!(is_public_https_or_http_url("http://127.0.0.1:8080/file.mkv", false, true));
+
+        // BDIX validator permits RFC1918 LAN IPs & ISP hosts, blocks loopback/metadata/userinfo
+        assert!(is_allowed_bdix_url("http://172.16.50.7/DHAKA-FLIX-7/", false));
+        assert!(is_allowed_bdix_url("http://new.circleftp.net:5000/api/posts", false));
+        assert!(!is_allowed_bdix_url("http://127.0.0.1:8080/api", false));
+        assert!(!is_allowed_bdix_url("http://[::1]/api", false));
+        assert!(!is_allowed_bdix_url("http://169.254.169.254/latest/meta-data/", false));
+        assert!(!is_allowed_bdix_url("http://0.0.0.0:5000/", false));
+        assert!(!is_allowed_bdix_url("http://localhost:5000/", false));
+        assert!(!is_allowed_bdix_url("http://user:pass@new.circleftp.net:5000/", false));
+        assert!(!is_allowed_bdix_url("ftp://172.16.50.7/file", false));
+
+        // Path traversal detection (checked before URL dot-segment normalization)
+        assert!(has_path_traversal("http://172.16.50.7/DHAKA-FLIX-7/../../etc/passwd"));
+        assert!(has_path_traversal("http://172.16.50.7/DHAKA-FLIX-7/%2e%2e/secret"));
+        assert!(has_path_traversal("http://172.16.50.7/DHAKA-FLIX-7/%252e%252e/secret"));
+        assert!(has_path_traversal("/movies/..\\secret.mkv"));
+        assert!(!has_path_traversal("http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune.mkv"));
     }
 }

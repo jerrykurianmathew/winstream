@@ -1,17 +1,31 @@
-import { Activity, Code2, FolderGit2, Plus, Puzzle, RefreshCw, Trash2, X } from "lucide-react";
+import {
+  Activity,
+  Code2,
+  FolderGit2,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  Settings2,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { testProviderHealth, type ProviderHealthReport } from "../lib/features";
 import { formatRelativeTime } from "../lib/format";
 import {
+  clearMovieBoxConfig,
+  getMovieBoxConfig,
   getProvidersConfigJson,
   getProvidersConfigPath,
   listNativeProviders,
   listProviders,
   notifyProvidersUpdated,
   reloadProviders,
+  saveMovieBoxConfig,
   saveProvidersConfig,
   toggleNativeProvider,
+  type MovieBoxConfigStatus,
   type NativeProviderStatus,
   type ProviderInfo,
 } from "../lib/tauriApi";
@@ -40,6 +54,16 @@ export function PluginsView() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
   const [healthReports, setHealthReports] = useState<Record<string, ProviderHealthReport>>({});
+  const [mbModalOpen, setMbModalOpen] = useState(false);
+  const [mbStatus, setMbStatus] = useState<MovieBoxConfigStatus | null>(null);
+  const [mbHostsText, setMbHostsText] = useState("");
+  const [mbSecret, setMbSecret] = useState("");
+  const [mbEncoding, setMbEncoding] = useState<"utf8" | "base64">("utf8");
+  const [mbUserAgent, setMbUserAgent] = useState("");
+  const [mbReferer, setMbReferer] = useState("");
+  const [mbError, setMbError] = useState<string | null>(null);
+  const [mbSaving, setMbSaving] = useState(false);
+  const [mbClearing, setMbClearing] = useState(false);
 
   const handleTestProvider = async (providerId: string) => {
     setTestingProviderId(providerId);
@@ -103,6 +127,86 @@ export function PluginsView() {
   useEffect(() => {
     void loadNativeProviders();
   }, [loadNativeProviders]);
+
+  useEffect(() => {
+    if (!mbModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMbModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mbModalOpen]);
+
+  const handleOpenMovieBoxConfig = async () => {
+    setMbError(null);
+    setMbSecret("");
+    try {
+      const status = await getMovieBoxConfig();
+      setMbStatus(status);
+      setMbHostsText(status.hosts.join("\n"));
+      setMbEncoding(status.secretEncoding === "base64" ? "base64" : "utf8");
+      setMbUserAgent(status.userAgent);
+      setMbReferer(status.streamReferer);
+      setMbModalOpen(true);
+    } catch (err: unknown) {
+      pushToast(
+        "error",
+        "Failed to load MovieBox configuration",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  };
+
+  const handleSaveMovieBoxConfig = async () => {
+    setMbSaving(true);
+    setMbError(null);
+    try {
+      const hosts = mbHostsText
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const updated = await saveMovieBoxConfig({
+        hosts,
+        secret: mbSecret.trim().length > 0 ? mbSecret.trim() : null,
+        secretEncoding: mbEncoding,
+        userAgent: mbUserAgent.trim().length > 0 ? mbUserAgent.trim() : null,
+        streamReferer: mbReferer.trim().length > 0 ? mbReferer.trim() : null,
+      });
+      setBuiltinProviders(updated);
+      notifyProvidersUpdated();
+      setMbSecret("");
+      setMbModalOpen(false);
+      pushToast("success", "MovieBox configuration saved (applied immediately)");
+    } catch (err: unknown) {
+      setMbError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMbSaving(false);
+    }
+  };
+
+  const handleClearMovieBoxConfig = async () => {
+    setMbClearing(true);
+    setMbError(null);
+    try {
+      const updated = await clearMovieBoxConfig();
+      setBuiltinProviders(updated);
+      notifyProvidersUpdated();
+      const nextStatus = await getMovieBoxConfig();
+      setMbStatus(nextStatus);
+      setMbHostsText(nextStatus.hosts.join("\n"));
+      setMbSecret("");
+      setMbEncoding(nextStatus.secretEncoding === "base64" ? "base64" : "utf8");
+      setMbUserAgent(nextStatus.userAgent);
+      setMbReferer(nextStatus.streamReferer);
+      pushToast("success", "Cleared saved MovieBox configuration");
+    } catch (err: unknown) {
+      setMbError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMbClearing(false);
+    }
+  };
 
   const handleReloadProviders = async () => {
     setReloadingProviders(true);
@@ -194,7 +298,9 @@ export function PluginsView() {
               Built-in Native Providers
             </h2>
             <p className="mt-0.5 text-[11px] text-[#71717a]">
-              Compiled HTML/API integrations — enable or disable sources for Search &amp; fallback playback
+              Compiled HTML/API integrations — enable or disable sources for Search &amp; fallback
+              playback. Changing environment variables requires restarting WinStream. Settings saved
+              via Configure apply immediately.
             </p>
           </div>
           <div className="space-y-2">
@@ -202,6 +308,26 @@ export function PluginsView() {
               const report = healthReports[p.id];
               const isTesting = testingProviderId === p.id;
               const isToggling = togglingNativeId === p.id;
+              const availabilityBadge =
+                p.enabled && p.configured
+                  ? {
+                      label: "Active",
+                      className: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
+                    }
+                  : p.enabled && !p.configured
+                    ? {
+                        label: "Waiting for config",
+                        className: "border-amber-500/35 bg-amber-500/10 text-amber-300",
+                      }
+                    : !p.configured
+                      ? {
+                          label: "Needs config",
+                          className: "border-amber-500/35 bg-amber-500/10 text-amber-300",
+                        }
+                      : {
+                          label: "Disabled",
+                          className: "border-[#3f3f46] bg-[#18181b] text-[#a1a1aa]",
+                        };
               return (
                 <div
                   key={p.id}
@@ -213,9 +339,14 @@ export function PluginsView() {
                       <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
                         {p.kind}
                       </span>
-                      {!p.configured && (
-                        <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                          Config required
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${availabilityBadge.className}`}
+                      >
+                        {availabilityBadge.label}
+                      </span>
+                      {p.configSource && p.configSource !== "default" && (
+                        <span className="rounded border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 font-mono text-[10px] text-[#a1a1aa]">
+                          source: {p.configSource}
                         </span>
                       )}
                       {report &&
@@ -234,11 +365,39 @@ export function PluginsView() {
                         ))}
                     </div>
                     <p className="text-[11px] text-[#a1a1aa]">{p.description}</p>
+                    {p.enabled && !p.configured && (
+                      <p className="text-[11px] text-amber-300/90">
+                        Not queried in Search until required configuration is provided.
+                      </p>
+                    )}
                     {p.statusNote && (
                       <p className="text-[11px] text-[#71717a]">{p.statusNote}</p>
                     )}
+                    {p.envVars && p.envVars.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[10px] text-[#71717a]">Env:</span>
+                        {p.envVars.map((envVar) => (
+                          <code
+                            key={envVar}
+                            className="rounded border border-[#27272a] bg-[#09090b] px-1.5 py-0.5 font-mono text-[10px] text-[#a1a1aa]"
+                          >
+                            {envVar}
+                          </code>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
+                    {p.supportsUiConfig && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenMovieBoxConfig()}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+                      >
+                        <Settings2 className="h-3 w-3 text-indigo-400" />
+                        <span>Configure</span>
+                      </button>
+                    )}
                     {p.enabled && p.configured && (
                       <button
                         type="button"
@@ -463,6 +622,165 @@ export function PluginsView() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {mbModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Configure MovieBox Provider"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#09090b]/80 p-4"
+          onClick={() => setMbModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#27272a] px-5 py-3.5">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#fafafa]">
+                  Configure MovieBox Provider
+                </h2>
+                {mbStatus && (
+                  <p className="mt-0.5 text-[11px] text-[#71717a]">
+                    Config source:{" "}
+                    <span className="font-mono text-[#a1a1aa]">{mbStatus.configSource}</span> ·
+                    Secret source:{" "}
+                    <span className="font-mono text-[#a1a1aa]">{mbStatus.secretSource}</span>
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setMbModalOpen(false)}
+                aria-label="Close MovieBox configuration"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto p-5">
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
+                API hosts and signing keys are <strong>not</strong> obtained automatically from
+                MovieBox. Supply values only for an authorized API endpoint you control or have
+                permission to access. Secrets are saved in your OS keychain / encrypted SecretStore
+                and apply immediately without restarting.
+              </p>
+
+              {mbStatus?.configError && (
+                <div className="break-words [overflow-wrap:anywhere] rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[11px] text-red-300">
+                  Current error: {mbStatus.configError}
+                </div>
+              )}
+
+              <label className="space-y-1">
+                <span className="text-[12px] font-medium text-[#fafafa]">
+                  Authorized API Hosts (comma or newline separated)
+                </span>
+                <textarea
+                  value={mbHostsText}
+                  onChange={(e) => setMbHostsText(e.target.value)}
+                  rows={2}
+                  spellCheck={false}
+                  placeholder="https://api.example.com"
+                  className="w-full resize-none rounded-lg border border-[#27272a] bg-[#09090b] p-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                />
+              </label>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-[12px] font-medium text-[#fafafa]">
+                    Signing Secret{" "}
+                    <span className="text-[11px] font-normal text-[#71717a]">
+                      ({mbStatus?.hasSecret ? "leave blank to keep current" : "required"})
+                    </span>
+                  </span>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={mbSecret}
+                    onChange={(e) => setMbSecret(e.target.value)}
+                    placeholder={mbStatus?.hasSecret ? "•••••••• (stored)" : "Enter signing key"}
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[12px] font-medium text-[#fafafa]">Encoding</span>
+                  <select
+                    value={mbEncoding}
+                    onChange={(e) => setMbEncoding(e.target.value === "base64" ? "base64" : "utf8")}
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  >
+                    <option value="utf8">utf8</option>
+                    <option value="base64">base64</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="space-y-1">
+                <span className="text-[12px] font-medium text-[#fafafa]">
+                  User-Agent <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                </span>
+                <input
+                  type="text"
+                  value={mbUserAgent}
+                  onChange={(e) => setMbUserAgent(e.target.value)}
+                  placeholder="WinStream/..."
+                  className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[12px] font-medium text-[#fafafa]">
+                  Stream Referer{" "}
+                  <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                </span>
+                <input
+                  type="text"
+                  value={mbReferer}
+                  onChange={(e) => setMbReferer(e.target.value)}
+                  placeholder="https://example.com/"
+                  className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                />
+              </label>
+
+              {mbError && (
+                <div className="break-words [overflow-wrap:anywhere] rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[12px] text-red-300">
+                  {mbError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#27272a] pt-3">
+                <button
+                  type="button"
+                  disabled={mbClearing || mbSaving}
+                  onClick={() => void handleClearMovieBoxConfig()}
+                  className="h-9 rounded-lg border border-red-500/35 bg-red-500/10 px-3.5 text-[12px] font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-60"
+                >
+                  {mbClearing ? "Clearing..." : "Clear Saved Config"}
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMbModalOpen(false)}
+                    className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#a1a1aa] hover:text-[#fafafa]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={mbSaving || mbClearing}
+                    onClick={() => void handleSaveMovieBoxConfig()}
+                    className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
+                  >
+                    {mbSaving ? "Saving..." : "Save"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

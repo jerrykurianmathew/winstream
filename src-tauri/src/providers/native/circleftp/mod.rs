@@ -1,7 +1,8 @@
 use crate::providers::native::{
-    absolutize_url, build_native_http_client, detect_audio_language, detect_codec,
-    detect_resolution_label, encode_query_value, extract_4digit_year, format_size_label,
-    parse_episode_key_pair, percent_decode_lossy, read_capped_bytes, NativeProviderExt,
+    absolutize_url, build_origin_locked_http_client, detect_audio_language, detect_codec,
+    detect_resolution_label, encode_query_value, extract_4digit_year, extract_url_origin,
+    format_size_label, has_path_traversal, is_allowed_bdix_url, parse_episode_key_pair,
+    percent_decode_lossy, read_capped_bytes, NativeProviderExt, UrlOrigin,
 };
 use crate::providers::{
     MediaProvider, ProviderEpisode, ProviderMediaDetails, ProviderMediaItem,
@@ -41,6 +42,8 @@ struct CircleFtpSearchResponse {
 pub struct CircleFtpProvider {
     client: Client,
     base_url: Url,
+    origin: UrlOrigin,
+    allow_loopback_for_test: bool,
     post_cache: PostCache,
 }
 
@@ -53,14 +56,45 @@ impl CircleFtpProvider {
     }
 
     pub fn with_base_url(base: &str) -> Result<Self, String> {
+        Self::with_base_url_inner(base, false)
+    }
+
+    fn with_base_url_inner(base: &str, allow_loopback_for_test: bool) -> Result<Self, String> {
         let clean = base.trim().trim_end_matches('/');
-        let base_url = Url::parse(clean).map_err(|e| format!("Invalid CircleFTP URL '{base}': {e}"))?;
-        let client = build_native_http_client(6, 3, None, true, true);
+        if !is_allowed_bdix_url(clean, allow_loopback_for_test) {
+            return Err(format!(
+                "Unsafe or invalid CircleFTP URL '{base}'. Loopback, link-local/metadata, and credentialed URLs are blocked."
+            ));
+        }
+        let base_url =
+            Url::parse(clean).map_err(|e| format!("Invalid CircleFTP URL '{base}': {e}"))?;
+        let origin = extract_url_origin(&base_url)
+            .ok_or_else(|| format!("Invalid CircleFTP origin '{base}'"))?;
+        let client = build_origin_locked_http_client(
+            6,
+            3,
+            None,
+            vec![origin.clone()],
+            allow_loopback_for_test,
+        );
         Ok(Self {
             client,
             base_url,
+            origin,
+            allow_loopback_for_test,
             post_cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn validate_request_url(&self, raw: &str) -> Result<Url, String> {
+        if !is_allowed_bdix_url(raw, self.allow_loopback_for_test) || has_path_traversal(raw) {
+            return Err("Blocked unsafe CircleFTP request URL.".to_string());
+        }
+        let parsed = Url::parse(raw).map_err(|e| format!("Invalid CircleFTP URL: {e}"))?;
+        if extract_url_origin(&parsed).as_ref() != Some(&self.origin) {
+            return Err("CircleFTP request URL escaped configured origin.".to_string());
+        }
+        Ok(parsed)
     }
 
     fn uploads_base(&self) -> String {
@@ -69,7 +103,7 @@ impl CircleFtpProvider {
 
     fn resolve_link(&self, link: &str) -> Option<String> {
         let trimmed = link.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || has_path_traversal(trimmed) {
             return None;
         }
         let target = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -77,16 +111,19 @@ impl CircleFtpProvider {
         } else {
             self.base_url.join(trimmed).ok()?
         };
-        if target.host_str() == self.base_url.host_str() {
-            Some(target.to_string())
-        } else {
-            None
+        if !is_allowed_bdix_url(target.as_str(), self.allow_loopback_for_test)
+            || has_path_traversal(target.as_str())
+            || extract_url_origin(&target).as_ref() != Some(&self.origin)
+        {
+            return None;
         }
+        Some(target.to_string())
     }
 
     async fn fetch_post(&self, id: &str) -> Result<Value, String> {
         let clean_id = id.trim();
-        if clean_id.is_empty() || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if clean_id.is_empty() || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return Err("Invalid CircleFTP item id".to_string());
         }
         if let Ok(guard) = self.post_cache.lock() {
@@ -96,13 +133,14 @@ impl CircleFtpProvider {
                 }
             }
         }
-        let url = format!(
+        let raw_url = format!(
             "{}/api/posts/{clean_id}",
             self.base_url.as_str().trim_end_matches('/')
         );
+        let url = self.validate_request_url(&raw_url)?;
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| format!("CircleFTP unreachable (requires BDIX network): {e}"))?
@@ -118,7 +156,8 @@ impl CircleFtpProvider {
     }
 
     async fn fetch_size(&self, link: &str) -> Option<u64> {
-        let resp = tokio::time::timeout(Duration::from_millis(1200), self.client.head(link).send())
+        let url = self.validate_request_url(link).ok()?;
+        let resp = tokio::time::timeout(Duration::from_millis(1200), self.client.head(url).send())
             .await
             .ok()?
             .ok()?;
@@ -150,14 +189,15 @@ impl MediaProvider for CircleFtpProvider {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!(
+        let raw_url = format!(
             "{}/api/posts?searchTerm={}&order=desc",
             self.base_url.as_str().trim_end_matches('/'),
             encode_query_value(trimmed)
         );
+        let url = self.validate_request_url(&raw_url)?;
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| format!("CircleFTP unreachable (requires BDIX network): {e}"))?
@@ -302,7 +342,7 @@ impl MediaProvider for CircleFtpProvider {
             return Err(format!("CircleFTP returned no playable link for '{media_id}'."));
         };
         let Some(resolved) = self.resolve_link(raw_link) else {
-            return Err("CircleFTP returned an invalid or cross-host link.".to_string());
+            return Err("CircleFTP returned an invalid, cross-origin, or traversal link.".to_string());
         };
         let size_bytes = self.fetch_size(&resolved).await;
         let filename = percent_decode_lossy(resolved.rsplit('/').next().unwrap_or("video"));
@@ -338,7 +378,19 @@ impl MediaProvider for CircleFtpProvider {
 
 impl NativeProviderExt for CircleFtpProvider {
     fn runtime_note(&self) -> Option<String> {
-        Some("Requires Bangladesh BDIX network access.".to_string())
+        Some("Requires Bangladesh BDIX network (origin-locked, loopback/metadata blocked).".to_string())
+    }
+
+    fn env_vars(&self) -> &'static [&'static str] {
+        &["WINSTREAM_CIRCLEFTP_URL"]
+    }
+
+    fn config_source(&self) -> &'static str {
+        if std::env::var("WINSTREAM_CIRCLEFTP_URL").is_ok() {
+            "env"
+        } else {
+            "default"
+        }
     }
 }
 
@@ -346,6 +398,35 @@ impl NativeProviderExt for CircleFtpProvider {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn rejects_unsafe_circleftp_base_urls_and_cross_origin_links() {
+        assert!(CircleFtpProvider::with_base_url("http://127.0.0.1:5000").is_err());
+        assert!(CircleFtpProvider::with_base_url("http://[::1]:5000").is_err());
+        assert!(CircleFtpProvider::with_base_url("http://169.254.169.254/").is_err());
+        assert!(CircleFtpProvider::with_base_url("http://user:pass@new.circleftp.net:5000").is_err());
+        let ok = CircleFtpProvider::with_base_url("http://new.circleftp.net:5000").expect("valid BDIX");
+        assert!(ok.resolve_link("/movies/a.mkv").is_some());
+        assert!(ok.resolve_link("http://new.circleftp.net:8080/movies/a.mkv").is_none());
+        assert!(ok.resolve_link("http://evil.example/movies/a.mkv").is_none());
+        assert!(ok.resolve_link("/movies/../../etc/passwd").is_none());
+    }
+
+    #[tokio::test]
+    async fn circleftp_blocks_cross_origin_redirect_to_localhost_or_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let provider = CircleFtpProvider::with_base_url_inner(&format!("http://{addr}"), true).unwrap();
+        assert!(provider.search("dune").await.is_err());
+    }
 
     #[tokio::test]
     async fn circleftp_mock_server_handles_movies_and_series() {
@@ -379,7 +460,7 @@ mod tests {
             }
         });
 
-        let provider = CircleFtpProvider::with_base_url(&format!("http://{addr}")).unwrap();
+        let provider = CircleFtpProvider::with_base_url_inner(&format!("http://{addr}"), true).unwrap();
         let items = provider.search("dune").await.expect("search");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "101");

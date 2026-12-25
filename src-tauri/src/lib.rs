@@ -50,7 +50,7 @@ pub fn run() {
             ));
             let proxy = Arc::new(StreamProxy::new());
             let providers = Arc::new(
-                ProviderRegistry::load_or_init(&app_data_dir)
+                ProviderRegistry::load_or_init(&app_data_dir, secrets.clone())
                     .map_err(|e| format!("Failed to initialize WinStream providers: {e}"))?,
             );
             let extensions = Arc::new(
@@ -145,6 +145,9 @@ pub fn run() {
             commands::list_providers,
             commands::list_native_providers,
             commands::toggle_native_provider,
+            commands::get_moviebox_config,
+            commands::save_moviebox_config,
+            commands::clear_moviebox_config,
             commands::get_providers_config_path,
             commands::get_providers_config_json,
             commands::save_providers_config,
