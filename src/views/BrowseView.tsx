@@ -713,6 +713,22 @@ export function BrowseView() {
       languageFilter !== "all" &&
       languageFilter !== UNTAGGED_LANGUAGE_FILTER &&
       untaggedLanguageCount > 0;
+    const trimmedQuery = debouncedQuery.trim();
+    const hasActiveFilters =
+      Boolean(trimmedQuery) || categoryFilter !== "all" || languageFilter !== "all";
+    if (!hasActiveFilters) {
+      return (
+        <EmptyState
+          icon={Film}
+          title="No browse catalog items yet"
+          description="Your enabled repositories or addons don't list any browse catalog items (stream-only addons only supply playback links when you open a title). Add a catalog addon or search live providers instead."
+          actionLabel="Search All Providers"
+          onAction={() => setActiveView("search")}
+          secondaryLabel="Manage Plugins"
+          onSecondary={() => setActiveView("plugins")}
+        />
+      );
+    }
     return (
       <EmptyState
         icon={Compass}
@@ -720,15 +736,37 @@ export function BrowseView() {
         description={
           showUntaggedFallback
             ? `${untaggedLanguageCount} catalog titles don't have language metadata yet.`
-            : "Try clearing your search query, category, or language filter."
+            : trimmedQuery
+              ? `No local catalog titles matched "${trimmedQuery}". Search all enabled providers and extensions instead.`
+              : "Try clearing your search query, category, or language filter."
         }
-        actionLabel={showUntaggedFallback ? "Detect Languages" : "Reset Filters"}
+        actionLabel={
+          showUntaggedFallback
+            ? "Detect Languages"
+            : trimmedQuery
+              ? `Search All Providers for "${trimmedQuery}"`
+              : "Reset Filters"
+        }
         onAction={
-          showUntaggedFallback ? () => void detectCatalogLanguages() : resetFilters
+          showUntaggedFallback
+            ? () => void detectCatalogLanguages()
+            : trimmedQuery
+              ? () => setActiveView("search")
+              : resetFilters
         }
-        secondaryLabel={showUntaggedFallback ? "Include Untagged" : undefined}
+        secondaryLabel={
+          showUntaggedFallback
+            ? "Include Untagged"
+            : trimmedQuery
+              ? "Reset Filters"
+              : undefined
+        }
         onSecondary={
-          showUntaggedFallback ? () => setIncludeUntaggedInLanguageFilter(true) : undefined
+          showUntaggedFallback
+            ? () => setIncludeUntaggedInLanguageFilter(true)
+            : trimmedQuery
+              ? resetFilters
+              : undefined
         }
       />
     );
@@ -1015,18 +1053,42 @@ export function BrowseView() {
           aspectRatio={activeSectionGroup?.aspectRatio}
         />
       ) : (
-        filteredApiTotal === 0 && (
-          <EmptyState
-            icon={Compass}
-            title="No matching streams"
-            description="Try clearing your search query, category, or language filter."
-            actionLabel="Reset Filters"
-            onAction={() => {
-              setActiveSection(null);
-              resetFilters();
-            }}
-          />
-        )
+        filteredApiTotal === 0 && (() => {
+          const trimmedQuery = debouncedQuery.trim();
+          return (
+            <EmptyState
+              icon={Compass}
+              title="No matching streams"
+              description={
+                trimmedQuery
+                  ? `No local catalog titles matched "${trimmedQuery}". Search all enabled providers and extensions instead.`
+                  : "Try clearing your search query, category, or language filter."
+              }
+              actionLabel={
+                trimmedQuery
+                  ? `Search All Providers for "${trimmedQuery}"`
+                  : "Reset Filters"
+              }
+              onAction={() => {
+                if (trimmedQuery) {
+                  setActiveView("search");
+                } else {
+                  setActiveSection(null);
+                  resetFilters();
+                }
+              }}
+              secondaryLabel={trimmedQuery ? "Reset Filters" : undefined}
+              onSecondary={
+                trimmedQuery
+                  ? () => {
+                      setActiveSection(null);
+                      resetFilters();
+                    }
+                  : undefined
+              }
+            />
+          );
+        })()
       )}
     </section>
   );
