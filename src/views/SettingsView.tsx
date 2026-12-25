@@ -122,7 +122,7 @@ export function SettingsView() {
       anchor.download = "winstream-full-backup.json";
       anchor.click();
       URL.revokeObjectURL(url);
-      pushToast("success", "Exported full backup (repos, history, playlists)");
+      pushToast("success", "Exported full backup (repos, providers, history, playlists)");
     } catch (err) {
       pushToast("error", "Full backup failed", parseIpcError(err).message);
     }
@@ -140,10 +140,18 @@ export function SettingsView() {
       if (syncSession && activeSyncProfile) {
         void syncActiveProfile();
       }
+      const extras: string[] = [];
+      if (summary.providersRestored && summary.providersRestored > 0) {
+        extras.push(`${summary.providersRestored} provider setting(s)`);
+      }
+      if (summary.extensionReposRestored && summary.extensionReposRestored > 0) {
+        extras.push(`${summary.extensionReposRestored} ext repo(s)`);
+      }
+      const baseMsg = `${summary.repositoriesRestored} repo(s), ${summary.historyRestored} history, ${summary.playlistsRestored} playlist item(s)`;
       pushToast(
         "success",
         "Backup restored",
-        `${summary.repositoriesRestored} repo(s), ${summary.historyRestored} history, ${summary.playlistsRestored} playlist item(s)`
+        extras.length > 0 ? `${baseMsg}, ${extras.join(", ")}` : baseMsg
       );
     } catch (err) {
       pushToast("error", "Restore failed", parseIpcError(err).message);

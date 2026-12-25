@@ -65,7 +65,10 @@ export function PlayerEpisodesMenu({
 
   const activeSeasonGroup =
     seasons.find((s) => s.seasonNumber === selectedSeason) ?? seasons[0];
-  const seasonEpisodes = activeSeasonGroup?.episodes ?? [];
+  const seasonEpisodes = useMemo(
+    () => activeSeasonGroup?.episodes ?? [],
+    [activeSeasonGroup]
+  );
 
   const trimmedFilter = filterText.trim().toLowerCase();
   const visibleEpisodes = useMemo(() => {

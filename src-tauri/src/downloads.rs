@@ -1,6 +1,10 @@
 use crate::commands::AppState;
 use crate::diagnostics::{log_error, log_info};
-use crate::repo::{sanitize_headers, validate_http_url};
+use crate::providers::native::{
+    extract_url_origin, has_path_traversal, is_allowed_bdix_url, public_redirect_policy,
+    SsrfSafeDnsResolver, UrlOrigin,
+};
+use crate::repo::{sanitize_headers, validate_public_http_url};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -155,6 +159,7 @@ fn spawn_download_task(
     manager: DownloadManager,
     item: DownloadItem,
     headers: HashMap<String, String>,
+    locked_bdix_scope: Option<(UrlOrigin, Option<String>)>,
 ) {
     let cancel_flag = manager.register(&item.id);
     tauri::async_runtime::spawn(async move {
@@ -183,9 +188,25 @@ fn spawn_download_task(
         let _ = app.emit(EVENT_DOWNLOAD_PROGRESS, &current);
 
         let result = if is_hls_url(&current.source_url) {
-            run_hls_download_loop(&app, &db, &mut current, &headers, &cancel_flag).await
+            run_hls_download_loop(
+                &app,
+                &db,
+                &mut current,
+                &headers,
+                &cancel_flag,
+                locked_bdix_scope.as_ref(),
+            )
+            .await
         } else {
-            run_download_loop(&app, &db, &mut current, &headers, &cancel_flag).await
+            run_download_loop(
+                &app,
+                &db,
+                &mut current,
+                &headers,
+                &cancel_flag,
+                locked_bdix_scope.as_ref(),
+            )
+            .await
         };
         manager.unregister(&current.id);
 
@@ -217,14 +238,41 @@ fn spawn_download_task(
     });
 }
 
+fn validate_download_url(
+    raw_url: &str,
+    field_name: &str,
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
+) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if let Some((allowed_origin, share_prefix)) = locked_bdix_scope {
+        if !is_allowed_bdix_url(trimmed, false) || has_path_traversal(trimmed) {
+            return Err(format!("{field_name} violates BDIX safety checks"));
+        }
+        let parsed =
+            reqwest::Url::parse(trimmed).map_err(|e| format!("{field_name} is invalid: {e}"))?;
+        if extract_url_origin(&parsed).as_ref() != Some(allowed_origin) {
+            return Err(format!("{field_name} escaped locked BDIX origin"));
+        }
+        if let Some(prefix) = share_prefix {
+            if !parsed.path().starts_with(prefix.as_str()) {
+                return Err(format!("{field_name} escaped locked BDIX share prefix"));
+            }
+        }
+        Ok(trimmed.to_string())
+    } else {
+        validate_public_http_url(trimmed, field_name)
+    }
+}
+
 async fn run_download_loop(
     app: &AppHandle,
     db: &crate::storage::Database,
     item: &mut DownloadItem,
     headers: &HashMap<String, String>,
     cancel_flag: &Arc<AtomicBool>,
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
 ) -> Result<bool, String> {
-    let valid_url = validate_http_url(&item.source_url, "sourceUrl")?;
+    let valid_url = validate_download_url(&item.source_url, "sourceUrl", locked_bdix_scope)?;
     let path = Path::new(&item.file_path);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
@@ -233,10 +281,7 @@ async fn run_download_loop(
     let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     item.downloaded_bytes = existing_len;
 
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = build_download_client(locked_bdix_scope)?;
 
     let mut header_map = HeaderMap::new();
     if let Ok(clean) = sanitize_headers(headers) {
@@ -327,11 +372,42 @@ async fn run_download_loop(
     Ok(false)
 }
 
-fn build_download_client() -> Result<Client, String> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))
+fn build_download_client(
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
+) -> Result<Client, String> {
+    if let Some(scope) = locked_bdix_scope.cloned() {
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects");
+            }
+            let target = attempt.url();
+            if target.scheme() == "http"
+                && attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|prev| prev.scheme() == "https")
+            {
+                return attempt.error("Blocked HTTPS to HTTP redirect downgrade");
+            }
+            if let Err(msg) = validate_download_url(target.as_str(), "redirect url", Some(&scope)) {
+                return attempt.error(msg);
+            }
+            attempt.follow()
+        });
+        Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(redirect_policy)
+            .dns_resolver(SsrfSafeDnsResolver::bdix_lan())
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))
+    } else {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(public_redirect_policy(5))
+            .dns_resolver(SsrfSafeDnsResolver::public_only())
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))
+    }
 }
 
 fn build_header_map(headers: &HashMap<String, String>) -> HeaderMap {
@@ -385,9 +461,10 @@ async fn run_hls_download_loop(
     item: &mut DownloadItem,
     headers: &HashMap<String, String>,
     cancel_flag: &Arc<AtomicBool>,
+    locked_bdix_scope: Option<&(UrlOrigin, Option<String>)>,
 ) -> Result<bool, String> {
-    let valid_url = validate_http_url(&item.source_url, "sourceUrl")?;
-    let client = build_download_client()?;
+    let valid_url = validate_download_url(&item.source_url, "sourceUrl", locked_bdix_scope)?;
+    let client = build_download_client(locked_bdix_scope)?;
     let header_map = build_header_map(headers);
 
     let mut manifest_url = reqwest::Url::parse(&valid_url)
@@ -407,7 +484,8 @@ async fn run_hls_download_loop(
     if manifest_text.contains("#EXT-X-STREAM-INF") {
         let variant = pick_best_hls_variant(&manifest_text, &manifest_url)
             .ok_or_else(|| "Master HLS playlist contained no playable variants".to_string())?;
-        manifest_url = reqwest::Url::parse(&variant)
+        let valid_variant = validate_download_url(&variant, "HLS variant URL", locked_bdix_scope)?;
+        manifest_url = reqwest::Url::parse(&valid_variant)
             .map_err(|e| format!("Invalid HLS variant URL: {e}"))?;
         manifest_text = client
             .get(manifest_url.clone())
@@ -451,7 +529,9 @@ async fn run_hls_download_loop(
                 let tail = &rest[idx + 5..];
                 if let Some(end) = tail.find('"') {
                     if let Ok(joined) = manifest_url.join(&tail[..end]) {
-                        init_url = Some(joined.to_string());
+                        let valid_init =
+                            validate_download_url(joined.as_str(), "HLS init URL", locked_bdix_scope)?;
+                        init_url = Some(valid_init);
                     }
                 }
             }
@@ -460,7 +540,9 @@ async fn run_hls_download_loop(
             pending_dur = num.parse::<f64>().unwrap_or(6.0).max(0.1);
         } else if !line.starts_with('#') {
             if let Ok(joined) = manifest_url.join(line) {
-                segments.push((pending_dur, joined.to_string()));
+                let valid_seg =
+                    validate_download_url(joined.as_str(), "HLS segment URL", locked_bdix_scope)?;
+                segments.push((pending_dur, valid_seg));
             }
         }
     }
@@ -613,7 +695,10 @@ pub async fn start_download(
     state: State<'_, AppState>,
     payload: StartDownloadPayload,
 ) -> Result<DownloadItem, String> {
-    let valid_url = validate_http_url(&payload.source_url, "sourceUrl")?;
+    let bdix_allowlist = state.providers.enabled_bdix_allowlist();
+    let locked_bdix_scope = crate::proxy::match_bdix_allowlist(&payload.source_url, &bdix_allowlist);
+    let valid_url =
+        validate_download_url(&payload.source_url, "sourceUrl", locked_bdix_scope.as_ref())?;
     let dir = downloads_dir(&app)?;
     let id = Uuid::new_v4().to_string();
     let base_name = if let Some(ref ep) = payload.episode_key {
@@ -662,6 +747,7 @@ pub async fn start_download(
         state.downloads.clone(),
         item.clone(),
         payload.headers,
+        locked_bdix_scope,
     );
     Ok(item)
 }
@@ -700,12 +786,16 @@ pub async fn resume_download(
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
+    let bdix_allowlist = state.providers.enabled_bdix_allowlist();
+    let locked_bdix_scope = crate::proxy::match_bdix_allowlist(&item.source_url, &bdix_allowlist);
+    validate_download_url(&item.source_url, "sourceUrl", locked_bdix_scope.as_ref())?;
     spawn_download_task(
         app,
         state.db.clone(),
         state.downloads.clone(),
         item.clone(),
         headers,
+        locked_bdix_scope,
     );
     Ok(item)
 }
@@ -763,5 +853,54 @@ mod tests {
         assert!(is_hls_url("https://cdn.test/master.m3u8?token=1"));
         assert!(!is_hls_url("https://cdn.test/video.mp4?sign=1"));
         assert_eq!(infer_extension("https://cdn.test/movie.mkv?a=1"), "mkv");
+    }
+
+    #[test]
+    fn validates_download_urls_and_bdix_scope() {
+        // Public URL passes without BDIX scope
+        assert!(validate_download_url("https://cdn.example.com/video.mp4", "sourceUrl", None).is_ok());
+
+        // Loopback, private, and metadata URLs rejected without BDIX scope
+        assert!(validate_download_url("http://127.0.0.1/video.mp4", "sourceUrl", None).is_err());
+        assert!(validate_download_url("http://172.16.50.7/DHAKA-FLIX-7/a.mkv", "sourceUrl", None).is_err());
+        assert!(validate_download_url("http://169.254.169.254/latest/meta-data/", "sourceUrl", None).is_err());
+
+        // Locked BDIX scope allows matching origin + prefix
+        let scope = (
+            ("http".to_string(), "172.16.50.7".to_string(), Some(80)),
+            Some("/DHAKA-FLIX-7/".to_string()),
+        );
+        assert!(validate_download_url(
+            "http://172.16.50.7/DHAKA-FLIX-7/Movies/Dune.mkv",
+            "sourceUrl",
+            Some(&scope)
+        )
+        .is_ok());
+
+        // Rejects origin escape, prefix escape, traversal, and metadata/loopback even with scope
+        assert!(validate_download_url(
+            "http://172.16.50.8/DHAKA-FLIX-7/Movies/Dune.mkv",
+            "sourceUrl",
+            Some(&scope)
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "http://172.16.50.7/OTHER/Movies/Dune.mkv",
+            "sourceUrl",
+            Some(&scope)
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "http://172.16.50.7/DHAKA-FLIX-7/../../etc/passwd",
+            "sourceUrl",
+            Some(&scope)
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "http://127.0.0.1/DHAKA-FLIX-7/a.mkv",
+            "sourceUrl",
+            Some(&scope)
+        )
+        .is_err());
     }
 }

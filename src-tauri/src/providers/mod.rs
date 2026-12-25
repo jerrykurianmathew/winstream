@@ -139,6 +139,17 @@ pub trait MediaProvider: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBackupState {
+    #[serde(default)]
+    pub native_enabled: HashMap<String, bool>,
+    #[serde(default)]
+    pub moviebox_non_secret: Option<MovieBoxPersistedSettings>,
+    #[serde(default)]
+    pub json_provider_enabled: HashMap<String, bool>,
+}
+
 pub struct ProviderRegistry {
     config_path: PathBuf,
     native_states_path: PathBuf,
@@ -321,6 +332,103 @@ impl ProviderRegistry {
         let resolved = MovieBoxConfig::resolve(None, None);
         self.moviebox_provider.update_config(resolved);
         Ok(self.list_native_status())
+    }
+
+    pub fn export_backup_state(&self) -> ProviderBackupState {
+        let native_enabled = self
+            .native_enabled
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let moviebox_non_secret = self
+            .moviebox_settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let json_provider_enabled = self
+            .list_json_status()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.enabled))
+            .collect();
+        ProviderBackupState {
+            native_enabled,
+            moviebox_non_secret,
+            json_provider_enabled,
+        }
+    }
+
+    pub fn import_backup_state(&self, backup: &ProviderBackupState) -> Result<usize, String> {
+        let mut restored = 0usize;
+        let mut native_changed = false;
+
+        if !backup.native_enabled.is_empty() {
+            let mut guard = self
+                .native_enabled
+                .write()
+                .map_err(|_| "Native provider state lock poisoned".to_string())?;
+            for entry in &self.native_providers {
+                if let Some(&enabled) = backup.native_enabled.get(entry.id) {
+                    guard.insert(entry.id.to_string(), enabled);
+                    native_changed = true;
+                    restored += 1;
+                }
+            }
+        }
+
+        if let Some(ref mb) = backup.moviebox_non_secret {
+            let hosts_ok = validate_moviebox_hosts(&mb.hosts, false);
+            let encoding_ok = normalize_secret_encoding(Some(&mb.secret_encoding));
+            let referer_ok = validate_moviebox_referer(&mb.stream_referer, false);
+            if let (Ok(valid_hosts), Ok(encoding), Ok(referer)) =
+                (hosts_ok, encoding_ok, referer_ok)
+            {
+                let sanitized = MovieBoxPersistedSettings {
+                    hosts: valid_hosts,
+                    secret_encoding: encoding,
+                    user_agent: mb.user_agent.trim().to_string(),
+                    stream_referer: referer,
+                };
+                {
+                    let mut guard = self
+                        .moviebox_settings
+                        .write()
+                        .map_err(|_| "MovieBox settings lock poisoned".to_string())?;
+                    *guard = Some(sanitized.clone());
+                }
+                let stored_secret = self.secrets.get_secret(MOVIEBOX_SECRET_KEY).ok().flatten();
+                let resolved = MovieBoxConfig::resolve(Some(&sanitized), stored_secret.as_deref());
+                self.moviebox_provider.update_config(resolved);
+                native_changed = true;
+                restored += 1;
+            }
+        }
+
+        if native_changed {
+            self.persist_native_state()?;
+        }
+
+        if !backup.json_provider_enabled.is_empty() {
+            let raw = self.read_config_json()?;
+            let mut parsed: ProvidersConfigFile = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid providers.json syntax: {e}"))?;
+            let mut json_changed = false;
+            for entry in &mut parsed.providers {
+                if let Some(&enabled) = backup.json_provider_enabled.get(&entry.id) {
+                    if entry.enabled != enabled {
+                        entry.enabled = enabled;
+                        json_changed = true;
+                    }
+                    restored += 1;
+                }
+            }
+            if json_changed {
+                self.write_providers_config_file(&parsed)?;
+                self.build_and_store(&parsed)?;
+            }
+        }
+
+        Ok(restored)
     }
 
     pub fn list_native_status(&self) -> Vec<NativeProviderStatus> {
@@ -836,5 +944,76 @@ mod registry_tests {
         let reg = ProviderRegistry::load_or_init(&dir, secrets).expect("init registry");
         assert!(reg.set_native_enabled("does-not-exist", true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_state_omits_secrets_and_restores_non_secret_provider_settings() {
+        let dir = std::env::temp_dir().join(format!("ws_backup_state_{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
+
+        let sample = r#"{
+          "version": 1,
+          "providers": [
+            {
+              "id": "demo-rest",
+              "name": "Demo REST",
+              "enabled": false,
+              "kind": "json_rest",
+              "hosts": ["https://api.example.com"],
+              "endpoints": {
+                "search": "/search?q={query}",
+                "details": "/details?id={id}",
+                "streams": "/streams?id={id}"
+              }
+            }
+          ]
+        }"#;
+        reg.save_config_json(sample).expect("save sample config");
+        reg.set_native_enabled("fourkhdhub", false).expect("disable 4khdhub");
+        reg.save_moviebox_config(
+            vec!["https://api.example.org".to_string()],
+            Some("test-signing-key".to_string()),
+            Some("utf8".to_string()),
+            Some("CustomAgent/1.0".to_string()),
+            Some("https://ref.example.org/".to_string()),
+        )
+        .expect("save moviebox config");
+
+        let exported = reg.export_backup_state();
+        let exported_json = serde_json::to_string(&exported).expect("serialize backup");
+        assert!(!exported_json.contains("test-signing-key"), "signing secret must never appear in backup");
+        assert_eq!(exported.native_enabled.get("fourkhdhub"), Some(&false));
+        assert_eq!(exported.json_provider_enabled.get("demo-rest"), Some(&false));
+        assert_eq!(
+            exported.moviebox_non_secret.as_ref().map(|m| m.user_agent.as_str()),
+            Some("CustomAgent/1.0")
+        );
+
+        // Restore into a fresh registry that keeps its own secret store entry intact.
+        let dir2 = std::env::temp_dir().join(format!("ws_backup_restore_{}", uuid::Uuid::new_v4()));
+        let secrets2 = Arc::new(InMemorySecretStore::new());
+        secrets2
+            .set_secret(MOVIEBOX_SECRET_KEY, "cafebabe")
+            .expect("seed existing secret");
+        let reg2 = ProviderRegistry::load_or_init(&dir2, secrets2.clone()).expect("init registry 2");
+        reg2.save_config_json(&sample.replace("\"enabled\": false", "\"enabled\": true"))
+            .expect("save sample config 2");
+
+        let restored = reg2.import_backup_state(&exported).expect("import backup state");
+        assert!(restored >= 2);
+        assert!(reg2.get("fourkhdhub").is_err());
+        assert!(reg2.get("demo-rest").is_err());
+        let mb_cfg = reg2.get_moviebox_config();
+        assert_eq!(mb_cfg.hosts, vec!["https://api.example.org".to_string()]);
+        assert_eq!(mb_cfg.user_agent, "CustomAgent/1.0");
+        assert_eq!(
+            secrets2.get_secret(MOVIEBOX_SECRET_KEY).unwrap().as_deref(),
+            Some("cafebabe"),
+            "backup restore must not overwrite existing secrets"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

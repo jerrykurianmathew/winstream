@@ -92,8 +92,21 @@ static PROVIDER_HTTP: OnceLock<Client> = OnceLock::new();
 fn shared_http_client() -> Client {
     PROVIDER_HTTP
         .get_or_init(|| {
+            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("Too many redirects");
+                }
+                if let Err(msg) =
+                    crate::repo::validate_public_http_url(attempt.url().as_str(), "redirect url")
+                {
+                    return attempt.error(msg);
+                }
+                attempt.follow()
+            });
             Client::builder()
                 .cookie_store(true)
+                .redirect(redirect_policy)
+                .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
                 .pool_max_idle_per_host(6)
                 .tcp_nodelay(true)
                 .connect_timeout(Duration::from_secs(8))

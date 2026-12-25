@@ -408,9 +408,10 @@ export function ProviderDetailPanel({
     (details?.mediaType ?? item.mediaType) === "tv" ||
     (details?.mediaType ?? item.mediaType) === "series";
 
-  const genres = enriched?.genres?.length
-    ? enriched.genres
-    : (item.genres ?? []);
+  const genres = useMemo(
+    () => (enriched?.genres?.length ? enriched.genres : (item.genres ?? [])),
+    [enriched?.genres, item.genres]
+  );
 
   const moreLikeThis = useMemo(() => {
     if (relatedItems.length === 0) return [];

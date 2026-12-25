@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Copy,
   FolderGit2,
   Plus,
   Puzzle,
@@ -15,6 +16,11 @@ import { useCallback, useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { testProviderHealth, type ProviderHealthReport } from "../lib/features";
 import { formatRelativeTime } from "../lib/format";
+import {
+  getEndpointBadgeClass,
+  getFailedEndpointErrors,
+  getNativeAvailabilityBadge,
+} from "../lib/providerHelpers";
 import {
   clearMovieBoxConfig,
   getMovieBoxConfig,
@@ -338,28 +344,10 @@ export function PluginsView() {
           <div className="space-y-2">
             {builtinProviders.map((p) => {
               const report = healthReports[p.id];
+              const failedErrors = getFailedEndpointErrors(report?.results);
               const isTesting = testingProviderId === p.id;
               const isToggling = togglingNativeId === p.id;
-              const availabilityBadge =
-                p.enabled && p.configured
-                  ? {
-                      label: "Active",
-                      className: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
-                    }
-                  : p.enabled && !p.configured
-                    ? {
-                        label: "Waiting for config",
-                        className: "border-amber-500/35 bg-amber-500/10 text-amber-300",
-                      }
-                    : !p.configured
-                      ? {
-                          label: "Needs config",
-                          className: "border-amber-500/35 bg-amber-500/10 text-amber-300",
-                        }
-                      : {
-                          label: "Disabled",
-                          className: "border-[#3f3f46] bg-[#18181b] text-[#a1a1aa]",
-                        };
+              const availabilityBadge = getNativeAvailabilityBadge(p);
               return (
                 <div
                   key={p.id}
@@ -386,11 +374,7 @@ export function PluginsView() {
                           <span
                             key={`${p.id}-${r.endpoint}`}
                             title={r.error ?? `${r.itemCount} items in ${r.latencyMs}ms`}
-                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                              r.ok
-                                ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                                : "border border-rose-500/30 bg-rose-500/10 text-rose-300"
-                            }`}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${getEndpointBadgeClass(r)}`}
                           >
                             {r.endpoint}: {r.ok ? `${r.itemCount} (${r.latencyMs}ms)` : "err"}
                           </span>
@@ -415,6 +399,33 @@ export function PluginsView() {
                           >
                             {envVar}
                           </code>
+                        ))}
+                      </div>
+                    )}
+                    {failedErrors.length > 0 && (
+                      <div className="mt-1 space-y-1">
+                        {failedErrors.map((fe) => (
+                          <div
+                            key={`${p.id}-err-${fe.endpoint}`}
+                            className="flex items-start justify-between gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200"
+                          >
+                            <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono">
+                              {fe.endpoint}: {fe.message}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Copy ${p.name} ${fe.endpoint} error`}
+                              onClick={() => {
+                                void navigator.clipboard
+                                  ?.writeText(`${fe.endpoint}: ${fe.message}`)
+                                  .then(() => pushToast("info", "Copied error details"))
+                                  .catch(() => {});
+                              }}
+                              className="shrink-0 rounded p-0.5 text-rose-300 hover:bg-rose-500/20 hover:text-rose-100"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         ))}
                       </div>
                     )}
@@ -511,13 +522,15 @@ export function PluginsView() {
           ) : (
             jsonProviders.map((p) => {
               const report = healthReports[p.id];
+              const failedErrors = getFailedEndpointErrors(report?.results);
               const isTesting = testingProviderId === p.id;
               const isToggling = togglingJsonId === p.id;
               return (
                 <div
                   key={p.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2"
+                  className="space-y-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2"
                 >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[12px] font-medium text-[#fafafa]">{p.name}</span>
                     <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
@@ -537,11 +550,7 @@ export function PluginsView() {
                         <span
                           key={`${p.id}-${r.endpoint}`}
                           title={r.error ?? `${r.itemCount} items in ${r.latencyMs}ms`}
-                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                            r.ok
-                              ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                              : "border border-rose-500/30 bg-rose-500/10 text-rose-300"
-                          }`}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${getEndpointBadgeClass(r)}`}
                         >
                           {r.endpoint}: {r.ok ? `${r.itemCount} (${r.latencyMs}ms)` : "err"}
                         </span>
@@ -581,6 +590,34 @@ export function PluginsView() {
                       />
                     </button>
                   </div>
+                  </div>
+                  {failedErrors.length > 0 && (
+                    <div className="space-y-1">
+                      {failedErrors.map((fe) => (
+                        <div
+                          key={`${p.id}-err-${fe.endpoint}`}
+                          className="flex items-start justify-between gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200"
+                        >
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono">
+                            {fe.endpoint}: {fe.message}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Copy ${p.name} ${fe.endpoint} error`}
+                            onClick={() => {
+                              void navigator.clipboard
+                                ?.writeText(`${fe.endpoint}: ${fe.message}`)
+                                .then(() => pushToast("info", "Copied error details"))
+                                .catch(() => {});
+                            }}
+                            className="shrink-0 rounded p-0.5 text-rose-300 hover:bg-rose-500/20 hover:text-rose-100"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })

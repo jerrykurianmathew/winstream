@@ -1,5 +1,11 @@
-import { Film, Loader2, Puzzle, Search, Tv, X } from "lucide-react";
+import { Compass, Film, Loader2, Puzzle, Search, Tv, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  OPEN_EXT_DETAIL_EVENT,
+  OPEN_PROVIDER_DETAIL_EVENT,
+  filterQuickActions,
+  type QuickAction,
+} from "../lib/commandActions";
 import { listProviders, searchMedia, type ProviderInfo, type ProviderMediaItem } from "../lib/tauriApi";
 import { queryCatalog } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
@@ -17,6 +23,7 @@ interface CommandPaletteProps {
 }
 
 type PaletteEntry =
+  | { kind: "action"; key: string; title: string; subtitle: string; action: QuickAction }
   | { kind: "catalog"; key: string; title: string; subtitle: string; item: CatalogItem }
   | {
       kind: "provider";
@@ -36,7 +43,13 @@ type PaletteEntry =
     };
 
 export function CommandPalette({ open, onClose }: CommandPaletteProps) {
-  const { openDetail, setActiveView, setSearchInput } = useAppStore();
+  const {
+    openDetail,
+    setActiveView,
+    setAddRepoModalOpen,
+    sidebarCollapsed,
+    setSidebarCollapsed,
+  } = useAppStore();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
@@ -86,8 +99,8 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           if (cancelled) return;
           setCatalogHits(catPage.items.slice(0, 6));
 
-          const activeProviders = providers.slice(0, 2);
-          const activeExts = extensions.filter((e) => e.enabled !== false).slice(0, 3);
+          const activeProviders = providers;
+          const activeExts = extensions.filter((e) => e.enabled !== false).slice(0, 6);
 
           const [provResults, extResults] = await Promise.all([
             Promise.all(
@@ -129,6 +142,22 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
 
   const entries = useMemo<PaletteEntry[]>(() => {
     const list: PaletteEntry[] = [];
+    const trimmed = query.trim();
+    const matchedActions = filterQuickActions(trimmed);
+
+    if (trimmed.length < 2) {
+      for (const action of matchedActions) {
+        list.push({
+          kind: "action",
+          key: `act:${action.id}`,
+          title: action.label,
+          subtitle: action.subtitle,
+          action,
+        });
+      }
+      return list;
+    }
+
     for (const item of catalogHits) {
       list.push({
         kind: "catalog",
@@ -158,19 +187,41 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         item,
       });
     }
+    for (const action of matchedActions) {
+      list.push({
+        kind: "action",
+        key: `act:${action.id}`,
+        title: action.label,
+        subtitle: action.subtitle,
+        action,
+      });
+    }
     return list;
-  }, [catalogHits, extHits, providerHits]);
+  }, [catalogHits, extHits, providerHits, query]);
 
   const selectEntry = (entry: PaletteEntry) => {
-    if (entry.kind === "catalog") {
+    if (entry.kind === "action") {
+      if (entry.action.actionType === "nav" && entry.action.targetView) {
+        setActiveView(entry.action.targetView);
+      } else if (entry.action.actionType === "add_repo") {
+        setAddRepoModalOpen(true);
+      } else if (entry.action.actionType === "toggle_sidebar") {
+        setSidebarCollapsed(!sidebarCollapsed);
+      }
+    } else if (entry.kind === "catalog") {
       openDetail(entry.item.pluginId, entry.item.itemId);
     } else if (entry.kind === "provider") {
-      setSearchInput(entry.item.title);
+      window.sessionStorage.setItem(
+        "winstream.open_provider_detail",
+        JSON.stringify({ provider: entry.provider, item: entry.item })
+      );
       setActiveView("search");
+      window.dispatchEvent(new CustomEvent(OPEN_PROVIDER_DETAIL_EVENT));
     } else {
       window.sessionStorage.setItem("winstream.active_ext_id", entry.ext.id);
       window.sessionStorage.setItem("winstream.open_ext_detail", JSON.stringify(entry.item));
       setActiveView("search");
+      window.dispatchEvent(new CustomEvent(OPEN_EXT_DETAIL_EVENT));
     }
     onClose();
   };
@@ -225,23 +276,26 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         </div>
 
         <div className="flex-1 overflow-y-auto p-2">
-          {query.trim().length < 2 ? (
-            <p className="px-3 py-8 text-center text-[12px] text-[#71717a]">
-              Type at least 2 characters to search Catalog, Native Providers, and JS Extensions together.
-            </p>
-          ) : entries.length === 0 && !loading ? (
+          {entries.length === 0 && !loading ? (
             <p className="px-3 py-8 text-center text-[12px] text-[#71717a]">
               No matches found for &ldquo;{query.trim()}&rdquo;.
             </p>
           ) : (
             <div className="space-y-0.5">
+              {query.trim().length < 2 && (
+                <p className="px-3 pt-1 pb-1.5 text-[10px] font-semibold tracking-wider text-[#71717a] uppercase">
+                  Quick Actions
+                </p>
+              )}
               {entries.map((entry, idx) => {
                 const Icon =
-                  entry.kind === "extension"
-                    ? Puzzle
-                    : entry.kind === "provider"
-                      ? Tv
-                      : Film;
+                  entry.kind === "action"
+                    ? Compass
+                    : entry.kind === "extension"
+                      ? Puzzle
+                      : entry.kind === "provider"
+                        ? Tv
+                        : Film;
                 return (
                   <button
                     key={entry.key}

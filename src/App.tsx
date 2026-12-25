@@ -1,4 +1,5 @@
-import { Loader2 } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { ArrowUp, Download, Loader2, X } from "lucide-react";
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -6,7 +7,15 @@ import { MobileBottomNav } from "./components/MobileBottomNav";
 import { Sidebar } from "./components/Sidebar";
 import { ToastViewport } from "./components/ToastViewport";
 import { TopBar } from "./components/TopBar";
+import { checkForUpdates, type UpdateCheckResult } from "./lib/features";
 import { isAndroidTvPlatform, moveSpatialFocus } from "./lib/platform";
+import {
+  STORAGE_DISMISSED_VERSION_KEY,
+  STORAGE_LAST_CHECK_KEY,
+  isSafeReleaseUrl,
+  shouldRunAutoUpdateCheck,
+  shouldShowUpdateBanner,
+} from "./lib/updateCheck";
 import { AppStoreProvider, useAppStore } from "./store/useAppStore";
 import { SyncStoreProvider, useSyncStore } from "./store/useSyncStore";
 import { BrowseView } from "./views/BrowseView";
@@ -100,10 +109,71 @@ function AppShell() {
 
   const isTv = isAndroidTvPlatform();
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const savedScrollTopRef = useRef(0);
   const hadDetailRef = useRef(false);
   const hasDetail = Boolean(detailTarget);
+
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      setShowScrollTop(el.scrollTop > 600);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => el.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    setShowScrollTop(false);
+  }, [activeView, hasDetail]);
+
+  useEffect(() => {
+    let lastCheckRaw: string | null;
+    try {
+      lastCheckRaw = window.localStorage.getItem(STORAGE_LAST_CHECK_KEY);
+    } catch {
+      return;
+    }
+    if (!shouldRunAutoUpdateCheck(Date.now(), lastCheckRaw)) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          window.localStorage.setItem(STORAGE_LAST_CHECK_KEY, String(Date.now()));
+          const res = await checkForUpdates();
+          if (cancelled) return;
+          const dismissed = window.localStorage.getItem(STORAGE_DISMISSED_VERSION_KEY);
+          if (shouldShowUpdateBanner(res, dismissed)) {
+            setAvailableUpdate(res);
+          }
+        } catch {
+          // Silently ignore offline or non-Tauri environments during background check.
+        }
+      })();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const handleDismissUpdate = () => {
+    const latest = availableUpdate?.latestVersion?.trim();
+    if (latest) {
+      try {
+        window.localStorage.setItem(STORAGE_DISMISSED_VERSION_KEY, latest);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    setAvailableUpdate(null);
+  };
 
   useEffect(() => {
     const el = mainRef.current;
@@ -244,7 +314,7 @@ function AppShell() {
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar />
+        <TopBar onOpenPalette={() => setPaletteOpen(true)} />
 
         <main
           ref={mainRef}
@@ -252,6 +322,44 @@ function AppShell() {
             isTv ? "px-10 py-7" : ""
           }`}
         >
+          {availableUpdate && !activePlayback && (
+            <div
+              role="status"
+              className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2.5 text-[12px] text-indigo-100"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Download className="h-4 w-4 shrink-0 text-indigo-300" />
+                <span className="truncate">
+                  WinStream <strong className="font-semibold">{availableUpdate.latestVersion}</strong> is
+                  available{" "}
+                  <span className="text-indigo-200/70">(current v{availableUpdate.currentVersion})</span>
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSafeReleaseUrl(availableUpdate.releaseUrl)) {
+                      void openUrl(availableUpdate.releaseUrl);
+                    } else {
+                      setActiveView("settings");
+                    }
+                  }}
+                  className="h-7 rounded-md bg-indigo-500 px-2.5 text-[11px] font-medium text-white hover:bg-indigo-400"
+                >
+                  View Release
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss update notification"
+                  onClick={handleDismissUpdate}
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-indigo-200 hover:bg-indigo-500/20 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
           <div className={activeView === "browse" && !detailTarget ? "" : "hidden"}>
             <ErrorBoundary label="Home" onReset={() => setActiveView("browse")}>
               <BrowseView />
@@ -280,6 +388,17 @@ function AppShell() {
       </div>
 
       <MobileBottomNav />
+
+      {showScrollTop && !activePlayback && (
+        <button
+          type="button"
+          aria-label="Back to top"
+          onClick={() => mainRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
+          className="fixed right-4 bottom-20 z-30 flex h-10 w-10 items-center justify-center rounded-full border border-[#3f3f46] bg-[#18181b]/95 text-[#fafafa] shadow-lg backdrop-blur transition-colors hover:border-indigo-500/60 hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 md:right-6 md:bottom-6"
+        >
+          <ArrowUp className="h-4 w-4" />
+        </button>
+      )}
 
       {launchingPlayback && !activePlayback && (
         <div

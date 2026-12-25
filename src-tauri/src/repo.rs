@@ -384,13 +384,16 @@ pub fn validate_repository_with_options(
 }
 
 pub async fn fetch_remote_repo_json(url: &str) -> Result<String, AppError> {
-    let valid_url = validate_http_url(url, "Repository URL").map_err(|message| AppError::RepoFetchFailed {
-        url: url.to_string(),
-        message,
-    })?;
+    let valid_url =
+        validate_public_http_url(url, "Repository URL").map_err(|message| AppError::RepoFetchFailed {
+            url: url.to_string(),
+            message,
+        })?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(crate::providers::native::public_redirect_policy(5))
+        .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
         .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| AppError::RepoFetchFailed {
@@ -510,5 +513,18 @@ mod tests {
         let mut crlf = HashMap::new();
         crlf.insert("User-Agent".to_string(), "Bad\r\nHeader".to_string());
         assert!(sanitize_headers(&crlf).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_repo_json_rejects_loopback_and_metadata_urls() {
+        let err_loopback = fetch_remote_repo_json("http://127.0.0.1/repo.json")
+            .await
+            .expect_err("loopback repo URL must be rejected");
+        assert!(matches!(err_loopback, AppError::RepoFetchFailed { .. }));
+
+        let err_metadata = fetch_remote_repo_json("http://169.254.169.254/latest/meta-data/")
+            .await
+            .expect_err("metadata repo URL must be rejected");
+        assert!(matches!(err_metadata, AppError::RepoFetchFailed { .. }));
     }
 }

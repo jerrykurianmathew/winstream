@@ -1,4 +1,4 @@
-import { ArrowLeft, Compass, Film, Languages, Loader2, RefreshCw, Tv } from "lucide-react";
+import { ArrowLeft, Compass, Film, Languages, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
@@ -7,12 +7,20 @@ import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
 import { ContinueWatchingRail, MediaRail } from "../components/MediaRail";
 import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
+import { ProviderMediaCard } from "../components/ProviderMediaCard";
 import { MediaGridSkeleton } from "../components/Skeletons";
+import { useDetailScrollRestore } from "../hooks/useDetailScrollRestore";
 import { buildGenreRails } from "../lib/genres";
 import {
   UNTAGGED_LANGUAGE_FILTER,
   providerItemMatchesLanguage,
 } from "../lib/languages";
+import {
+  isAnimeMediaItem,
+  isLiveMediaItem,
+  isSeriesMediaItem,
+  pruneByActiveIds,
+} from "../lib/providerHelpers";
 import { parseIpcError } from "../lib/tauri";
 import {
   PROVIDERS_UPDATED_EVENT,
@@ -37,68 +45,15 @@ interface ProviderFeedBundle {
   series: ProviderMediaItem[];
 }
 
-function isSeriesProviderItem(item: ProviderMediaItem): boolean {
-  const lower = item.mediaType.toLowerCase();
-  return lower === "tv" || lower === "series";
-}
-
-function isAnimeProviderItem(item: ProviderMediaItem): boolean {
-  if (item.mediaType.toLowerCase() === "anime") return true;
-  if (item.genres?.some((g) => g.toLowerCase().includes("anime"))) return true;
-  return item.section?.toLowerCase().includes("anime") ?? false;
-}
-
-function isLiveProviderItem(item: ProviderMediaItem): boolean {
-  if (item.mediaType.toLowerCase() === "live") return true;
-  return item.section?.toLowerCase().includes("live") ?? false;
-}
+const isSeriesProviderItem = isSeriesMediaItem;
+const isAnimeProviderItem = isAnimeMediaItem;
+const isLiveProviderItem = isLiveMediaItem;
 
 function parseProviderYear(value?: number | string | null): number | undefined {
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
   if (!value) return undefined;
   const match = /\b(19|20)\d{2}\b/.exec(value);
   return match ? Number(match[0]) : undefined;
-}
-
-interface ProviderFeedCardProps {
-  item: ProviderMediaItem;
-  onSelect: () => void;
-  className?: string;
-}
-
-function ProviderFeedCard({ item, onSelect, className = "" }: ProviderFeedCardProps) {
-  const isSeries = isSeriesProviderItem(item);
-  const year = parseProviderYear(item.year);
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      className={`group flex flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${className}`}
-    >
-      <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
-        {item.poster ? (
-          <img
-            src={item.poster}
-            alt={item.title}
-            loading="lazy"
-            decoding="async"
-            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-            {isSeries ? <Tv className="h-8 w-8" /> : <Film className="h-8 w-8" />}
-          </div>
-        )}
-      </div>
-      <div className="p-2.5">
-        <p className="truncate text-[13px] font-semibold text-[#fafafa]">{item.title}</p>
-        <p className="mt-0.5 text-[11px] text-[#71717a]">
-          {isSeries ? "Series" : "Movie"}
-          {year ? ` · ${year}` : ""}
-        </p>
-      </div>
-    </button>
-  );
 }
 
 export function BrowseView() {
@@ -141,6 +96,7 @@ export function BrowseView() {
   const [visibleApiRailCount, setVisibleApiRailCount] = useState(4);
   const railSentinelRef = useRef<HTMLDivElement | null>(null);
   const apiRailSentinelRef = useRef<HTMLDivElement | null>(null);
+  const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
 
   const [feedBundles, setFeedBundles] = useState<ProviderFeedBundle[]>([]);
   const [hasFeedProviders, setHasFeedProviders] = useState(false);
@@ -152,6 +108,7 @@ export function BrowseView() {
     initialEpisodeKey?: string;
   } | null>(null);
   const [installedExtensions, setInstalledExtensions] = useState<ExtInstalledEntry[]>([]);
+  const feedLoadSeqRef = useRef(0);
   const [selectedExtDetail, setSelectedExtDetail] = useState<{
     extension: ExtInstalledEntry;
     itemUrl: string;
@@ -160,10 +117,22 @@ export function BrowseView() {
     initialEpisodeKey?: string;
   } | null>(null);
 
+  useDetailScrollRestore(
+    Boolean(selectedProviderDetail || selectedExtDetail),
+    scrollAnchorRef
+  );
+
   useEffect(() => {
     const loadExts = () => {
       void extListInstalled()
-        .then((list) => setInstalledExtensions(list))
+        .then((list) => {
+          const enabled = list.filter((e) => e.enabled !== false);
+          const enabledIds = new Set(enabled.map((e) => e.id));
+          setInstalledExtensions(enabled);
+          setSelectedExtDetail((cur) =>
+            cur && !enabledIds.has(cur.extension.id) ? null : cur
+          );
+        })
         .catch(() => {});
     };
     loadExts();
@@ -172,14 +141,17 @@ export function BrowseView() {
   }, []);
 
   const loadApiFeeds = useCallback(async () => {
+    const seq = ++feedLoadSeqRef.current;
     setApiFeedsLoading(true);
     setApiFeedError(null);
     try {
       const providers = await listProviders();
+      if (seq !== feedLoadSeqRef.current) return;
       const activeIds = new Set(providers.map((p) => p.id));
       setSelectedProviderDetail((cur) =>
         cur && !activeIds.has(cur.provider.id) ? null : cur
       );
+      setFeedBundles((cur) => pruneByActiveIds(cur, (b) => b.provider.id, activeIds));
       const feedProviders = providers.filter(
         (p) => p.hasHome || p.hasMovies || p.hasSeries
       );
@@ -212,6 +184,7 @@ export function BrowseView() {
           };
         })
       );
+      if (seq !== feedLoadSeqRef.current) return;
       const nextBundles: ProviderFeedBundle[] = [];
       for (const res of results) {
         if (res.status === "fulfilled") {
@@ -223,10 +196,13 @@ export function BrowseView() {
         setApiFeedError(errors[0] ?? null);
       }
     } catch (err: unknown) {
+      if (seq !== feedLoadSeqRef.current) return;
       setFeedBundles([]);
       setApiFeedError(err instanceof Error ? err.message : String(err));
     } finally {
-      setApiFeedsLoading(false);
+      if (seq === feedLoadSeqRef.current) {
+        setApiFeedsLoading(false);
+      }
     }
   }, []);
 
@@ -640,15 +616,17 @@ export function BrowseView() {
 
   if (selectedExtDetail) {
     return (
-      <ExtensionDetailPanel
-        extension={selectedExtDetail.extension}
-        itemUrl={selectedExtDetail.itemUrl}
-        itemTitle={selectedExtDetail.itemTitle}
-        itemPoster={selectedExtDetail.itemPoster}
-        initialEpisodeKey={selectedExtDetail.initialEpisodeKey}
-        backLabel="Back to Home"
-        onBack={() => setSelectedExtDetail(null)}
-      />
+      <div ref={scrollAnchorRef}>
+        <ExtensionDetailPanel
+          extension={selectedExtDetail.extension}
+          itemUrl={selectedExtDetail.itemUrl}
+          itemTitle={selectedExtDetail.itemTitle}
+          itemPoster={selectedExtDetail.itemPoster}
+          initialEpisodeKey={selectedExtDetail.initialEpisodeKey}
+          backLabel="Back to Home"
+          onBack={() => setSelectedExtDetail(null)}
+        />
+      </div>
     );
   }
 
@@ -664,19 +642,21 @@ export function BrowseView() {
       return true;
     });
     return (
-      <ProviderDetailPanel
-        provider={selectedProviderDetail.provider}
-        item={selectedProviderDetail.item}
-        initialEpisodeKey={selectedProviderDetail.initialEpisodeKey}
-        relatedItems={related}
-        onSelectRelated={(rel) =>
-          setSelectedProviderDetail({
-            provider: selectedProviderDetail.provider,
-            item: rel,
-          })
-        }
-        onBack={() => setSelectedProviderDetail(null)}
-      />
+      <div ref={scrollAnchorRef}>
+        <ProviderDetailPanel
+          provider={selectedProviderDetail.provider}
+          item={selectedProviderDetail.item}
+          initialEpisodeKey={selectedProviderDetail.initialEpisodeKey}
+          relatedItems={related}
+          onSelectRelated={(rel) =>
+            setSelectedProviderDetail({
+              provider: selectedProviderDetail.provider,
+              item: rel,
+            })
+          }
+          onBack={() => setSelectedProviderDetail(null)}
+        />
+      </div>
     );
   }
 
@@ -788,7 +768,7 @@ export function BrowseView() {
 
   if (isDiscoveryMode) {
     return (
-      <div className="space-y-7 pb-4">
+      <div ref={scrollAnchorRef} className="space-y-7 pb-4">
         <h1 className="sr-only">Home / Browse</h1>
 
         <HomeHeroBanner
@@ -939,7 +919,7 @@ export function BrowseView() {
             </div>
             <div className="scrollbar-none flex gap-3 overflow-x-auto pb-2 pt-0.5">
               {rail.items.map((item) => (
-                <ProviderFeedCard
+                <ProviderMediaCard
                   key={`${rail.key}-${item.id}`}
                   item={item}
                   className="w-[152px] shrink-0 sm:w-[168px]"
@@ -987,7 +967,7 @@ export function BrowseView() {
   }
 
   return (
-    <section aria-labelledby="browse-heading" className="space-y-4">
+    <section ref={scrollAnchorRef} aria-labelledby="browse-heading" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
           {activeSectionGroup && (
@@ -1035,7 +1015,7 @@ export function BrowseView() {
             </div>
             <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
               {items.map((item) => (
-                <ProviderFeedCard
+                <ProviderMediaCard
                   key={`cat-${provider.id}-${item.id}`}
                   item={item}
                   onSelect={() => setSelectedProviderDetail({ provider, item })}

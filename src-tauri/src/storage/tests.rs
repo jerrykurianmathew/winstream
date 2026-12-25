@@ -218,6 +218,27 @@ use super::*;
               ]
             },
             {
+              "id": "series-tagged-animation",
+              "title": "Attack on Titan",
+              "category": "series",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "genres": ["Animation", "Action", "Adventure"],
+              "seasons": [
+                {
+                  "seasonNumber": 1,
+                  "episodes": [
+                    {
+                      "episodeNumber": 1,
+                      "title": "Ep 1",
+                      "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                      "streamType": "hls"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
               "id": "plain-drama-movie",
               "title": "Midnight Drama",
               "category": "movies",
@@ -238,7 +259,24 @@ use super::*;
         let ids: Vec<&str> = anime_page.items.iter().map(|i| i.item_id.as_str()).collect();
         assert!(ids.contains(&"direct-anime"));
         assert!(ids.contains(&"series-tagged-anime"));
+        assert!(ids.contains(&"series-tagged-animation"));
         assert!(!ids.contains(&"plain-drama-movie"));
+
+        // Confirming an Animation-tagged title is Western (is_anime = false) excludes it
+        db.update_media_anime_flag("anime-filter-repo", "series-tagged-animation", false)
+            .expect("mark non-anime");
+        let after_false = db.query_catalog("", "anime", 50, 0).expect("query anime after false");
+        let ids_after_false: Vec<&str> = after_false.items.iter().map(|i| i.item_id.as_str()).collect();
+        assert!(!ids_after_false.contains(&"series-tagged-animation"));
+
+        // Confirming it via imdb_id as anime (is_anime = true) brings it back
+        db.update_media_enrichment("anime-filter-repo", "series-tagged-animation", &[], Some("tt2560140"))
+            .expect("set imdb id");
+        db.update_anime_flag_by_imdb("tt2560140", true)
+            .expect("mark anime by imdb");
+        let after_true = db.query_catalog("", "anime", 50, 0).expect("query anime after true");
+        let ids_after_true: Vec<&str> = after_true.items.iter().map(|i| i.item_id.as_str()).collect();
+        assert!(ids_after_true.contains(&"series-tagged-animation"));
     }
 
     #[test]
@@ -654,4 +692,160 @@ use super::*;
             .unwrap();
         assert_eq!(refreshed.item_count, 0);
         assert!(db.query_catalog("", "all", 50, 0).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn bulk_progress_sources_and_indexed_simkl_matching_work_without_deleted_rows() {
+        let db = Database::open_in_memory().expect("open db");
+        let repo_json = r#"{
+          "repoVersion": 1,
+          "id": "bulk-opt-repo",
+          "name": "Bulk Opt Repo",
+          "items": [
+            {
+              "id": "show-1",
+              "title": "Dune Prophecy",
+              "category": "series",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "year": 2024,
+              "externalIds": { "imdbId": "tt10466872" },
+              "sources": [
+                {
+                  "label": "Root Fallback",
+                  "url": "https://cdn.example.com/root.m3u8",
+                  "streamType": "hls",
+                  "quality": "1080p"
+                }
+              ],
+              "seasons": [
+                {
+                  "seasonNumber": 1,
+                  "episodes": [
+                    {
+                      "episodeNumber": 1,
+                      "title": "Episode 1",
+                      "streamUrl": "https://cdn.example.com/s1e1.m3u8",
+                      "streamType": "hls",
+                      "quality": "1080p"
+                    },
+                    {
+                      "episodeNumber": 2,
+                      "title": "Episode 2",
+                      "streamUrl": "https://cdn.example.com/s1e2.m3u8",
+                      "streamType": "hls",
+                      "quality": "720p"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "movie-1",
+              "title": "Interstellar",
+              "category": "movies",
+              "quality": "4K",
+              "aspectRatio": "2:3",
+              "year": 2014,
+              "streamUrl": "https://cdn.example.com/interstellar.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+        let parsed: PluginRepository = serde_json::from_str(repo_json).expect("parse repo");
+        db.add_parsed_repository(&parsed, "local", None, repo_json)
+            .expect("add repo");
+
+        let e1 = db
+            .record_history_launch(
+                "bulk-opt-repo",
+                "show-1",
+                Some("S01E01"),
+                "Dune Prophecy",
+                Some("Episode 1"),
+                "https://cdn.example.com/s1e1.m3u8",
+                StreamType::Hls,
+                &QualityBadge::Fhd1080p,
+                MediaCategory::Series,
+                None,
+                120.0,
+            )
+            .expect("record e1");
+        db.update_watch_progress("bulk-opt-repo", "show-1", Some("S01E01"), 240.0, 3000.0, false)
+            .expect("update e1");
+
+        // Record then soft-delete movie history so bulk query must ignore it
+        let m1 = db
+            .record_history_launch(
+                "bulk-opt-repo",
+                "movie-1",
+                None,
+                "Interstellar",
+                None,
+                "https://cdn.example.com/interstellar.m3u8",
+                StreamType::Hls,
+                &QualityBadge::Uhd4k,
+                MediaCategory::Movies,
+                None,
+                60.0,
+            )
+            .expect("record m1");
+        db.remove_history_entry(&m1.id).expect("soft delete m1");
+
+        let page = db.query_catalog("", "all", 50, 0).expect("query catalog");
+        let show = page.items.iter().find(|i| i.item_id == "show-1").unwrap();
+        assert_eq!(show.progress_secs, Some(240.0));
+        assert_eq!(show.episode_key.as_deref(), Some("S01E01"));
+
+        let movie = page.items.iter().find(|i| i.item_id == "movie-1").unwrap();
+        assert!(movie.progress_secs.is_none(), "soft-deleted history must not appear on catalog item");
+
+        // Detail returns root source + partitioned episode sources + progress
+        let detail = db.get_media_detail("bulk-opt-repo", "show-1").expect("detail");
+        assert_eq!(detail.sources.len(), 1);
+        assert_eq!(detail.seasons[0].episodes[0].sources[0].url, "https://cdn.example.com/s1e1.m3u8");
+        assert_eq!(detail.seasons[0].episodes[0].position_secs, 240.0);
+        assert_eq!(detail.seasons[0].episodes[1].sources[0].url, "https://cdn.example.com/s1e2.m3u8");
+        assert_eq!(detail.seasons[0].episodes[1].position_secs, 0.0);
+        let _ = e1;
+
+        // Indexed Simkl lookup matches by imdb_id and normalized title + ±1 year tolerance
+        db.replace_simkl_items(&[
+            SimklListItem {
+                simkl_id: 901,
+                media_type: "shows".to_string(),
+                status: SimklStatus::Watching,
+                title: "Different Title".to_string(),
+                year: Some(2024),
+                poster_url: None,
+                imdb_id: Some("tt10466872".to_string()),
+                tmdb_id: None,
+                mal_id: None,
+                watched_episodes: 1,
+                total_episodes: Some(6),
+                updated_at: None,
+                matched_item: None,
+            },
+            SimklListItem {
+                simkl_id: 902,
+                media_type: "movies".to_string(),
+                status: SimklStatus::Completed,
+                title: "Interstellar!".to_string(),
+                year: Some(2015),
+                poster_url: None,
+                imdb_id: None,
+                tmdb_id: None,
+                mal_id: None,
+                watched_episodes: 1,
+                total_episodes: Some(1),
+                updated_at: None,
+                matched_item: None,
+            },
+        ], true)
+        .expect("seed simkl items");
+        let lib = db.get_library_snapshot().expect("library snapshot");
+        let by_imdb = lib.simkl_items.iter().find(|s| s.simkl_id == 901).unwrap();
+        assert_eq!(by_imdb.matched_item.as_ref().map(|m| m.item_id.as_str()), Some("show-1"));
+        let by_title = lib.simkl_items.iter().find(|s| s.simkl_id == 902).unwrap();
+        assert_eq!(by_title.matched_item.as_ref().map(|m| m.item_id.as_str()), Some("movie-1"));
     }

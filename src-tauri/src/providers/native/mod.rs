@@ -389,6 +389,27 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
     }
 }
 
+pub fn public_redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            return attempt.error("Too many redirects");
+        }
+        let target = attempt.url();
+        if let Err(msg) = crate::repo::validate_public_http_url(target.as_str(), "redirect url") {
+            return attempt.error(msg);
+        }
+        if target.scheme() == "http"
+            && attempt
+                .previous()
+                .last()
+                .is_some_and(|prev| prev.scheme() == "https")
+        {
+            return attempt.error("Blocked HTTPS to HTTP redirect downgrade");
+        }
+        attempt.follow()
+    })
+}
+
 pub fn build_native_http_client(
     timeout_secs: u64,
     connect_timeout_secs: u64,

@@ -85,6 +85,8 @@ export function HomeHeroBanner({
         <img
           src={validBackdrop}
           alt={active.title}
+          fetchPriority="high"
+          decoding="async"
           onError={() => markFailed(validBackdrop)}
           className="absolute inset-0 h-full w-full object-cover object-center transition-opacity duration-300"
         />
@@ -93,6 +95,8 @@ export function HomeHeroBanner({
           src={validPoster}
           alt=""
           aria-hidden="true"
+          fetchPriority="high"
+          decoding="async"
           onError={() => markFailed(validPoster)}
           className="absolute inset-0 h-full w-full scale-110 object-cover object-center opacity-35 blur-2xl"
         />

@@ -256,6 +256,11 @@ pub async fn get_media_detail(
             if detail.item.year.is_none() {
                 detail.item.year = meta.year;
             }
+            if let Some(is_anime) = meta.is_anime {
+                let _ = state
+                    .db
+                    .update_media_anime_flag(&plugin_id, &item_id, is_anime);
+            }
             if detail.item.external_ids.imdb_id.is_none() && meta.imdb_id.is_some() {
                 detail.item.external_ids.imdb_id = meta.imdb_id;
             }
@@ -1076,6 +1081,8 @@ pub async fn enrich_catalog_languages(
     let addons = Arc::new(state.db.list_enabled_stremio_manifests()?);
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
+        .redirect(crate::providers::native::public_redirect_policy(5))
+        .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
         .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
@@ -1323,6 +1330,8 @@ pub struct ImportBackupSummary {
     pub history_restored: usize,
     pub playlists_restored: usize,
     pub settings_restored: bool,
+    pub providers_restored: usize,
+    pub extension_repos_restored: usize,
 }
 
 #[tauri::command]
@@ -1466,12 +1475,34 @@ pub fn import_full_backup(
         }
     }
 
+    let mut providers_restored = 0usize;
+    if let Some(ps_val) = root.get("providerState") {
+        if let Ok(ps) =
+            serde_json::from_value::<crate::providers::ProviderBackupState>(ps_val.clone())
+        {
+            if let Ok(n) = state.providers.import_backup_state(&ps) {
+                providers_restored = n;
+            }
+        }
+    }
+
+    let mut extension_repos_restored = 0usize;
+    if let Some(ext_val) = root.get("extensionRepoUrls") {
+        if let Ok(urls) = serde_json::from_value::<Vec<String>>(ext_val.clone()) {
+            if let Ok(n) = state.extensions.import_repo_urls(&urls) {
+                extension_repos_restored = n;
+            }
+        }
+    }
+
     Ok(ImportBackupSummary {
         repositories_restored,
         repositories_skipped,
         history_restored,
         playlists_restored,
         settings_restored,
+        providers_restored,
+        extension_repos_restored,
     })
 }
 
@@ -1482,13 +1513,17 @@ pub fn export_full_backup(state: State<'_, AppState>) -> Result<String, AppError
     let history = state.db.list_history(500)?;
     let playlists = state.db.list_synced_playlists()?;
     let settings = state.db.get_settings()?;
+    let provider_state = state.providers.export_backup_state();
+    let extension_repo_urls = state.extensions.export_repo_urls();
     let payload = serde_json::json!({
-        "backupVersion": 1,
+        "backupVersion": 2,
         "exportedAt": chrono::Utc::now().to_rfc3339(),
         "repositories": repos_val,
         "history": history,
         "syncedPlaylists": playlists,
         "settings": settings,
+        "providerState": provider_state,
+        "extensionRepoUrls": extension_repo_urls,
     });
     serde_json::to_string_pretty(&payload).map_err(AppError::from)
 }

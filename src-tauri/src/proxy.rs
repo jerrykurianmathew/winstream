@@ -73,7 +73,7 @@ fn build_relaxed_session_client(allow_bdix: bool) -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
-fn match_bdix_allowlist(
+pub(crate) fn match_bdix_allowlist(
     raw_url: &str,
     allowlist: &[(UrlOrigin, Option<String>)],
 ) -> Option<(UrlOrigin, Option<String>)> {

@@ -354,12 +354,15 @@ export function EmbeddedMpvHud() {
   const malId = snapshot?.request.externalIds?.malId;
   const epNum = snapshot?.request.episodeNumber;
   const sessionDuration = snapshot?.duration ?? 0;
+  const sessionDurationRef = useRef(sessionDuration);
+  sessionDurationRef.current = sessionDuration;
   useEffect(() => {
     autoSkippedRef.current.clear();
     setAniskipIntervals([]);
     if (!malId || !epNum) return;
     let cancelled = false;
-    void fetchSkipTimes(malId, epNum, sessionDuration > 10 ? sessionDuration : undefined)
+    const dur = sessionDurationRef.current;
+    void fetchSkipTimes(malId, epNum, dur > 10 ? dur : undefined)
       .then((res) => {
         if (!cancelled) setAniskipIntervals(res);
       })
@@ -374,13 +377,15 @@ export function EmbeddedMpvHud() {
     return extractChapterSkipIntervals(snapshot?.chapters, snapshot?.duration ?? 0);
   }, [aniskipIntervals, snapshot?.chapters, snapshot?.duration]);
 
+  const currentPlaybackTime = snapshot?.currentTime ?? null;
   const activeSkipInterval = useMemo<SkipInterval | null>(() => {
-    if (!snapshot) return null;
-    const t = snapshot.currentTime;
+    if (currentPlaybackTime === null) return null;
     return (
-      skipIntervals.find((iv) => t >= iv.startSecs && t < iv.endSecs - 1.5) ?? null
+      skipIntervals.find(
+        (iv) => currentPlaybackTime >= iv.startSecs && currentPlaybackTime < iv.endSecs - 1.5
+      ) ?? null
     );
-  }, [skipIntervals, snapshot?.currentTime]);
+  }, [skipIntervals, currentPlaybackTime]);
 
   useEffect(() => {
     if (!activeSkipInterval || !snapshot?.autoSkipIntro || !snapshot.playing) return;

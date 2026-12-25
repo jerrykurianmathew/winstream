@@ -26,6 +26,10 @@ pub struct EnrichedMetadata {
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub is_anime: bool,
+    #[serde(default)]
     pub cast: Vec<String>,
     #[serde(default)]
     pub directors: Vec<String>,
@@ -62,8 +66,21 @@ pub struct StreamHealthProbeResult {
 fn shared_client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     match CLIENT.get_or_init(|| {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects");
+            }
+            if let Err(msg) =
+                crate::repo::validate_public_http_url(attempt.url().as_str(), "redirect url")
+            {
+                return attempt.error(msg);
+            }
+            attempt.follow()
+        });
         Client::builder()
             .timeout(Duration::from_secs(8))
+            .redirect(redirect_policy)
+            .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
             .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("Failed to initialize enrichment HTTP client: {e}"))
@@ -76,9 +93,21 @@ fn shared_client() -> Result<&'static Client, String> {
 fn probe_client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     match CLIENT.get_or_init(|| {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects");
+            }
+            if let Err(msg) =
+                crate::repo::validate_public_http_url(attempt.url().as_str(), "redirect url")
+            {
+                return attempt.error(msg);
+            }
+            attempt.follow()
+        });
         Client::builder()
             .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(redirect_policy)
+            .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
             .build()
             .map_err(|e| format!("Failed to initialize probe HTTP client: {e}"))
     }) {
@@ -171,6 +200,12 @@ fn parse_cinemeta_detail(meta: &Value, imdb_id: String) -> EnrichedMetadata {
         })
         .or_else(|| extract_year_from_release(meta.get("releaseInfo").and_then(Value::as_str)));
     let genres = extract_string_vec(meta.get("genres").or_else(|| meta.get("genre")), 6);
+    let country = meta
+        .get("country")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_anime = is_japanese_animation(&genres, country.as_deref());
     let cast = extract_string_vec(meta.get("cast"), 8);
     let directors = extract_string_vec(meta.get("director"), 4);
 
@@ -200,10 +235,26 @@ fn parse_cinemeta_detail(meta: &Value, imdb_id: String) -> EnrichedMetadata {
         description,
         year,
         genres,
+        country,
+        is_anime,
         cast,
         directors,
         trailer_url,
     }
+}
+
+pub fn is_japanese_animation(genres: &[String], country: Option<&str>) -> bool {
+    let has_anime_tag = genres
+        .iter()
+        .any(|g| g.to_ascii_lowercase().contains("anime"));
+    if has_anime_tag {
+        return true;
+    }
+    let has_animation = genres
+        .iter()
+        .any(|g| g.to_ascii_lowercase().contains("animation"));
+    let from_japan = country.is_some_and(|c| c.to_ascii_lowercase().contains("japan"));
+    has_animation && from_japan
 }
 
 pub fn parse_aniskip_response(body: &Value) -> Vec<SkipInterval> {
@@ -360,6 +411,11 @@ pub async fn resolve_metadata_for_title(
         _ => parse_cinemeta_detail(fallback_meta, imdb_id),
     };
 
+    if detail.country.is_some() || detail.is_anime {
+        if let Some(ref tt) = detail.imdb_id {
+            let _ = db.update_anime_flag_by_imdb(tt, detail.is_anime);
+        }
+    }
     if let Ok(raw) = serde_json::to_string(&detail) {
         let _ = db.set_external_cache(&cache_key, &raw, now_ms);
     }
@@ -532,5 +588,19 @@ mod tests {
             normalize_title_for_match("Interstellar (2014)"),
             "interstellar"
         );
+    }
+
+    #[test]
+    fn distinguishes_japanese_animation_from_western_animation() {
+        assert!(is_japanese_animation(
+            &["Animation".to_string(), "Action".to_string()],
+            Some("Japan")
+        ));
+        assert!(is_japanese_animation(&["Anime".to_string()], None));
+        assert!(!is_japanese_animation(
+            &["Animation".to_string(), "Comedy".to_string()],
+            Some("United States")
+        ));
+        assert!(!is_japanese_animation(&["Drama".to_string()], Some("Japan")));
     }
 }

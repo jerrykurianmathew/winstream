@@ -252,6 +252,7 @@ pub fn build_extension_http_client() -> Result<Client, String> {
     Client::builder()
         .cookie_store(true)
         .redirect(redirect_policy)
+        .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")

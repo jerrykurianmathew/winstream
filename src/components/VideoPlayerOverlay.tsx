@@ -138,7 +138,14 @@ export function VideoPlayerOverlay() {
 
   const request = activePlayback?.request ?? null;
   const sources = activePlayback?.sources ?? [];
-  const episodes = activePlayback?.episodes ?? [];
+  const episodes = useMemo(
+    () => activePlayback?.episodes ?? [],
+    [activePlayback?.episodes]
+  );
+  const requestRef = useRef(request);
+  requestRef.current = request;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
 
   // Overlay live per-episode progress so menus reflect >= threshold completion immediately
   const mergedEpisodes = useMemo<EpisodeDetail[]>(
@@ -256,7 +263,7 @@ export function VideoPlayerOverlay() {
         // Ignore outside Tauri container
       }
     })();
-  }, [closeBuiltInPlayer, flushProgress]);
+  }, [closeBuiltInPlayer, currentTime, duration, flushProgress, settings.scrobbleThreshold]);
 
   const handleHandoffMpv = useCallback(async () => {
     const pos = videoRef.current?.currentTime ?? currentTime;
@@ -309,15 +316,16 @@ export function VideoPlayerOverlay() {
     setHlsAudioTracks([]);
     setActiveHlsAudioIdx(-1);
     setActiveExtSubIdx(-1);
-    setCurrentTime(request?.resumeSecs ?? 0);
+    setCurrentTime(requestRef.current?.resumeSecs ?? 0);
     setDuration(0);
     setBufferedEnd(0);
   }, [request?.streamUrl, request?.episodeKey]);
 
   // Record launch in watch history + Simkl scrobble start
   useEffect(() => {
-    if (!request) return;
-    void recordPlaybackStart(request).catch(() => {});
+    const req = requestRef.current;
+    if (!req) return;
+    void recordPlaybackStart(req).catch(() => {});
   }, [request?.pluginId, request?.itemId, request?.episodeKey, request?.streamUrl]);
 
   // Resolve playback URL (direct first unless custom HTTP headers require proxy)
@@ -634,7 +642,8 @@ export function VideoPlayerOverlay() {
     setAniskipIntervals([]);
     if (!reqMalId || !reqEpNum) return;
     let cancelled = false;
-    void fetchSkipTimes(reqMalId, reqEpNum, duration > 10 ? duration : undefined)
+    const dur = durationRef.current;
+    void fetchSkipTimes(reqMalId, reqEpNum, dur > 10 ? dur : undefined)
       .then((res) => {
         if (!cancelled) setAniskipIntervals(res);
       })

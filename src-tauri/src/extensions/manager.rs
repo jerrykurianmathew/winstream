@@ -7,7 +7,7 @@ use crate::extensions::runtime::{
     build_extension_http_client, load_prefs_public, normalize_detail, normalize_preferences,
     normalize_search_page, normalize_video_list, run_extension_call, save_prefs_public,
 };
-use crate::repo::validate_http_url;
+use crate::repo::validate_public_http_url;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -52,6 +52,8 @@ impl ExtensionManager {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
+            .redirect(crate::providers::native::public_redirect_policy(5))
+            .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
             .user_agent("WinStream/0.3")
             .build()
             .map_err(|e| format!("Failed initializing extension manager HTTP client: {e}"))?;
@@ -150,7 +152,7 @@ impl ExtensionManager {
     }
 
     async fn fetch_repo_manifests(&self, url: &str) -> Result<Vec<ExtManifest>, String> {
-        let valid_url = validate_http_url(url, "repository url")?;
+        let valid_url = validate_public_http_url(url, "repository url")?;
         let resp = self
             .http
             .get(&valid_url)
@@ -171,7 +173,7 @@ impl ExtensionManager {
     }
 
     pub async fn add_repo(&self, url: String) -> Result<ExtRepo, String> {
-        let valid_url = validate_http_url(url.trim(), "repository url")?;
+        let valid_url = validate_public_http_url(url.trim(), "repository url")?;
         let manifests = self.fetch_repo_manifests(&valid_url).await?;
         let _ = self.base_dir.exists();
         let mut repos = self.list_repos();
@@ -247,7 +249,7 @@ impl ExtensionManager {
             let repo_url = repo.url.clone();
             join_set.spawn(async move {
                 let res = async {
-                    let valid_url = validate_http_url(&repo_url, "repository url")?;
+                    let valid_url = validate_public_http_url(&repo_url, "repository url")?;
                     let resp = http
                         .get(&valid_url)
                         .send()
@@ -364,7 +366,7 @@ impl ExtensionManager {
                 .ok_or_else(|| format!("Extension '{safe_id}' not found in added repositories"))?,
         };
 
-        let script_url = validate_http_url(&target.source_code_url, "extension script url")?;
+        let script_url = validate_public_http_url(&target.source_code_url, "extension script url")?;
         let resp = self
             .http
             .get(&script_url)
@@ -570,12 +572,43 @@ impl ExtensionManager {
         Ok(())
     }
 
+    pub fn export_repo_urls(&self) -> Vec<String> {
+        self.list_repos().into_iter().map(|r| r.url).collect()
+    }
+
+    pub fn import_repo_urls(&self, urls: &[String]) -> Result<usize, String> {
+        let mut repos = self.list_repos();
+        let mut added = 0usize;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for raw in urls {
+            let Ok(valid) = validate_public_http_url(raw.trim(), "repository url") else {
+                continue;
+            };
+            if repos.iter().any(|r| r.url == valid) {
+                continue;
+            }
+            repos.push(ExtRepo {
+                name: Self::derive_repo_name(&valid),
+                url: valid,
+                added_at: now_ms,
+                last_fetched_at: None,
+                last_error: None,
+                extension_count: 0,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.write_json_atomic(&self.repos_file, &repos)?;
+        }
+        Ok(added)
+    }
+
     pub fn merge_sync_repos(&self, repo_urls: Vec<String>) -> Result<Vec<ExtRepo>, String> {
         let mut repos = self.list_repos();
         let mut changed = false;
         let now_ms = chrono::Utc::now().timestamp_millis();
         for raw in repo_urls {
-            let Ok(valid) = validate_http_url(raw.trim(), "repository url") else {
+            let Ok(valid) = validate_public_http_url(raw.trim(), "repository url") else {
                 continue;
             };
             if repos.iter().any(|r| r.url == valid) {
@@ -871,6 +904,32 @@ mod tests {
             .expect("prefs");
         println!("AniKoto prefs count: {}", prefs.len());
         assert!(!prefs.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_and_import_repo_urls_deduplicates_and_rejects_private_urls() {
+        let dir = std::env::temp_dir().join(format!("ws_ext_backup_{}", uuid::Uuid::new_v4()));
+        let mgr = ExtensionManager::new(&dir).expect("init manager");
+        let urls = vec![
+            "https://example.com/owner/repo/anime_index.json".to_string(),
+            "https://example.com/owner/repo/anime_index.json".to_string(),
+            "http://127.0.0.1/local_index.json".to_string(),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "https://cdn.example.org/ext/index.json".to_string(),
+        ];
+        let added = mgr.import_repo_urls(&urls).expect("import urls");
+        assert_eq!(added, 2);
+
+        let exported = mgr.export_repo_urls();
+        assert_eq!(exported.len(), 2);
+        assert!(exported.contains(&"https://example.com/owner/repo/anime_index.json".to_string()));
+        assert!(exported.contains(&"https://cdn.example.org/ext/index.json".to_string()));
+
+        // Re-importing the same URLs adds zero duplicates.
+        let added_again = mgr.import_repo_urls(&exported).expect("re-import urls");
+        assert_eq!(added_again, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

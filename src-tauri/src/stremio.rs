@@ -31,6 +31,7 @@ pub struct StremioMetaResolved {
     pub poster_url: Option<String>,
     pub year: Option<i32>,
     pub audio_languages: Vec<String>,
+    pub is_anime: Option<bool>,
     pub seasons: Vec<SeasonDetail>,
 }
 
@@ -150,6 +151,8 @@ fn build_http_client(_timeout_secs: u64) -> Client {
                 .tcp_nodelay(true)
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(25))
+                .redirect(crate::providers::native::public_redirect_policy(5))
+                .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
                 .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_else(|_| Client::new())
@@ -470,9 +473,15 @@ pub async fn fetch_stremio_addon_with_stats(
                     && !sec_lower.contains("movie")
                     && !sec_lower.contains("series")
                     && !sec_lower.contains("all"));
+            let country = meta
+                .get("country")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let is_anime_flagged = m_type.eq_ignore_ascii_case("anime")
                 || section_is_anime
-                || genres.iter().any(|g| g.eq_ignore_ascii_case("anime"));
+                || genres.iter().any(|g| g.eq_ignore_ascii_case("anime"))
+                || crate::enrichment::is_japanese_animation(&genres, country);
             if is_anime_flagged {
                 if category != MediaCategory::Live {
                     category = MediaCategory::Anime;
@@ -985,6 +994,25 @@ fn parse_stremio_meta_value(meta: &Value) -> StremioMetaResolved {
         .and_then(Value::as_str)
         .unwrap_or("");
     let audio_languages = extract_meta_audio_languages(meta, meta_title);
+    let genres = extract_meta_genres(meta);
+    let country = meta
+        .get("country")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_anime = if genres
+        .iter()
+        .any(|g| g.to_ascii_lowercase().contains("anime"))
+        || meta_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("anime"))
+    {
+        Some(true)
+    } else if !genres.is_empty() && country.is_some() {
+        Some(crate::enrichment::is_japanese_animation(&genres, country))
+    } else {
+        None
+    };
 
     let mut seasons_map: std::collections::BTreeMap<u32, Vec<EpisodeDetail>> =
         std::collections::BTreeMap::new();
@@ -1057,6 +1085,7 @@ fn parse_stremio_meta_value(meta: &Value) -> StremioMetaResolved {
         poster_url,
         year,
         audio_languages,
+        is_anime,
         seasons,
     }
 }

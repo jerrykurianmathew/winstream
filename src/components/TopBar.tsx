@@ -1,9 +1,13 @@
-import { ChevronDown, Languages, Search, User, X } from "lucide-react";
+import { ChevronDown, Command, Languages, Search, User, X } from "lucide-react";
 import { useState } from "react";
 import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
-import { useAppStore } from "../store/useAppStore";
+import { useAppStore, useSearchInput } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
 import type { CategoryFilter } from "../types/media";
+
+interface TopBarProps {
+  onOpenPalette?: () => void;
+}
 
 const CATEGORY_PILLS: { id: CategoryFilter; label: string }[] = [
   { id: "all", label: "All" },
@@ -13,19 +17,17 @@ const CATEGORY_PILLS: { id: CategoryFilter; label: string }[] = [
   { id: "live", label: "Live" },
 ];
 
-export function TopBar() {
+export function TopBar({ onOpenPalette }: TopBarProps = {}) {
+  const { searchInput, setSearchInput, searchInputRef } = useSearchInput();
   const {
     activeView,
     setActiveView,
-    searchInput,
-    setSearchInput,
     categoryFilter,
     setCategoryFilter,
     languageFilter,
     setLanguageFilter,
     availableLanguages,
     untaggedLanguageCount,
-    searchInputRef,
   } = useAppStore();
   const { activeSyncProfile, syncStatus, setSyncModalOpen } = useSyncStore();
 
@@ -103,6 +105,19 @@ export function TopBar() {
             )
           )}
         </div>
+
+        {onOpenPalette && (
+          <button
+            type="button"
+            onClick={onOpenPalette}
+            aria-label="Open quick command palette"
+            title="Quick search & actions (Ctrl+K)"
+            className="hidden h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:inline-flex"
+          >
+            <Command className="h-3.5 w-3.5 text-indigo-400" />
+            <kbd className="font-mono text-[10px]">Ctrl+K</kbd>
+          </button>
+        )}
 
         <button
           type="button"

@@ -1,15 +1,26 @@
-import { Film, Loader2, Puzzle, Search, Tv } from "lucide-react";
+import { Loader2, Puzzle, Search, Tv } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
 import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
+import { ProviderMediaCard } from "../components/ProviderMediaCard";
 import { MediaGridSkeleton } from "../components/Skeletons";
+import { useDetailScrollRestore } from "../hooks/useDetailScrollRestore";
+import {
+  OPEN_EXT_DETAIL_EVENT,
+  OPEN_PROVIDER_DETAIL_EVENT,
+} from "../lib/commandActions";
 import {
   UNTAGGED_LANGUAGE_FILTER,
   providerItemMatchesLanguage,
 } from "../lib/languages";
+import {
+  isAnimeMediaItem,
+  isLiveMediaItem,
+  pruneByActiveIds,
+} from "../lib/providerHelpers";
 import {
   PROVIDERS_UPDATED_EVENT,
   getProviderFeed,
@@ -43,38 +54,11 @@ const ProviderCardGrid = memo(function ProviderCardGrid({
   return (
     <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
       {items.map((item) => (
-        <button
+        <ProviderMediaCard
           key={keyPrefix ? `${keyPrefix}-${item.id}` : item.id}
-          type="button"
-          onClick={() => onSelect(item)}
-          className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
-        >
-          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
-            {item.poster ? (
-              <img
-                src={item.poster}
-                alt={item.title}
-                loading="lazy"
-                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-                {item.mediaType === "tv" || item.mediaType === "series" ? (
-                  <Tv className="h-8 w-8" />
-                ) : (
-                  <Film className="h-8 w-8" />
-                )}
-              </div>
-            )}
-          </div>
-          <div className="p-2.5">
-            <p className="truncate text-[13px] font-semibold text-[#fafafa]">{item.title}</p>
-            <p className="mt-0.5 text-[11px] text-[#71717a]">
-              {item.mediaType === "tv" || item.mediaType === "series" ? "Series" : "Movie"}
-              {item.year ? ` · ${item.year}` : ""}
-            </p>
-          </div>
-        </button>
+          item={item}
+          onSelect={() => onSelect(item)}
+        />
       ))}
     </div>
   );
@@ -125,30 +109,81 @@ export function SearchView() {
   } | null>(null);
 
   const lastGlobalQueryRef = useRef(debouncedQuery.trim());
+  const selectedProviderIdRef = useRef(selectedProviderId);
+  selectedProviderIdRef.current = selectedProviderId;
+  const scrollAnchorRef = useRef<HTMLElement | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<{
     provider: ProviderInfo;
     item: ProviderMediaItem;
   } | null>(null);
 
+  useDetailScrollRestore(
+    Boolean(selectedDetail || selectedExtDetail || selectedGlobalExtDetail),
+    scrollAnchorRef
+  );
+
+  const consumePendingProviderDetail = useCallback((list: ProviderInfo[]) => {
+    const raw = window.sessionStorage.getItem("winstream.open_provider_detail");
+    if (!raw) return;
+    window.sessionStorage.removeItem("winstream.open_provider_detail");
+    try {
+      const parsed = JSON.parse(raw) as {
+        provider?: ProviderInfo;
+        item?: ProviderMediaItem;
+      };
+      if (
+        parsed.provider &&
+        parsed.item &&
+        list.some((p) => p.id === parsed.provider?.id)
+      ) {
+        setSelectedProviderId(parsed.provider.id);
+        setSelectedDetail({ provider: parsed.provider, item: parsed.item });
+      }
+    } catch {
+      // Ignore malformed sessionStorage payload
+    }
+  }, []);
+
   const loadProviders = useCallback(async () => {
     try {
       const list = await listProviders();
+      const activeIds = new Set(list.map((p) => p.id));
       setProviders(list);
+      setRawGlobalProviderResults((cur) =>
+        pruneByActiveIds(cur, (row) => row.provider.id, activeIds)
+      );
       setSelectedProviderId((prev) =>
-        prev !== "catalog" && !list.some((p) => p.id === prev) ? "catalog" : prev
+        prev !== "catalog" && !prev.startsWith("ext:") && !activeIds.has(prev)
+          ? "catalog"
+          : prev
       );
       setSelectedDetail((cur) =>
-        cur && !list.some((p) => p.id === cur.provider.id) ? null : cur
+        cur && !activeIds.has(cur.provider.id) ? null : cur
       );
+      consumePendingProviderDetail(list);
     } catch {
       // Keep local catalog available even if provider registry failed
     }
-  }, []);
+  }, [consumePendingProviderDetail]);
 
   const loadExtensions = useCallback(async () => {
     try {
       const list = (await extListInstalled()).filter((e) => e.enabled !== false);
+      const enabledIds = new Set(list.map((e) => e.id));
       setExtensions(list);
+      setRawGlobalExtResults((cur) =>
+        pruneByActiveIds(cur, (row) => row.ext.id, enabledIds)
+      );
+      setSelectedGlobalExtDetail((cur) =>
+        cur && !enabledIds.has(cur.ext.id) ? null : cur
+      );
+      if (selectedProviderIdRef.current.startsWith("ext:")) {
+        const currentExtId = selectedProviderIdRef.current.slice(4);
+        if (!enabledIds.has(currentExtId)) {
+          setSelectedExtDetail(null);
+          setSelectedProviderId("catalog");
+        }
+      }
       const pending = window.sessionStorage.getItem("winstream.active_ext_id");
       const pendingDetail = window.sessionStorage.getItem("winstream.open_ext_detail");
       if (pending && list.some((e) => e.id === pending)) {
@@ -182,9 +217,13 @@ export function SearchView() {
     };
     window.addEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
     window.addEventListener(EXTENSIONS_UPDATED_EVENT, onExtUpdated);
+    window.addEventListener(OPEN_PROVIDER_DETAIL_EVENT, onUpdated);
+    window.addEventListener(OPEN_EXT_DETAIL_EVENT, onExtUpdated);
     return () => {
       window.removeEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
       window.removeEventListener(EXTENSIONS_UPDATED_EVENT, onExtUpdated);
+      window.removeEventListener(OPEN_PROVIDER_DETAIL_EVENT, onUpdated);
+      window.removeEventListener(OPEN_EXT_DETAIL_EVENT, onExtUpdated);
     };
   }, [loadExtensions, loadProviders]);
 
@@ -416,18 +455,8 @@ export function SearchView() {
           const lower = item.mediaType.toLowerCase();
           if (categoryFilter === "movies" && lower !== "movie") return false;
           if (categoryFilter === "series" && lower !== "tv" && lower !== "series") return false;
-          if (categoryFilter === "anime") {
-            const isAnime =
-              lower === "anime" ||
-              (item.genres?.some((g) => g.toLowerCase().includes("anime")) ?? false) ||
-              (item.section?.toLowerCase().includes("anime") ?? false);
-            if (!isAnime) return false;
-          }
-          if (categoryFilter === "live") {
-            const isLive =
-              lower === "live" || (item.section?.toLowerCase().includes("live") ?? false);
-            if (!isLive) return false;
-          }
+          if (categoryFilter === "anime" && !isAnimeMediaItem(item)) return false;
+          if (categoryFilter === "live" && !isLiveMediaItem(item)) return false;
           return providerItemMatchesLanguage(
             item,
             languageFilter,
@@ -451,7 +480,7 @@ export function SearchView() {
     Boolean(debouncedQuery) || categoryFilter !== "all" || languageFilter !== "all";
 
   return (
-    <section aria-labelledby="search-heading" className="space-y-4">
+    <section ref={scrollAnchorRef} aria-labelledby="search-heading" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
           <h1 id="search-heading" className="text-[20px] font-semibold text-[#fafafa]">

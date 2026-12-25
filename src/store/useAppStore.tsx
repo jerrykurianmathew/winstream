@@ -95,12 +95,17 @@ interface PlayOptions {
   stremioType?: string;
 }
 
+interface SearchInputContextValue {
+  searchInput: string;
+  setSearchInput: (value: string) => void;
+  searchInputRef: React.RefObject<HTMLInputElement | null>;
+}
+
 interface AppStoreValue {
   bootstrapping: boolean;
   catalogLoading: boolean;
   activeView: NavView;
   sidebarCollapsed: boolean;
-  searchInput: string;
   debouncedQuery: string;
   categoryFilter: CategoryFilter;
   languageFilter: string;
@@ -211,6 +216,7 @@ const DEFAULT_DIAG: StorageDiagnostics = {
 };
 
 const AppStoreContext = createContext<AppStoreValue | null>(null);
+const SearchInputContext = createContext<SearchInputContextValue | null>(null);
 
 export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -278,6 +284,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     try {
       const state = await getBootstrapState();
       setRepositories(state.repositories);
+      const enabledRepoIds = new Set(
+        state.repositories.filter((r) => r.enabled).map((r) => r.id)
+      );
+      setDetailTarget((cur) =>
+        cur && !enabledRepoIds.has(cur.pluginId) ? null : cur
+      );
       setHistory(state.history);
       setLibrary(state.library);
       setSettings(state.settings);
@@ -332,7 +344,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   // Debounced search query -> SQLite FTS5
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput.trim());
+      startTransition(() => {
+        setDebouncedQuery(searchInput.trim());
+      });
     }, 180);
     return () => window.clearTimeout(timer);
   }, [searchInput]);
@@ -842,6 +856,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       pushToast,
       refreshAll,
       settings.audioPreference,
+      settings.autoSkipIntro,
       settings.defaultPlayer,
       settings.preferredAudioLang,
       settings.preferredSubtitleLang,
@@ -1320,7 +1335,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       catalogLoading,
       activeView,
       sidebarCollapsed,
-      searchInput,
       debouncedQuery,
       categoryFilter,
       languageFilter,
@@ -1394,7 +1408,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       catalogLoading,
       activeView,
       sidebarCollapsed,
-      searchInput,
       debouncedQuery,
       categoryFilter,
       languageFilter,
@@ -1453,7 +1466,28 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     ]
   );
 
-  return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;
+  const searchInputValue = useMemo<SearchInputContextValue>(
+    () => ({
+      searchInput,
+      setSearchInput,
+      searchInputRef,
+    }),
+    [searchInput, setSearchInput]
+  );
+
+  return (
+    <SearchInputContext.Provider value={searchInputValue}>
+      <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>
+    </SearchInputContext.Provider>
+  );
+}
+
+export function useSearchInput(): SearchInputContextValue {
+  const ctx = useContext(SearchInputContext);
+  if (!ctx) {
+    throw new Error("useSearchInput must be used inside AppStoreProvider");
+  }
+  return ctx;
 }
 
 export function useAppStore(): AppStoreValue {

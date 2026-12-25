@@ -352,23 +352,7 @@ impl Database {
         item_id: &str,
     ) -> Result<HashMap<String, (f64, f64, bool)>, AppError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT episode_key, position_secs, duration_secs, completed
-             FROM watch_history
-             WHERE plugin_id = ?1 AND item_id = ?2 AND episode_key != ''",
-        )?;
-        let rows = stmt.query_map(params![plugin_id, item_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)? != 0),
-            ))
-        })?;
-        let mut map = HashMap::new();
-        for r in rows {
-            let (k, v) = r?;
-            map.insert(k, v);
-        }
-        Ok(map)
+        query_episode_progress_map_conn(&conn, plugin_id, item_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -504,13 +488,24 @@ impl Database {
                 .and_then(|e| e.imdb_id.clone())
                 .or_else(|| prev.and_then(|p| p.imdb_id.clone()));
 
+            let initial_is_anime: Option<i64> = if item.category == MediaCategory::Anime
+                || ext.and_then(|e| e.mal_id).is_some()
+                || effective_genres
+                    .iter()
+                    .any(|g| g.to_ascii_lowercase().contains("anime"))
+            {
+                Some(1)
+            } else {
+                None
+            };
+
             tx.execute(
                 "INSERT INTO media_items (
                     plugin_id, item_id, title, category, description, poster_url, aspect_ratio,
                     quality, stream_type, stream_url, year, duration_label,
                     simkl_id, imdb_id, tmdb_id, mal_id,
-                    section, backdrop_url, rating, genres_json, audio_languages_json, sort_order, stremio_type
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                    section, backdrop_url, rating, genres_json, audio_languages_json, sort_order, stremio_type, is_anime
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 ON CONFLICT(plugin_id, item_id) DO UPDATE SET
                     title = excluded.title,
                     category = excluded.category,
@@ -532,7 +527,8 @@ impl Database {
                     genres_json = COALESCE(excluded.genres_json, media_items.genres_json),
                     audio_languages_json = COALESCE(excluded.audio_languages_json, media_items.audio_languages_json),
                     sort_order = excluded.sort_order,
-                    stremio_type = COALESCE(excluded.stremio_type, media_items.stremio_type)",
+                    stremio_type = COALESCE(excluded.stremio_type, media_items.stremio_type),
+                    is_anime = COALESCE(excluded.is_anime, media_items.is_anime)",
                 params![
                     repo.id,
                     item.id,
@@ -557,6 +553,7 @@ impl Database {
                     audio_languages_json,
                     sort_idx as i64,
                     item.stremio_type,
+                    initial_is_anime,
                 ],
             )?;
 
@@ -775,7 +772,16 @@ impl Database {
                  JOIN repositories r ON r.id = m.plugin_id
                  WHERE r.enabled = 1
                    AND (?1 IS NULL OR m.category = ?1)
-                   AND (?2 = 0 OR m.category = 'anime' OR lower(coalesce(m.genres_json, '')) LIKE '%anime%' OR lower(coalesce(m.section, '')) LIKE '%anime%' OR m.mal_id IS NOT NULL)
+                   AND (?2 = 0
+                        OR m.is_anime = 1
+                        OR m.category = 'anime'
+                        OR lower(coalesce(m.genres_json, '')) LIKE '%anime%'
+                        OR lower(coalesce(m.section, '')) LIKE '%anime%'
+                        OR m.mal_id IS NOT NULL
+                        OR (m.is_anime IS NULL AND (
+                            lower(coalesce(m.genres_json, '')) LIKE '%animation%'
+                            OR lower(coalesce(m.section, '')) LIKE '%animation%'
+                        )))
                  ORDER BY r.name COLLATE NOCASE ASC, m.sort_order ASC
                  LIMIT ?3 OFFSET ?4",
             )?;
@@ -799,7 +805,16 @@ impl Database {
                  WHERE media_items_fts MATCH ?1
                    AND r.enabled = 1
                    AND (?2 IS NULL OR m.category = ?2)
-                   AND (?3 = 0 OR m.category = 'anime' OR lower(coalesce(m.genres_json, '')) LIKE '%anime%' OR lower(coalesce(m.section, '')) LIKE '%anime%' OR m.mal_id IS NOT NULL)
+                   AND (?3 = 0
+                        OR m.is_anime = 1
+                        OR m.category = 'anime'
+                        OR lower(coalesce(m.genres_json, '')) LIKE '%anime%'
+                        OR lower(coalesce(m.section, '')) LIKE '%anime%'
+                        OR m.mal_id IS NOT NULL
+                        OR (m.is_anime IS NULL AND (
+                            lower(coalesce(m.genres_json, '')) LIKE '%animation%'
+                            OR lower(coalesce(m.section, '')) LIKE '%animation%'
+                        )))
                  ORDER BY bm25(media_items_fts), m.title COLLATE NOCASE ASC
                  LIMIT ?4 OFFSET ?5",
             )?;
@@ -822,7 +837,16 @@ impl Database {
                  JOIN repositories r ON r.id = m.plugin_id
                  WHERE r.enabled = 1
                    AND (?1 IS NULL OR m.category = ?1)
-                   AND (?2 = 0 OR m.category = 'anime' OR lower(coalesce(m.genres_json, '')) LIKE '%anime%' OR lower(coalesce(m.section, '')) LIKE '%anime%' OR m.mal_id IS NOT NULL)
+                   AND (?2 = 0
+                        OR m.is_anime = 1
+                        OR m.category = 'anime'
+                        OR lower(coalesce(m.genres_json, '')) LIKE '%anime%'
+                        OR lower(coalesce(m.section, '')) LIKE '%anime%'
+                        OR m.mal_id IS NOT NULL
+                        OR (m.is_anime IS NULL AND (
+                            lower(coalesce(m.genres_json, '')) LIKE '%animation%'
+                            OR lower(coalesce(m.section, '')) LIKE '%animation%'
+                        )))
                    AND (lower(m.title) LIKE ?3 OR lower(coalesce(m.description, '')) LIKE ?3 OR lower(r.name) LIKE ?3)
                  ORDER BY m.title COLLATE NOCASE ASC
                  LIMIT ?4 OFFSET ?5",
@@ -836,13 +860,22 @@ impl Database {
             }
         }
 
-        // Attach latest watch progress for each item
-        for item in &mut items {
-            if let Some((pos, dur, comp, ep_key)) = query_latest_progress(&conn, &item.plugin_id, &item.item_id)? {
-                item.progress_secs = Some(pos);
-                item.duration_secs = Some(dur);
-                item.completed = comp;
-                item.episode_key = if ep_key.is_empty() { None } else { Some(ep_key) };
+        // Attach latest non-deleted watch progress in a single bulk query
+        if !items.is_empty() {
+            let latest_progress = query_all_latest_progress(&conn)?;
+            for item in &mut items {
+                if let Some((pos, dur, comp, ep_key)) =
+                    latest_progress.get(&(item.plugin_id.clone(), item.item_id.clone()))
+                {
+                    item.progress_secs = Some(*pos);
+                    item.duration_secs = Some(*dur);
+                    item.completed = *comp;
+                    item.episode_key = if ep_key.is_empty() {
+                        None
+                    } else {
+                        Some(ep_key.clone())
+                    };
+                }
             }
         }
 
@@ -944,6 +977,33 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_media_anime_flag(
+        &self,
+        plugin_id: &str,
+        item_id: &str,
+        is_anime: bool,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE media_items SET is_anime = ?1 WHERE plugin_id = ?2 AND item_id = ?3",
+            params![if is_anime { 1i64 } else { 0i64 }, plugin_id, item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_anime_flag_by_imdb(&self, imdb_id: &str, is_anime: bool) -> Result<(), AppError> {
+        let trimmed = imdb_id.trim();
+        if !trimmed.starts_with("tt") {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE media_items SET is_anime = ?1 WHERE imdb_id = ?2",
+            params![if is_anime { 1i64 } else { 0i64 }, trimmed],
+        )?;
+        Ok(())
+    }
+
     pub fn get_media_detail(&self, plugin_id: &str, item_id: &str) -> Result<MediaDetail, AppError> {
         let conn = self.lock()?;
         let mut item = conn
@@ -971,7 +1031,9 @@ impl Database {
             item.episode_key = if ep_key.is_empty() { None } else { Some(ep_key) };
         }
 
-        let sources = query_sources(&conn, plugin_id, item_id, None, None)?;
+        let (sources, mut ep_sources_map) =
+            query_all_sources_for_item(&conn, plugin_id, item_id)?;
+        let ep_progress_map = query_episode_progress_map_conn(&conn, plugin_id, item_id)?;
 
         let mut ep_stmt = conn.prepare(
             "SELECT season_num, episode_num, season_title, title, duration_label
@@ -995,14 +1057,13 @@ impl Database {
         for row in ep_rows {
             let (season_num, ep_num, season_title, ep_title, duration_label) = row?;
             let episode_key = format!("S{season_num:02}E{ep_num:02}");
-            let ep_sources = query_sources(
-                &conn,
-                plugin_id,
-                item_id,
-                Some(season_num as i64),
-                Some(ep_num as i64),
-            )?;
-            let (pos, dur, comp) = query_episode_progress(&conn, plugin_id, item_id, &episode_key)?;
+            let ep_sources = ep_sources_map
+                .remove(&(season_num, ep_num))
+                .unwrap_or_default();
+            let (pos, dur, comp) = ep_progress_map
+                .get(&episode_key)
+                .copied()
+                .unwrap_or((0.0, 0.0, false));
             let entry = seasons_map
                 .entry(season_num)
                 .or_insert_with(|| (season_title.clone(), Vec::new()));
@@ -1620,10 +1681,11 @@ impl Database {
             })
         })?;
 
+        let lookup_index = CatalogLookupIndex::new(&catalog);
         let mut simkl_items = Vec::new();
         for row in rows {
             let mut entry = row?;
-            entry.matched_item = find_matching_catalog_item(&catalog, &entry);
+            entry.matched_item = lookup_index.find(&entry);
             simkl_items.push(entry);
         }
 

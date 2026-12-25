@@ -1,6 +1,5 @@
 import { AlertCircle, FileUp, Link2, Sparkles, X } from "lucide-react";
 import { useState } from "react";
-import { validateRepoJsonText } from "../lib/plugins/schema";
 import { parseIpcError } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 
@@ -106,6 +105,7 @@ export function AddRepoModal() {
           ("resources" in parsedObj && !("repoVersion" in parsedObj)));
 
       if (!isKnownForeignJson) {
+        const { validateRepoJsonText } = await import("../lib/plugins/schema");
         const checked = validateRepoJsonText(trimmedContent);
         if (!checked.ok) {
           setErrorMsg(checked.error);

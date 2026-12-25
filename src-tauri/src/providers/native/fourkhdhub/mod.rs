@@ -196,6 +196,30 @@ impl MediaProvider for FourKHdHubProvider {
         "native"
     }
 
+    fn supported_feeds(&self) -> (bool, bool, bool) {
+        (true, true, true)
+    }
+
+    async fn get_feed(&self, feed: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        let html = self.fetch_cached_page("/").await?;
+        let all = parser::parse_search(&self.base_url, &html);
+        let filtered = match feed.trim().to_ascii_lowercase().as_str() {
+            "movies" => all
+                .into_iter()
+                .filter(|item| item.media_type.eq_ignore_ascii_case("movie"))
+                .collect(),
+            "series" => all
+                .into_iter()
+                .filter(|item| {
+                    let lower = item.media_type.to_ascii_lowercase();
+                    lower == "tv" || lower == "series"
+                })
+                .collect(),
+            _ => all,
+        };
+        Ok(filtered)
+    }
+
     async fn search(&self, query: &str) -> Result<Vec<ProviderMediaItem>, String> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -437,5 +461,37 @@ mod tests {
             streams[0].user_agent.as_deref(),
             Some(DEFAULT_BROWSER_UA)
         );
+    }
+
+    #[tokio::test]
+    async fn fourkhdhub_get_feed_returns_home_movies_and_series() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"<html><body>
+                  <a class="movie-card" href="/dune-part-two-movie-2024/"><img src="https://img.example/1.jpg"><h3 class="movie-card-title">Dune Part Two</h3><span class="movie-card-meta">2024</span></a>
+                  <a class="movie-card" href="/fallout-series-2024/"><img src="https://img.example/2.jpg"><h3 class="movie-card-title">Fallout</h3><span class="movie-card-meta">2024</span></a>
+                </body></html>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let provider =
+            FourKHdHubProvider::with_base_url(&format!("http://{addr}/"), true).expect("init");
+        assert_eq!(provider.supported_feeds(), (true, true, true));
+        let home = provider.get_feed("home").await.expect("home feed");
+        assert_eq!(home.len(), 2);
+        let movies = provider.get_feed("movies").await.expect("movies feed");
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].title, "Dune Part Two");
+        let series = provider.get_feed("series").await.expect("series feed");
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].title, "Fallout");
     }
 }

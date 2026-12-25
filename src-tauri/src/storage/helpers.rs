@@ -117,6 +117,7 @@ pub(super) fn ensure_media_items_columns(conn: &Connection) -> Result<(), AppErr
         ("audio_languages_json", "TEXT"),
         ("stremio_type", "TEXT"),
         ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
+        ("is_anime", "INTEGER"),
     ];
     for (col, ddl) in additions {
         if !existing.contains(col) {
@@ -284,7 +285,7 @@ pub(super) fn query_latest_progress(
     conn.query_row(
         "SELECT position_secs, duration_secs, completed, episode_key
          FROM watch_history
-         WHERE plugin_id = ?1 AND item_id = ?2
+         WHERE plugin_id = ?1 AND item_id = ?2 AND deleted_at IS NULL
          ORDER BY played_at DESC
          LIMIT 1",
         params![plugin_id, item_id],
@@ -294,63 +295,111 @@ pub(super) fn query_latest_progress(
     .map_err(AppError::from)
 }
 
-pub(super) fn query_episode_progress(
-    conn: &Connection,
-    plugin_id: &str,
-    item_id: &str,
-    episode_key: &str,
-) -> Result<(f64, f64, bool), AppError> {
-    let row = conn
-        .query_row(
-            "SELECT position_secs, duration_secs, completed
-             FROM watch_history
-             WHERE plugin_id = ?1 AND item_id = ?2 AND episode_key = ?3",
-            params![plugin_id, item_id, episode_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
-        )
-        .optional()?;
-    Ok(row.unwrap_or((0.0, 0.0, false)))
+pub(super) type LatestProgressEntry = (f64, f64, bool, String);
+pub(super) type LatestProgressMap = HashMap<(String, String), LatestProgressEntry>;
+pub(super) type ItemSourcesBundle = (Vec<StreamSource>, HashMap<(u32, u32), Vec<StreamSource>>);
+
+pub(super) fn query_all_latest_progress(conn: &Connection) -> Result<LatestProgressMap, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT plugin_id, item_id, position_secs, duration_secs, completed, episode_key
+         FROM watch_history
+         WHERE deleted_at IS NULL
+         ORDER BY played_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, i64>(4)? != 0,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (plugin_id, item_id, pos, dur, comp, ep_key) = r?;
+        map.entry((plugin_id, item_id))
+            .or_insert((pos, dur, comp, ep_key));
+    }
+    Ok(map)
 }
 
-pub(super) fn query_sources(
+pub(super) fn query_episode_progress_map_conn(
     conn: &Connection,
     plugin_id: &str,
     item_id: &str,
-    season_num: Option<i64>,
-    episode_num: Option<i64>,
-) -> Result<Vec<StreamSource>, AppError> {
+) -> Result<HashMap<String, (f64, f64, bool)>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT label, url, stream_type, quality, headers_json, subtitles_json
+        "SELECT episode_key, position_secs, duration_secs, completed
+         FROM watch_history
+         WHERE plugin_id = ?1 AND item_id = ?2 AND episode_key != '' AND deleted_at IS NULL",
+    )?;
+    let rows = stmt.query_map(params![plugin_id, item_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)? != 0),
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (k, v) = r?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+pub(super) fn query_all_sources_for_item(
+    conn: &Connection,
+    plugin_id: &str,
+    item_id: &str,
+) -> Result<ItemSourcesBundle, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT season_num, episode_num, label, url, stream_type, quality, headers_json, subtitles_json
          FROM stream_sources
          WHERE plugin_id = ?1 AND item_id = ?2
-           AND ((?3 IS NULL AND season_num IS NULL) OR season_num = ?3)
-           AND ((?4 IS NULL AND episode_num IS NULL) OR episode_num = ?4)
          ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map(params![plugin_id, item_id, season_num, episode_num], |row| {
-        let st: String = row.get(2)?;
-        let q: String = row.get(3)?;
-        let h_json: Option<String> = row.get(4)?;
-        let s_json: Option<String> = row.get(5)?;
+    let rows = stmt.query_map(params![plugin_id, item_id], |row| {
+        let season_num: Option<i64> = row.get(0)?;
+        let episode_num: Option<i64> = row.get(1)?;
+        let st: String = row.get(4)?;
+        let q: String = row.get(5)?;
+        let h_json: Option<String> = row.get(6)?;
+        let s_json: Option<String> = row.get(7)?;
         let headers: Option<HashMap<String, String>> =
             h_json.and_then(|s| serde_json::from_str(&s).ok());
         let subtitles: Option<Vec<SubtitleTrack>> =
             s_json.and_then(|s| serde_json::from_str(&s).ok());
-        Ok(StreamSource {
-            label: row.get(0)?,
-            url: row.get(1)?,
-            stream_type: StreamType::from_db(&st),
-            quality: QualityBadge::from_db(&q),
-            headers,
-            subtitles,
-        })
+        Ok((
+            season_num,
+            episode_num,
+            StreamSource {
+                label: row.get(2)?,
+                url: row.get(3)?,
+                stream_type: StreamType::from_db(&st),
+                quality: QualityBadge::from_db(&q),
+                headers,
+                subtitles,
+            },
+        ))
     })?;
 
-    let mut out = Vec::new();
+    let mut root_sources = Vec::new();
+    let mut ep_sources: HashMap<(u32, u32), Vec<StreamSource>> = HashMap::new();
     for r in rows {
-        out.push(r?);
+        let (s, e, src) = r?;
+        match (s, e) {
+            (Some(sn), Some(en)) if sn >= 0 && en >= 0 => {
+                ep_sources
+                    .entry((sn as u32, en as u32))
+                    .or_default()
+                    .push(src);
+            }
+            _ => root_sources.push(src),
+        }
     }
-    Ok(out)
+    Ok((root_sources, ep_sources))
 }
 
 pub(super) fn normalize_title(s: &str) -> String {
@@ -360,40 +409,86 @@ pub(super) fn normalize_title(s: &str) -> String {
         .collect()
 }
 
-pub(super) fn find_matching_catalog_item(catalog: &[CatalogItem], simkl: &SimklListItem) -> Option<CatalogItem> {
-    if let Some(found) = catalog.iter().find(|c| c.external_ids.simkl_id == Some(simkl.simkl_id)) {
-        return Some(found.clone());
-    }
-    if let Some(imdb) = &simkl.imdb_id {
-        if let Some(found) = catalog
-            .iter()
-            .find(|c| c.external_ids.imdb_id.as_deref() == Some(imdb.as_str()))
-        {
-            return Some(found.clone());
+pub(super) struct CatalogLookupIndex<'a> {
+    catalog: &'a [CatalogItem],
+    by_simkl: HashMap<u64, usize>,
+    by_imdb: HashMap<&'a str, usize>,
+    by_tmdb: HashMap<u64, usize>,
+    by_mal: HashMap<u64, usize>,
+    by_norm_title: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> CatalogLookupIndex<'a> {
+    pub(super) fn new(catalog: &'a [CatalogItem]) -> Self {
+        let mut by_simkl = HashMap::new();
+        let mut by_imdb = HashMap::new();
+        let mut by_tmdb = HashMap::new();
+        let mut by_mal = HashMap::new();
+        let mut by_norm_title: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (idx, item) in catalog.iter().enumerate() {
+            if let Some(id) = item.external_ids.simkl_id {
+                by_simkl.entry(id).or_insert(idx);
+            }
+            if let Some(ref imdb) = item.external_ids.imdb_id {
+                by_imdb.entry(imdb.as_str()).or_insert(idx);
+            }
+            if let Some(id) = item.external_ids.tmdb_id {
+                by_tmdb.entry(id).or_insert(idx);
+            }
+            if let Some(id) = item.external_ids.mal_id {
+                by_mal.entry(id).or_insert(idx);
+            }
+            let norm = normalize_title(&item.title);
+            if !norm.is_empty() {
+                by_norm_title.entry(norm).or_default().push(idx);
+            }
         }
-    }
-    if let Some(tmdb) = simkl.tmdb_id {
-        if let Some(found) = catalog.iter().find(|c| c.external_ids.tmdb_id == Some(tmdb)) {
-            return Some(found.clone());
-        }
-    }
-    if let Some(mal) = simkl.mal_id {
-        if let Some(found) = catalog.iter().find(|c| c.external_ids.mal_id == Some(mal)) {
-            return Some(found.clone());
+
+        Self {
+            catalog,
+            by_simkl,
+            by_imdb,
+            by_tmdb,
+            by_mal,
+            by_norm_title,
         }
     }
 
-    let target = normalize_title(&simkl.title);
-    catalog
-        .iter()
-        .find(|c| {
-            normalize_title(&c.title) == target
-                && match (c.year, simkl.year) {
+    pub(super) fn find(&self, simkl: &SimklListItem) -> Option<CatalogItem> {
+        if let Some(&idx) = self.by_simkl.get(&simkl.simkl_id) {
+            return Some(self.catalog[idx].clone());
+        }
+        if let Some(ref imdb) = simkl.imdb_id {
+            if let Some(&idx) = self.by_imdb.get(imdb.as_str()) {
+                return Some(self.catalog[idx].clone());
+            }
+        }
+        if let Some(tmdb) = simkl.tmdb_id {
+            if let Some(&idx) = self.by_tmdb.get(&tmdb) {
+                return Some(self.catalog[idx].clone());
+            }
+        }
+        if let Some(mal) = simkl.mal_id {
+            if let Some(&idx) = self.by_mal.get(&mal) {
+                return Some(self.catalog[idx].clone());
+            }
+        }
+        let target = normalize_title(&simkl.title);
+        if let Some(indices) = self.by_norm_title.get(&target) {
+            for &idx in indices {
+                let candidate = &self.catalog[idx];
+                let year_ok = match (candidate.year, simkl.year) {
                     (Some(a), Some(b)) => (a - b).abs() <= 1,
                     _ => true,
+                };
+                if year_ok {
+                    return Some(candidate.clone());
                 }
-        })
-        .cloned()
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn lookup_simkl_status(

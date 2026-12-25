@@ -210,6 +210,46 @@ pub fn export_diagnostics_report(state: State<'_, AppState>) -> Result<String, S
     Ok(redact_secrets(&report))
 }
 
+fn evaluate_feed_health(
+    endpoint: &str,
+    result: Result<Vec<crate::providers::ProviderMediaItem>, String>,
+    home_succeeded: bool,
+    latency_ms: u64,
+) -> EndpointHealthResult {
+    match result {
+        Ok(items) if !items.is_empty() => EndpointHealthResult {
+            endpoint: endpoint.to_string(),
+            ok: true,
+            latency_ms,
+            item_count: items.len(),
+            error: None,
+        },
+        Ok(_) if home_succeeded && matches!(endpoint, "movies" | "series") => {
+            EndpointHealthResult {
+                endpoint: endpoint.to_string(),
+                ok: true,
+                latency_ms,
+                item_count: 0,
+                error: None,
+            }
+        }
+        Ok(_) => EndpointHealthResult {
+            endpoint: endpoint.to_string(),
+            ok: false,
+            latency_ms,
+            item_count: 0,
+            error: Some("Returned 0 items".to_string()),
+        },
+        Err(err) => EndpointHealthResult {
+            endpoint: endpoint.to_string(),
+            ok: false,
+            latency_ms,
+            item_count: 0,
+            error: Some(redact_secrets(&err)),
+        },
+    }
+}
+
 #[tauri::command]
 pub async fn test_provider_health(
     state: State<'_, AppState>,
@@ -218,106 +258,52 @@ pub async fn test_provider_health(
     let provider = state.providers.get(&provider_id)?;
     let (has_home, has_movies, has_series) = provider.supported_feeds();
     let mut results = Vec::new();
+    let mut home_succeeded = false;
 
     if has_home {
         let started = Instant::now();
-        match provider.get_feed("home").await {
-            Ok(items) => results.push(EndpointHealthResult {
-                endpoint: "home".to_string(),
-                ok: !items.is_empty(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                item_count: items.len(),
-                error: if items.is_empty() {
-                    Some("Returned 0 items".to_string())
-                } else {
-                    None
-                },
-            }),
-            Err(err) => {
-                log_warn("provider-health", format!("{provider_id} home failed: {err}"));
-                results.push(EndpointHealthResult {
-                    endpoint: "home".to_string(),
-                    ok: false,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    item_count: 0,
-                    error: Some(redact_secrets(&err)),
-                });
-            }
+        let res = provider.get_feed("home").await;
+        if let Err(ref err) = res {
+            log_warn("provider-health", format!("{provider_id} home failed: {err}"));
         }
+        let evaluated = evaluate_feed_health("home", res, false, started.elapsed().as_millis() as u64);
+        home_succeeded = evaluated.ok;
+        results.push(evaluated);
     }
 
     if has_movies {
         let started = Instant::now();
-        match provider.get_feed("movies").await {
-            Ok(items) => results.push(EndpointHealthResult {
-                endpoint: "movies".to_string(),
-                ok: !items.is_empty(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                item_count: items.len(),
-                error: if items.is_empty() {
-                    Some("Returned 0 items".to_string())
-                } else {
-                    None
-                },
-            }),
-            Err(err) => results.push(EndpointHealthResult {
-                endpoint: "movies".to_string(),
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                item_count: 0,
-                error: Some(redact_secrets(&err)),
-            }),
-        }
+        let res = provider.get_feed("movies").await;
+        results.push(evaluate_feed_health(
+            "movies",
+            res,
+            home_succeeded,
+            started.elapsed().as_millis() as u64,
+        ));
     }
 
     if has_series {
         let started = Instant::now();
-        match provider.get_feed("series").await {
-            Ok(items) => results.push(EndpointHealthResult {
-                endpoint: "series".to_string(),
-                ok: !items.is_empty(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                item_count: items.len(),
-                error: if items.is_empty() {
-                    Some("Returned 0 items".to_string())
-                } else {
-                    None
-                },
-            }),
-            Err(err) => results.push(EndpointHealthResult {
-                endpoint: "series".to_string(),
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                item_count: 0,
-                error: Some(redact_secrets(&err)),
-            }),
-        }
+        let res = provider.get_feed("series").await;
+        results.push(evaluate_feed_health(
+            "series",
+            res,
+            home_succeeded,
+            started.elapsed().as_millis() as u64,
+        ));
     }
 
     let search_started = Instant::now();
-    match provider.search("interstellar").await {
-        Ok(items) => results.push(EndpointHealthResult {
-            endpoint: "search".to_string(),
-            ok: !items.is_empty(),
-            latency_ms: search_started.elapsed().as_millis() as u64,
-            item_count: items.len(),
-            error: if items.is_empty() {
-                Some("Returned 0 items".to_string())
-            } else {
-                None
-            },
-        }),
-        Err(err) => {
-            log_warn("provider-health", format!("{provider_id} search failed: {err}"));
-            results.push(EndpointHealthResult {
-                endpoint: "search".to_string(),
-                ok: false,
-                latency_ms: search_started.elapsed().as_millis() as u64,
-                item_count: 0,
-                error: Some(redact_secrets(&err)),
-            });
-        }
+    let search_res = provider.search("interstellar").await;
+    if let Err(ref err) = search_res {
+        log_warn("provider-health", format!("{provider_id} search failed: {err}"));
     }
+    results.push(evaluate_feed_health(
+        "search",
+        search_res,
+        false,
+        search_started.elapsed().as_millis() as u64,
+    ));
 
     Ok(ProviderHealthReport {
         provider_id: provider.id().to_string(),
@@ -449,5 +435,30 @@ mod tests {
         assert!(!compare_semver("0.2.0", "0.2.0"));
         assert!(!compare_semver("0.2.1", "v0.2.0"));
         assert!(!compare_semver("0.1.0", "invalid"));
+    }
+
+    #[test]
+    fn evaluates_empty_feed_health_without_false_series_errors() {
+        let series_after_ok_home = evaluate_feed_health("series", Ok(Vec::new()), true, 12);
+        assert!(series_after_ok_home.ok);
+        assert_eq!(series_after_ok_home.item_count, 0);
+        assert!(series_after_ok_home.error.is_none());
+
+        let series_after_failed_home = evaluate_feed_health("series", Ok(Vec::new()), false, 12);
+        assert!(!series_after_failed_home.ok);
+        assert_eq!(series_after_failed_home.error.as_deref(), Some("Returned 0 items"));
+
+        let empty_search = evaluate_feed_health("search", Ok(Vec::new()), true, 15);
+        assert!(!empty_search.ok);
+        assert_eq!(empty_search.error.as_deref(), Some("Returned 0 items"));
+
+        let errored = evaluate_feed_health(
+            "movies",
+            Err("HTTP 500 Authorization: Bearer supersecret123".to_string()),
+            true,
+            20,
+        );
+        assert!(!errored.ok);
+        assert!(errored.error.as_deref().is_some_and(|e| e.contains("[REDACTED]") && !e.contains("supersecret123")));
     }
 }

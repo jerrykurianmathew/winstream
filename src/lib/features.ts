@@ -170,6 +170,8 @@ export interface ImportBackupSummary {
   historyRestored: number;
   playlistsRestored: number;
   settingsRestored: boolean;
+  providersRestored?: number;
+  extensionReposRestored?: number;
 }
 
 export function exportFullBackup(): Promise<string> {
