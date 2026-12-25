@@ -11,8 +11,8 @@ use crate::player::embedded::EmbeddedMpvManager;
 use crate::player::stream_dispatch::dispatch_play_stream;
 use crate::player::PlayerBackend;
 use crate::providers::{
-    PlayStreamResult, ProviderInfo, ProviderMediaDetails, ProviderMediaItem, ProviderRegistry,
-    ProviderStreamSource,
+    NativeProviderStatus, PlayStreamResult, ProviderInfo, ProviderMediaDetails, ProviderMediaItem,
+    ProviderRegistry, ProviderStreamSource,
 };
 use crate::proxy::StreamProxy;
 use crate::repo::{fetch_remote_repo_json, validate_http_url};
@@ -22,8 +22,9 @@ use crate::stremio::{
     any_addon_declares_stream_resource, enrich_item_language_from_metadata,
     extract_audio_languages_from_source_label, extract_audio_languages_from_title_or_label,
     fetch_stremio_addon, fetch_stremio_addon_with_stats, is_cloudstream_repo, is_stremio_manifest,
-    map_category_to_stremio_type, normalize_stremio_url, resolve_stremio_meta,
-    resolve_stremio_streams_and_subs_with_timeout, resolve_stremio_streams_with_fallback,
+    is_stremio_unconfigured, map_category_to_stremio_type, normalize_stremio_url,
+    resolve_stremio_meta, resolve_stremio_streams_and_subs_with_timeout,
+    resolve_stremio_streams_with_fallback,
 };
 use crate::storage::Database;
 use crate::tracker::simkl::SimklProvider;
@@ -497,6 +498,11 @@ async fn parse_ingested_source(
     }
 
     if is_stremio_manifest(&val) {
+        if is_stremio_unconfigured(&val) {
+            return Err(AppError::RepoValidationFailed {
+                message: "This Stremio addon requires configuration first (behaviorHints.configurationRequired is true). Open its configure page, save your settings, and paste the generated manifest.json URL.".to_string(),
+            });
+        }
         let Some(url) = source_url else {
             return Err(AppError::RepoValidationFailed {
                 message: "Stremio addons must be added using their Remote URL (manifest.json or stremio://) so WinStream can fetch catalogs and streams.".to_string(),
@@ -1017,6 +1023,21 @@ pub async fn enrich_catalog_languages(
 #[tauri::command]
 pub fn list_providers(state: State<'_, AppState>) -> Vec<ProviderInfo> {
     state.providers.list()
+}
+
+#[tauri::command]
+pub fn list_native_providers(state: State<'_, AppState>) -> Vec<NativeProviderStatus> {
+    state.providers.list_native_status()
+}
+
+#[tauri::command]
+pub fn toggle_native_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+    enabled: bool,
+) -> Result<Vec<NativeProviderStatus>, String> {
+    state.stream_cache.clear();
+    state.providers.set_native_enabled(&provider_id, enabled)
 }
 
 #[tauri::command]

@@ -143,6 +143,8 @@ pub fn run() {
             commands::embedded_mpv_handoff_external,
             commands::enrich_catalog_languages,
             commands::list_providers,
+            commands::list_native_providers,
+            commands::toggle_native_provider,
             commands::get_providers_config_path,
             commands::get_providers_config_json,
             commands::save_providers_config,

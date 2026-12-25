@@ -6,10 +6,13 @@ import { formatRelativeTime } from "../lib/format";
 import {
   getProvidersConfigJson,
   getProvidersConfigPath,
+  listNativeProviders,
   listProviders,
   notifyProvidersUpdated,
   reloadProviders,
   saveProvidersConfig,
+  toggleNativeProvider,
+  type NativeProviderStatus,
   type ProviderInfo,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
@@ -27,6 +30,8 @@ export function PluginsView() {
 
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [nativeProviders, setNativeProviders] = useState<ProviderInfo[]>([]);
+  const [builtinProviders, setBuiltinProviders] = useState<NativeProviderStatus[]>([]);
+  const [togglingNativeId, setTogglingNativeId] = useState<string | null>(null);
   const [configPath, setConfigPath] = useState("");
   const [reloadingProviders, setReloadingProviders] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -60,13 +65,40 @@ export function PluginsView() {
 
   const loadNativeProviders = useCallback(async () => {
     try {
-      const [list, path] = await Promise.all([listProviders(), getProvidersConfigPath()]);
-      setNativeProviders(list);
+      const [list, builtin, path] = await Promise.all([
+        listProviders(),
+        listNativeProviders(),
+        getProvidersConfigPath(),
+      ]);
+      setNativeProviders(list.filter((p) => p.kind !== "native"));
+      setBuiltinProviders(builtin);
       setConfigPath(path);
     } catch {
       // Ignore if backend unavailable
     }
   }, []);
+
+  const handleToggleBuiltin = async (providerId: string, nextEnabled: boolean) => {
+    setTogglingNativeId(providerId);
+    try {
+      const updated = await toggleNativeProvider(providerId, nextEnabled);
+      setBuiltinProviders(updated);
+      notifyProvidersUpdated();
+      const target = updated.find((p) => p.id === providerId);
+      pushToast(
+        "success",
+        `${target?.name ?? providerId} ${nextEnabled ? "enabled" : "disabled"}`
+      );
+    } catch (err: unknown) {
+      pushToast(
+        "error",
+        "Failed to update native provider",
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setTogglingNativeId(null);
+    }
+  };
 
   useEffect(() => {
     void loadNativeProviders();
@@ -76,7 +108,7 @@ export function PluginsView() {
     setReloadingProviders(true);
     try {
       const list = await reloadProviders();
-      setNativeProviders(list);
+      setNativeProviders(list.filter((p) => p.kind !== "native"));
       notifyProvidersUpdated();
       pushToast("success", `Reloaded ${list.length} native provider(s)`);
     } catch (err: unknown) {
@@ -102,7 +134,7 @@ export function PluginsView() {
     setEditorError(null);
     try {
       const updated = await saveProvidersConfig(editorJson);
-      setNativeProviders(updated);
+      setNativeProviders(updated.filter((p) => p.kind !== "native"));
       notifyProvidersUpdated();
       setEditorOpen(false);
       pushToast("success", `Saved providers.json (${updated.length} active)`);
@@ -154,12 +186,105 @@ export function PluginsView() {
         </div>
       </div>
 
-      {/* Native Rust Providers (providers.json) */}
+      {/* Built-in Native Rust Providers */}
+      {builtinProviders.length > 0 && (
+        <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
+          <div className="min-w-0">
+            <h2 className="text-[14px] font-semibold text-[#fafafa]">
+              Built-in Native Providers
+            </h2>
+            <p className="mt-0.5 text-[11px] text-[#71717a]">
+              Compiled HTML/API integrations — enable or disable sources for Search &amp; fallback playback
+            </p>
+          </div>
+          <div className="space-y-2">
+            {builtinProviders.map((p) => {
+              const report = healthReports[p.id];
+              const isTesting = testingProviderId === p.id;
+              const isToggling = togglingNativeId === p.id;
+              return (
+                <div
+                  key={p.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] font-semibold text-[#fafafa]">{p.name}</span>
+                      <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                        {p.kind}
+                      </span>
+                      {!p.configured && (
+                        <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                          Config required
+                        </span>
+                      )}
+                      {report &&
+                        report.results.map((r) => (
+                          <span
+                            key={`${p.id}-${r.endpoint}`}
+                            title={r.error ?? `${r.itemCount} items in ${r.latencyMs}ms`}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                              r.ok
+                                ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                : "border border-rose-500/30 bg-rose-500/10 text-rose-300"
+                            }`}
+                          >
+                            {r.endpoint}: {r.ok ? `${r.itemCount} (${r.latencyMs}ms)` : "err"}
+                          </span>
+                        ))}
+                    </div>
+                    <p className="text-[11px] text-[#a1a1aa]">{p.description}</p>
+                    {p.statusNote && (
+                      <p className="text-[11px] text-[#71717a]">{p.statusNote}</p>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {p.enabled && p.configured && (
+                      <button
+                        type="button"
+                        disabled={isTesting}
+                        onClick={() => void handleTestProvider(p.id)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+                      >
+                        <Activity
+                          className={`h-3 w-3 ${isTesting ? "animate-pulse text-indigo-400" : "text-indigo-400"}`}
+                        />
+                        <span>{isTesting ? "Testing..." : "Test"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={p.enabled}
+                      aria-label={`Toggle ${p.name}`}
+                      disabled={isToggling}
+                      onClick={() => void handleToggleBuiltin(p.id, !p.enabled)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60 ${
+                        p.enabled
+                          ? "border-indigo-500 bg-[#6366f1]"
+                          : "border-[#3f3f46] bg-[#27272a]"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform duration-150 ${
+                          p.enabled ? "translate-x-5" : "translate-x-1"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Configurable JSON REST Providers (providers.json) */}
       <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-[14px] font-semibold text-[#fafafa]">
-              Native Rust Providers (providers.json)
+              JSON REST Providers (providers.json)
             </h2>
             {configPath && (
               <p className="mt-0.5 truncate font-mono text-[11px] text-[#71717a]" title={configPath}>
@@ -191,7 +316,7 @@ export function PluginsView() {
         </div>
         <div className="space-y-2">
           {nativeProviders.length === 0 ? (
-            <span className="text-[12px] text-[#71717a]">No enabled native providers.</span>
+            <span className="text-[12px] text-[#71717a]">No enabled JSON REST providers.</span>
           ) : (
             nativeProviders.map((p) => {
               const report = healthReports[p.id];

@@ -1,0 +1,400 @@
+pub mod hubcloud;
+pub mod parser;
+
+use crate::providers::native::{
+    build_native_http_client, format_size_label, parse_episode_key_pair, read_capped_bytes,
+    read_capped_text, NativeProviderExt, DEFAULT_BROWSER_UA,
+};
+use crate::providers::{
+    MediaProvider, ProviderMediaDetails, ProviderMediaItem, ProviderStreamSource,
+};
+use async_trait::async_trait;
+use reqwest::header::RANGE;
+use reqwest::{Client, StatusCode};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+use url::Url;
+
+const DEFAULT_BASE_URL: &str = "https://4khdhub.one/";
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type PageCache = Arc<Mutex<Option<(String, Instant, String)>>>;
+
+pub struct FourKHdHubProvider {
+    client: Client,
+    base_url: Url,
+    page_cache: PageCache,
+    allow_private: bool,
+}
+
+impl FourKHdHubProvider {
+    pub fn from_env() -> Self {
+        let base = std::env::var("WINSTREAM_FOURKHDHUB_URL")
+            .or_else(|_| std::env::var("MOVIEBOX_FOURKHDHUB_URL"))
+            .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
+        Self::with_base_url(&base, false)
+            .unwrap_or_else(|_| Self::with_base_url(DEFAULT_BASE_URL, false).expect("valid default URL"))
+    }
+
+    pub fn with_base_url(base: &str, allow_private: bool) -> Result<Self, String> {
+        let base_url = Url::parse(base).map_err(|e| format!("Invalid 4KHDHub URL '{base}': {e}"))?;
+        if !allow_private && base_url.scheme() != "https" {
+            return Err("4KHDHub base URL must use https://".to_string());
+        }
+        let client = build_native_http_client(18, 5, Some(DEFAULT_BROWSER_UA), allow_private, allow_private);
+        Ok(Self {
+            client,
+            base_url,
+            page_cache: Arc::new(Mutex::new(None)),
+            allow_private,
+        })
+    }
+
+    fn provider_url(&self, id: &str) -> Result<Url, String> {
+        let url = self
+            .base_url
+            .join(id.trim_start_matches('/'))
+            .map_err(|e| format!("Invalid 4KHDHub item path '{id}': {e}"))?;
+        if url.host_str() != self.base_url.host_str() {
+            return Err(format!("Refusing cross-host 4KHDHub path '{id}'"));
+        }
+        Ok(url)
+    }
+
+    async fn fetch_text(&self, url: Url) -> Result<String, String> {
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("4KHDHub request failed: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("4KHDHub HTTP error: {e}"))?;
+        read_capped_text(resp, 8 * 1024 * 1024).await
+    }
+
+    async fn fetch_cached_page(&self, id: &str) -> Result<String, String> {
+        let url = self.provider_url(id)?;
+        let key = url.to_string();
+        if let Ok(guard) = self.page_cache.lock() {
+            if let Some((k, at, html)) = guard.as_ref() {
+                if k == &key && at.elapsed() < PAGE_CACHE_TTL {
+                    return Ok(html.clone());
+                }
+            }
+        }
+        let html = self.fetch_text(url).await?;
+        if let Ok(mut guard) = self.page_cache.lock() {
+            *guard = Some((key, Instant::now(), html.clone()));
+        }
+        Ok(html)
+    }
+
+    async fn preflight_mirror(&self, url: &str, referer: &str) -> Result<(String, bool), String> {
+        let valid = hubcloud::validate_playback_url(url, self.allow_private)?;
+        let resp = tokio::time::timeout(
+            Duration::from_millis(3500),
+            self.client
+                .get(&valid)
+                .header(RANGE, "bytes=0-8191")
+                .header("Referer", referer)
+                .send(),
+        )
+        .await
+        .map_err(|_| "Mirror probe timed out".to_string())?
+        .map_err(|e| format!("Mirror probe failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Mirror returned HTTP error: {e}"))?;
+
+        let seekable = resp.status() == StatusCode::PARTIAL_CONTENT;
+        let final_url = resp.url().to_string();
+        hubcloud::validate_playback_url(&final_url, self.allow_private)?;
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ctype.contains("text/html")
+            || ctype.contains("application/zip")
+            || ctype.contains("text/plain")
+        {
+            let body = read_capped_bytes(resp, 64 * 1024).await.unwrap_or_default();
+            let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+            if body_reports_expired(&lower) {
+                return Err("Upstream mirror reported expired file link".to_string());
+            }
+            return Err(format!("Non-media content type: {ctype}"));
+        }
+        Ok((final_url, seekable))
+    }
+}
+
+fn body_reports_expired(body_lower: &str) -> bool {
+    [
+        "failed to extract link",
+        "token expired",
+        "file not found",
+        "404 not found",
+        "link has expired",
+        "access denied",
+        "downloadquotaexceeded",
+        "generate link again",
+    ]
+    .iter()
+    .any(|p| body_lower.contains(p))
+}
+
+fn format_release_label(rel: &parser::ParsedRelease, mirror_label: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(q) = &rel.quality {
+        parts.push(q.clone());
+    }
+    if let Some(c) = &rel.codec {
+        parts.push(c.clone());
+    }
+    if let Some(sz) = rel.size_bytes {
+        parts.push(format_size_label(sz));
+    }
+    if let Some(lang) = &rel.language {
+        parts.push(lang.clone());
+    }
+    let clean_mirror = mirror_label.trim();
+    if !clean_mirror.is_empty() {
+        parts.push(clean_mirror.to_string());
+    }
+    if parts.is_empty() {
+        rel.filename.clone()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+#[async_trait]
+impl MediaProvider for FourKHdHubProvider {
+    fn id(&self) -> &str {
+        "fourkhdhub"
+    }
+
+    fn name(&self) -> &str {
+        "4KHDHub"
+    }
+
+    fn kind(&self) -> &str {
+        "native"
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut url = self.base_url.clone();
+        url.query_pairs_mut().append_pair("s", trimmed);
+        let html = self.fetch_text(url).await?;
+        Ok(parser::parse_search(&self.base_url, &html))
+    }
+
+    async fn get_details(&self, media_id: &str) -> Result<ProviderMediaDetails, String> {
+        let html = self.fetch_cached_page(media_id).await?;
+        parser::parse_details(media_id, &html)
+    }
+
+    async fn get_streams(
+        &self,
+        media_id: &str,
+        episode_id: Option<&str>,
+    ) -> Result<Vec<ProviderStreamSource>, String> {
+        let html = self.fetch_cached_page(media_id).await?;
+        let (season, episode) = parse_episode_key_pair(episode_id);
+        let releases = parser::parse_releases_with_options(&html, season, episode, self.allow_private);
+        if releases.is_empty() {
+            return Err("4KHDHub found no releases for this title/episode.".to_string());
+        }
+
+        let referer = self.base_url.as_str().trim_end_matches('/').to_string();
+        let mut tasks = JoinSet::new();
+        let mut launched = 0usize;
+        for rel in releases.into_iter().take(6) {
+            for mirror in rel.mirrors.iter().take(4) {
+                if launched >= 12 {
+                    break;
+                }
+                launched += 1;
+                let client = self.client.clone();
+                let m_url = mirror.url.clone();
+                let m_label = mirror.label.clone();
+                let rel_clone = rel.clone();
+                let allow_private = self.allow_private;
+                tasks.spawn(async move {
+                    let resolved = tokio::time::timeout(Duration::from_secs(7), async {
+                        if m_url.contains("hubcloud.") {
+                            hubcloud::resolve_hubcloud(&client, &m_url).await
+                        } else if m_url.contains("hubdrive.") {
+                            hubcloud::resolve_hubdrive(&client, &m_url).await
+                        } else if m_url.contains("greenmotors.")
+                            || m_url.contains("greenmountmotors.")
+                        {
+                            hubcloud::resolve_greenmotors(&client, &m_url).await
+                        } else {
+                            hubcloud::validate_playback_url(&m_url, allow_private)
+                                .map(|u| vec![(u, m_label)])
+                        }
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                    (rel_clone, resolved)
+                });
+            }
+        }
+
+        let mut raw_candidates: Vec<(u8, u32, u64, String, String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(res) = tasks.join_next().await {
+            if let Ok((rel, list)) = res {
+                for (url, label) in list {
+                    if seen.insert(url.clone()) {
+                        let s = hubcloud::score_mirror(&url, &label);
+                        raw_candidates.push((
+                            s,
+                            rel.resolution_u32,
+                            rel.size_bytes.unwrap_or(0),
+                            url,
+                            format_release_label(&rel, &label),
+                            label,
+                        ));
+                    }
+                }
+            }
+        }
+        if raw_candidates.is_empty() {
+            return Err("4KHDHub could not resolve any working mirror links.".to_string());
+        }
+
+        raw_candidates.sort_by_key(|(score, res, size, _, _, _)| (*score, std::cmp::Reverse(*res), std::cmp::Reverse(*size)));
+
+        // Preflight top candidates concurrently (keep up to 6 working mirrors for user selection)
+        let mut probes = JoinSet::new();
+        for (score, res, size, url, quality_label, _) in raw_candidates.into_iter().take(8) {
+            let client = self.client.clone();
+            let base = self.base_url.clone();
+            let ref_clone = referer.clone();
+            let allow_private = self.allow_private;
+            let helper = FourKHdHubProvider {
+                client,
+                base_url: base,
+                page_cache: Arc::new(Mutex::new(None)),
+                allow_private,
+            };
+            probes.spawn(async move {
+                let (playable_url, seekable) = helper.preflight_mirror(&url, &ref_clone).await?;
+                Ok::<_, String>((seekable, score, res, size, playable_url, quality_label))
+            });
+        }
+
+        let mut working: Vec<(bool, u8, u32, u64, ProviderStreamSource)> = Vec::new();
+        let mut seen_final = HashSet::new();
+        while let Some(res) = probes.join_next().await {
+            if let Ok(Ok((seekable, score, res_u32, size, url, quality))) = res {
+                if seen_final.insert(url.clone()) {
+                    working.push((
+                        seekable,
+                        score,
+                        res_u32,
+                        size,
+                        ProviderStreamSource {
+                            url,
+                            quality,
+                            referer: Some(referer.clone()),
+                            user_agent: Some(DEFAULT_BROWSER_UA.to_string()),
+                            headers: HashMap::new(),
+                            subtitles: Vec::new(),
+                        },
+                    ));
+                }
+            }
+        }
+
+        if working.is_empty() {
+            return Err("4KHDHub candidate mirrors failed preflight checks.".to_string());
+        }
+
+        working.sort_by_key(|(seekable, score, res, size, _)| {
+            (!*seekable, *score, std::cmp::Reverse(*res), std::cmp::Reverse(*size))
+        });
+
+        Ok(working.into_iter().map(|(_, _, _, _, s)| s).collect())
+    }
+}
+
+impl NativeProviderExt for FourKHdHubProvider {
+    fn runtime_note(&self) -> Option<String> {
+        Some(self.base_url.host_str().unwrap_or("4khdhub").to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn fourkhdhub_mock_server_end_to_end_and_rejects_expired_mirrors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/");
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, ctype, body) = if first_line.contains("?s=") {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<a class="movie-card" href="/movie-dune-2024"><span class="movie-card-title">Dune</span><span class="movie-card-meta">2024</span></a>"#.to_string(),
+                    )
+                } else if first_line.contains("/movie-dune-2024") {
+                    (
+                        "200 OK",
+                        "text/html",
+                        format!(
+                            r#"<h1>Dune (2024)</h1><div class="download-item"><span class="file-title">Dune.2024.1080p.x265.mkv</span><span class="badge-size">2.0 GB</span><a href="http://{addr}/video.mkv">Direct</a><a href="http://{addr}/expired.mkv">Expired</a></div>"#
+                        ),
+                    )
+                } else if first_line.contains("/expired.mkv") {
+                    ("200 OK", "text/html", "<html>token expired</html>".to_string())
+                } else {
+                    ("206 Partial Content", "video/x-matroska", "01234567".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider = FourKHdHubProvider::with_base_url(&base, true).unwrap();
+        let results = provider.search("dune").await.expect("search");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Dune");
+
+        let details = provider.get_details(&results[0].id).await.expect("details");
+        assert_eq!(details.title, "Dune");
+
+        let streams = provider.get_streams(&results[0].id, None).await.expect("streams");
+        assert_eq!(streams.len(), 1);
+        assert!(streams[0].url.ends_with("/video.mkv"));
+        assert!(streams[0].quality.contains("1080p"));
+        assert!(streams[0].quality.contains("HEVC"));
+    }
+}

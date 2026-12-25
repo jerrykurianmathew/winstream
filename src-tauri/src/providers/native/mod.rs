@@ -1,0 +1,562 @@
+pub mod circleftp;
+pub mod dhakaflix;
+pub mod dramachi;
+pub mod fourkhdhub;
+pub mod moviebox;
+
+use crate::providers::MediaProvider;
+use crate::repo::is_disallowed_ssrf_ip;
+use reqwest::{Client, Response, Url};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const DEFAULT_BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+pub trait NativeProviderExt: MediaProvider {
+    fn is_configured(&self) -> bool {
+        true
+    }
+
+    fn runtime_note(&self) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct NativeProviderEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub default_enabled: bool,
+    pub provider: Arc<dyn NativeProviderExt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub description: String,
+    pub enabled: bool,
+    pub default_enabled: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<String>,
+    #[serde(default)]
+    pub has_home: bool,
+    #[serde(default)]
+    pub has_movies: bool,
+    #[serde(default)]
+    pub has_series: bool,
+}
+
+pub fn builtin_native_providers() -> Vec<NativeProviderEntry> {
+    vec![
+        NativeProviderEntry {
+            id: "moviebox",
+            name: "MovieBox",
+            description: "Movie & TV API adapter (requires user-supplied signing credentials).",
+            default_enabled: false,
+            provider: Arc::new(moviebox::MovieBoxNativeProvider::from_env()),
+        },
+        NativeProviderEntry {
+            id: "fourkhdhub",
+            name: "4KHDHub",
+            description: "HTML release index with HubCloud, HubDrive, and GreenMotors mirrors.",
+            default_enabled: true,
+            provider: Arc::new(fourkhdhub::FourKHdHubProvider::from_env()),
+        },
+        NativeProviderEntry {
+            id: "dramachi",
+            name: "Dramachi",
+            description: "Public JSON catalog supporting movies, series, and dub variants.",
+            default_enabled: true,
+            provider: Arc::new(dramachi::DramachiProvider::from_env()),
+        },
+        NativeProviderEntry {
+            id: "bdix-circleftp",
+            name: "CircleFTP (BDIX)",
+            description: "CircleFTP REST API (reachable on Bangladesh BDIX ISP networks).",
+            default_enabled: false,
+            provider: Arc::new(circleftp::CircleFtpProvider::from_env()),
+        },
+        NativeProviderEntry {
+            id: "bdix-dhakaflix",
+            name: "DhakaFlix (BDIX)",
+            description: "DhakaFlix HTTP directory index (reachable on BDIX LAN networks).",
+            default_enabled: false,
+            provider: Arc::new(dhakaflix::DhakaFlixProvider::from_env()),
+        },
+    ]
+}
+
+pub fn is_public_https_or_http_url(raw: &str, require_https: bool, allow_private: bool) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let scheme = url.scheme();
+    if require_https && scheme != "https" {
+        return false;
+    }
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if allow_private {
+        return true;
+    }
+    let lower = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+    {
+        return false;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return !is_disallowed_ssrf_ip(ip);
+    }
+    true
+}
+
+pub fn build_native_http_client(
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+    user_agent: Option<&str>,
+    allow_private_redirects: bool,
+    allow_https_downgrade: bool,
+) -> Client {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let target = attempt.url();
+            if !is_public_https_or_http_url(target.as_str(), false, allow_private_redirects) {
+                return attempt.stop();
+            }
+            if !allow_https_downgrade
+                && target.scheme() == "http"
+                && attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|prev| prev.scheme() == "https")
+            {
+                return attempt.stop();
+            }
+            attempt.follow()
+        }));
+
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
+}
+
+pub async fn read_capped_bytes(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if usize::try_from(len).is_ok_and(|n| n > max_bytes) {
+            return Err(format!("Response body exceeded {max_bytes} byte limit"));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response body: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response body exceeded {max_bytes} byte limit"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub async fn read_capped_text(resp: Response, max_bytes: usize) -> Result<String, String> {
+    let bytes = read_capped_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn encode_query_value(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+}
+
+pub fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn absolutize_url(prefix: &str, value: &str) -> String {
+    let v = value.trim();
+    if v.starts_with("http://") || v.starts_with("https://") {
+        v.to_string()
+    } else {
+        format!("{}{}", prefix, v.trim_start_matches('/'))
+    }
+}
+
+pub fn extract_4digit_year(raw: &str) -> Option<i32> {
+    raw.as_bytes()
+        .windows(4)
+        .find(|w| w.iter().all(u8::is_ascii_digit) && matches!(w[0], b'1' | b'2'))
+        .and_then(|w| std::str::from_utf8(w).ok())
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|&y| (1900..=2099).contains(&y))
+}
+
+pub fn parse_resolution(text: &str) -> Option<u32> {
+    fn known(v: u32) -> bool {
+        matches!(v, 2160 | 1440 | 1080 | 720 | 480 | 360 | 240)
+    }
+    fn boundary_after(bytes: &[u8], idx: usize) -> bool {
+        match bytes.get(idx) {
+            None | Some(b'p') => true,
+            Some(c) => !c.is_ascii_alphanumeric(),
+        }
+    }
+
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best_strong: Option<u32> = None;
+    let mut best_bare: Option<u32> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let Ok(val) = lower[start..i].parse::<u32>() else {
+                continue;
+            };
+            if bytes.get(i) == Some(&b'x') && (3..=4).contains(&(i - start)) {
+                let hs = i + 1;
+                let mut he = hs;
+                while he < bytes.len() && bytes[he].is_ascii_digit() {
+                    he += 1;
+                }
+                if he > hs {
+                    if let Ok(h) = lower[hs..he].parse::<u32>() {
+                        if known(h) && boundary_after(bytes, he) {
+                            best_strong = Some(best_strong.map_or(h, |b| b.max(h)));
+                        }
+                    }
+                }
+            }
+            if known(val) {
+                if bytes.get(i) == Some(&b'p') && boundary_after(bytes, i + 1) {
+                    best_strong = Some(best_strong.map_or(val, |b| b.max(val)));
+                } else if prev_ok && boundary_after(bytes, i) {
+                    best_bare = Some(best_bare.map_or(val, |b| b.max(val)));
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    for word in lower.split(|c: char| !c.is_alphanumeric()) {
+        match word {
+            "4k" | "uhd" => best_strong = Some(best_strong.map_or(2160, |b| b.max(2160))),
+            "fhd" => best_strong = Some(best_strong.map_or(1080, |b| b.max(1080))),
+            "hd" => best_strong = Some(best_strong.map_or(720, |b| b.max(720))),
+            "sd" => best_strong = Some(best_strong.map_or(480, |b| b.max(480))),
+            _ => {}
+        }
+    }
+    best_strong.or(best_bare)
+}
+
+pub fn resolution_label(res: u32) -> String {
+    format!("{res}p")
+}
+
+pub fn detect_resolution_label(text: &str) -> Option<String> {
+    parse_resolution(text).map(resolution_label)
+}
+
+pub fn detect_codec(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("x265")
+        || lower.contains("h265")
+        || lower.contains("h.265")
+        || lower.contains("hevc")
+    {
+        Some("HEVC".to_string())
+    } else if lower.contains("x264") || lower.contains("h264") || lower.contains("h.264") {
+        Some("x264".to_string())
+    } else if lower.contains("av1") {
+        Some("AV1".to_string())
+    } else if lower.contains("remux") {
+        Some("REMUX".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn detect_audio_language(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("hindi") {
+        Some("Hindi".to_string())
+    } else if lower.contains("bengali") || lower.contains("bangla") {
+        Some("Bengali".to_string())
+    } else if lower.contains("tamil") {
+        Some("Tamil".to_string())
+    } else if lower.contains("telugu") {
+        Some("Telugu".to_string())
+    } else if lower.contains("malayalam") {
+        Some("Malayalam".to_string())
+    } else if lower.contains("korean") {
+        Some("Korean".to_string())
+    } else if lower.contains("dual") {
+        Some("Dual Audio".to_string())
+    } else if lower.contains("multi") {
+        Some("Multi Audio".to_string())
+    } else if lower.contains("english") {
+        Some("English".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_season_episode(text: &str) -> Option<(u32, u32)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if (bytes[i] == b'S' || bytes[i] == b's') && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+            let s_start = i + 1;
+            let mut s_end = s_start;
+            while s_end < len && bytes[s_end].is_ascii_digit() {
+                s_end += 1;
+            }
+            if s_end < len && (s_end - s_start) <= 3 {
+                if let Ok(s_num) = text[s_start..s_end].parse::<u32>() {
+                    let mut e_idx = s_end;
+                    while e_idx < len
+                        && matches!(bytes[e_idx], b'.' | b' ' | b'_' | b'-')
+                    {
+                        e_idx += 1;
+                    }
+                    if e_idx < len
+                        && (bytes[e_idx] == b'E' || bytes[e_idx] == b'e')
+                        && e_idx + 1 < len
+                        && bytes[e_idx + 1].is_ascii_digit()
+                    {
+                        let e_start = e_idx + 1;
+                        let mut e_end = e_start;
+                        while e_end < len && bytes[e_end].is_ascii_digit() {
+                            e_end += 1;
+                        }
+                        if (e_end - e_start) <= 4 {
+                            if let Ok(e_num) = text[e_start..e_end].parse::<u32>() {
+                                return Some((s_num, e_num));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bytes[i] == b'x' || bytes[i] == b'X')
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let mut s_start = i - 1;
+            while s_start > 0 && bytes[s_start - 1].is_ascii_digit() {
+                s_start -= 1;
+            }
+            if s_start == 0 || !bytes[s_start - 1].is_ascii_alphanumeric() {
+                let mut e_end = i + 1;
+                while e_end < len && bytes[e_end].is_ascii_digit() {
+                    e_end += 1;
+                }
+                let s_str = &text[s_start..i];
+                let e_str = &text[i + 1..e_end];
+                if s_str.len() <= 3 && e_str.len() <= 4 {
+                    if let (Ok(s_num), Ok(e_num)) = (s_str.parse::<u32>(), e_str.parse::<u32>()) {
+                        if s_num > 0 && s_num < 100 && e_num > 0 && e_num < 10_000 {
+                            return Some((s_num, e_num));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let upper = text.to_ascii_uppercase();
+    if let Some(season_pos) = upper.find("SEASON ") {
+        let s_digits: String = upper[season_pos + 7..]
+            .chars()
+            .skip_while(|c| *c == ' ')
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(s_num) = s_digits.parse::<u32>() {
+            if let Some(ep_pos) = upper.find("EPISODE ") {
+                let e_digits: String = upper[ep_pos + 8..]
+                    .chars()
+                    .skip_while(|c| *c == ' ')
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(e_num) = e_digits.parse::<u32>() {
+                    return Some((s_num, e_num));
+                }
+            }
+        }
+    }
+
+    if let Some(ep_pos) = upper.find("EPISODE ") {
+        let e_digits: String = upper[ep_pos + 8..]
+            .chars()
+            .skip_while(|c| *c == ' ')
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(e_num) = e_digits.parse::<u32>() {
+            return Some((1, e_num));
+        }
+    }
+
+    None
+}
+
+pub fn parse_size_bytes(text: &str) -> Option<u64> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    for i in 0..parts.len() {
+        let clean = parts[i].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+        if let Ok(num) = clean.parse::<f64>() {
+            if i + 1 < parts.len() {
+                let unit = parts[i + 1]
+                    .trim_matches(|c: char| !c.is_ascii_alphabetic())
+                    .to_ascii_uppercase();
+                match unit.as_str() {
+                    "TB" | "TIB" | "T" => return Some((num * 1_099_511_627_776.0) as u64),
+                    "GB" | "GIB" | "G" => return Some((num * 1_073_741_824.0) as u64),
+                    "MB" | "MIB" | "M" => return Some((num * 1_048_576.0) as u64),
+                    "KB" | "KIB" | "K" => return Some((num * 1_024.0) as u64),
+                    _ => {}
+                }
+            }
+        }
+        let upper = clean.to_ascii_uppercase();
+        for (suffix, multiplier) in [
+            ("TIB", 1_099_511_627_776.0),
+            ("TB", 1_099_511_627_776.0),
+            ("GIB", 1_073_741_824.0),
+            ("GB", 1_073_741_824.0),
+            ("MIB", 1_048_576.0),
+            ("MB", 1_048_576.0),
+            ("KIB", 1_024.0),
+            ("KB", 1_024.0),
+        ] {
+            if let Some(num_str) = upper.strip_suffix(suffix) {
+                if let Ok(num) = num_str.parse::<f64>() {
+                    return Some((num * multiplier) as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn format_size_label(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.0} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1_024 {
+        format!("{:.0} KB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn parse_episode_key_pair(episode_id: Option<&str>) -> (u32, u32) {
+    let Some(raw) = episode_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0, 0);
+    };
+    if let Some((s, e)) = raw.split_once(':') {
+        if let (Ok(sn), Ok(en)) = (s.trim().parse::<u32>(), e.trim().parse::<u32>()) {
+            return (sn, en);
+        }
+    }
+    parse_season_episode(raw).unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_parsers_handle_resolution_episodes_and_sizes() {
+        assert_eq!(parse_resolution("Movie.2024.2160p.HDR.x265"), Some(2160));
+        assert_eq!(parse_resolution("Show.1920x1080.mkv"), Some(1080));
+        assert_eq!(parse_resolution("Film.4K.UHD"), Some(2160));
+        assert_eq!(parse_season_episode("Show.S02E09.1080p.mkv"), Some((2, 9)));
+        assert_eq!(parse_season_episode("Show.1x04.mkv"), Some((1, 4)));
+        assert_eq!(parse_season_episode("Season 3 Episode 7"), Some((3, 7)));
+        assert_eq!(parse_episode_key_pair(Some("2:5")), (2, 5));
+        assert_eq!(parse_episode_key_pair(None), (0, 0));
+        assert_eq!(parse_size_bytes("1.5 GB"), Some(1_610_612_736));
+        assert_eq!(parse_size_bytes("700MB"), Some(734_003_200));
+        assert_eq!(format_size_label(1_610_612_736), "1.5 GB");
+        assert_eq!(percent_decode_lossy("Dune%20Part%20Two.mkv"), "Dune Part Two.mkv");
+        assert_eq!(extract_4digit_year("2024-05-17"), Some(2024));
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_loopback_and_private_ips() {
+        assert!(!is_public_https_or_http_url("http://127.0.0.1/file.mkv", false, false));
+        assert!(!is_public_https_or_http_url("https://localhost/file.mkv", true, false));
+        assert!(!is_public_https_or_http_url("https://192.168.1.5/file.mkv", true, false));
+        assert!(is_public_https_or_http_url("https://cdn.example.com/file.mkv", true, false));
+        assert!(is_public_https_or_http_url("http://127.0.0.1:8080/file.mkv", false, true));
+    }
+}

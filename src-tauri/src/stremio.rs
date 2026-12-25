@@ -50,11 +50,33 @@ pub fn encode_path_segment(input: &str) -> String {
 
 pub fn normalize_stremio_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://") {
+    let mut normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://") {
         format!("https://{}", &trimmed[10..])
     } else {
         trimmed.to_string()
+    };
+    let (base, suffix) = match normalized.find(['?', '#']) {
+        Some(idx) => (&normalized[..idx], &normalized[idx..]),
+        None => (normalized.as_str(), ""),
+    };
+    let clean_base = base.trim_end_matches('/');
+    if !clean_base.is_empty()
+        && !clean_base.ends_with("/manifest.json")
+        && (clean_base.starts_with("https://") || clean_base.starts_with("http://"))
+        && !clean_base.ends_with(".m3u")
+        && !clean_base.ends_with(".m3u8")
+        && !clean_base.ends_with(".json")
+    {
+        normalized = format!("{clean_base}/manifest.json{suffix}");
     }
+    normalized
+}
+
+pub fn is_stremio_unconfigured(val: &Value) -> bool {
+    val.get("behaviorHints")
+        .and_then(|h| h.get("configurationRequired"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 pub fn is_cloudstream_repo(val: &Value) -> bool {
@@ -379,7 +401,13 @@ pub async fn fetch_stremio_addon_with_stats(
     let mut id_to_idx: HashMap<String, usize> = HashMap::new();
 
     for (_idx, fallback_type, section_name, forced_genre, body) in collected_catalogs {
-        let Some(metas) = body.get("metas").and_then(Value::as_array) else {
+        let Some(metas) = body
+            .get("metas")
+            .or_else(|| body.get("items"))
+            .or_else(|| body.get("results"))
+            .and_then(Value::as_array)
+            .or_else(|| body.as_array())
+        else {
             continue;
         };
         for meta in metas {
@@ -1431,8 +1459,12 @@ fn extract_safe_proxy_headers(stream_obj: &Value) -> Option<HashMap<String, Stri
         stream_obj.get("headers").and_then(Value::as_object),
         stream_obj
             .get("behaviorHints")
+            .and_then(|b| b.get("headers"))
+            .and_then(Value::as_object),
+        stream_obj
+            .get("behaviorHints")
             .and_then(|b| b.get("proxyHeaders"))
-            .and_then(|p| p.get("request"))
+            .and_then(|p| p.get("request").or(Some(p)))
             .and_then(Value::as_object),
     ];
 
@@ -2534,6 +2566,35 @@ mod tests {
                 .to_string(),
         )];
         assert!(any_addon_declares_stream_resource(&stream_obj));
+    }
+
+    #[test]
+    fn detects_unconfigured_manifests_normalizes_missing_suffix_and_flat_proxy_headers() {
+        assert_eq!(
+            normalize_stremio_url("stremio://example.com/addon"),
+            "https://example.com/addon/manifest.json"
+        );
+        assert_eq!(
+            normalize_stremio_url("https://example.com/addon?foo=1"),
+            "https://example.com/addon/manifest.json?foo=1"
+        );
+        assert_eq!(
+            normalize_stremio_url("https://example.com/playlist.m3u8"),
+            "https://example.com/playlist.m3u8"
+        );
+        let unconfigured: Value = serde_json::from_str(
+            r#"{"id":"a","name":"A","version":"1.0","resources":[],"behaviorHints":{"configurationRequired":true}}"#,
+        )
+        .unwrap();
+        assert!(is_stremio_unconfigured(&unconfigured));
+
+        let stream_obj: Value = serde_json::from_str(
+            r#"{"url":"https://cdn.example/v.mp4","behaviorHints":{"proxyHeaders":{"Referer":"https://player.example/","User-Agent":"TestUA"}}}"#,
+        )
+        .unwrap();
+        let headers = extract_safe_proxy_headers(&stream_obj).expect("flat proxy headers");
+        assert_eq!(headers.get("Referer").map(String::as_str), Some("https://player.example/"));
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("TestUA"));
     }
 
     #[test]

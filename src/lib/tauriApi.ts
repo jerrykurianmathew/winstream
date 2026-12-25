@@ -16,6 +16,20 @@ export interface ProviderInfo {
   hasSeries?: boolean;
 }
 
+export interface NativeProviderStatus {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  enabled: boolean;
+  defaultEnabled: boolean;
+  configured: boolean;
+  statusNote?: string | null;
+  hasHome?: boolean;
+  hasMovies?: boolean;
+  hasSeries?: boolean;
+}
+
 export type ProviderFeedKind = "home" | "movies" | "series";
 
 export interface ProviderMediaItem {
@@ -78,6 +92,17 @@ export function notifyProvidersUpdated(): void {
 
 export function listProviders(): Promise<ProviderInfo[]> {
   return invoke<ProviderInfo[]>("list_providers");
+}
+
+export function listNativeProviders(): Promise<NativeProviderStatus[]> {
+  return invoke<NativeProviderStatus[]>("list_native_providers");
+}
+
+export function toggleNativeProvider(
+  providerId: string,
+  enabled: boolean
+): Promise<NativeProviderStatus[]> {
+  return invoke<NativeProviderStatus[]>("toggle_native_provider", { providerId, enabled });
 }
 
 export function getProvidersConfigPath(): Promise<string> {

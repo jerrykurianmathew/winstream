@@ -1,0 +1,549 @@
+pub mod models;
+
+use crate::diagnostics;
+use crate::providers::native::{
+    absolutize_url, build_native_http_client, encode_query_value, extract_4digit_year,
+    is_public_https_or_http_url, parse_episode_key_pair, parse_resolution, parse_size_bytes,
+    format_size_label, read_capped_bytes, NativeProviderExt,
+};
+use crate::providers::{
+    MediaProvider, ProviderDubVariant, ProviderEpisode, ProviderMediaDetails, ProviderMediaItem,
+    ProviderStreamSource,
+};
+use async_trait::async_trait;
+use models::*;
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+const DEFAULT_BASE_URL: &str = "https://api.nodeobjects.com/";
+const IMAGE_CDN_BASE: &str = "https://static.nodeobjects.com/thumbnail/";
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+type TitleCache = Arc<Mutex<Option<(String, Instant, DramachiTitleDetailsResponse)>>>;
+type EpListCache = Arc<Mutex<HashMap<(String, String), (Instant, Vec<DramachiEpisodeItem>)>>>;
+
+pub struct DramachiProvider {
+    client: Client,
+    base_url: String,
+    title_cache: TitleCache,
+    eplist_cache: EpListCache,
+    allow_private: bool,
+}
+
+impl DramachiProvider {
+    pub fn from_env() -> Self {
+        let base = std::env::var("WINSTREAM_DRAMACHI_URL")
+            .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
+        Self::with_base_url(base, false)
+    }
+
+    pub fn with_base_url(base_url: impl Into<String>, allow_private: bool) -> Self {
+        Self {
+            client: build_native_http_client(15, 5, None, allow_private, allow_private),
+            base_url: base_url.into(),
+            title_cache: Arc::new(Mutex::new(None)),
+            eplist_cache: Arc::new(Mutex::new(HashMap::new())),
+            allow_private,
+        }
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, String> {
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("Dramachi request failed: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Dramachi HTTP error: {e}"))?;
+        let bytes = read_capped_bytes(resp, 8 * 1024 * 1024).await?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Dramachi JSON: {e}"))
+    }
+
+    async fn fetch_title_details(&self, title_id: &str) -> Result<DramachiTitleDetailsResponse, String> {
+        if let Ok(guard) = self.title_cache.lock() {
+            if let Some((cached_id, at, data)) = guard.as_ref() {
+                if cached_id == title_id && at.elapsed() < CACHE_TTL {
+                    return Ok(data.clone());
+                }
+            }
+        }
+        let url = format!(
+            "{}?interface=title_v2&id={}",
+            self.base_url,
+            encode_query_value(title_id)
+        );
+        let data: DramachiTitleDetailsResponse = self.get_json(&url).await?;
+        if let Ok(mut guard) = self.title_cache.lock() {
+            *guard = Some((title_id.to_string(), Instant::now(), data.clone()));
+        }
+        Ok(data)
+    }
+
+    async fn fetch_episodes(
+        &self,
+        title_id: &str,
+        rip: &str,
+    ) -> Result<Vec<DramachiEpisodeItem>, String> {
+        let key = (title_id.to_string(), rip.to_string());
+        if let Ok(guard) = self.eplist_cache.lock() {
+            if let Some((at, eps)) = guard.get(&key) {
+                if at.elapsed() < CACHE_TTL {
+                    return Ok(eps.clone());
+                }
+            }
+        }
+        let url = format!(
+            "{}?interface=eplist&season={}&id={}",
+            self.base_url,
+            encode_query_value(rip),
+            encode_query_value(title_id)
+        );
+        let data: DramachiEpisodeListResponse = self.get_json(&url).await?;
+        let mut episodes = data.episode_list.unwrap_or_default();
+        episodes.truncate(5000);
+        episodes.sort_by_key(|ep| parse_episode_number(&ep.f_title).unwrap_or(u32::MAX));
+        if let Ok(mut guard) = self.eplist_cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, (Instant::now(), episodes.clone()));
+        }
+        Ok(episodes)
+    }
+
+    async fn fetch_file_stream(&self, fid: &str, disk: &str) -> Result<String, String> {
+        let url = format!(
+            "{}?interface=getFile&fid={}&findex={}",
+            self.base_url,
+            encode_query_value(fid),
+            encode_query_value(disk)
+        );
+        let data: DramachiFileInfoResponse = self.get_json(&url).await?;
+        let host = data
+            .host_info
+            .ok_or_else(|| "Dramachi getFile missing hostInfo".to_string())?
+            .host;
+        let raw_url = data
+            .file_info
+            .and_then(|mut f| f.drain(..).next())
+            .and_then(|fi| fi.url)
+            .ok_or_else(|| "Dramachi getFile missing fileInfo.url".to_string())?;
+        let stream_url = format!(
+            "https://{}/cdn/{}",
+            host.trim().trim_end_matches('/'),
+            raw_url.trim_start_matches('/')
+        );
+        if !is_public_https_or_http_url(&stream_url, !self.allow_private, self.allow_private) {
+            return Err("Dramachi getFile returned an unsafe stream host.".to_string());
+        }
+        Ok(stream_url)
+    }
+}
+
+fn extract_leading_season_number(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let after = lower.strip_prefix("season")?.trim();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok()
+}
+
+fn clean_episode_title(f_title: &str) -> String {
+    let mut title = f_title.trim();
+    for suffix in [
+        " 720p",
+        " 1080p",
+        " 540p",
+        " 480p",
+        " 360p",
+        " DUB",
+        " hi DUB",
+        " ENG Subbed Full",
+    ] {
+        if let Some(stripped) = title.strip_suffix(suffix) {
+            title = stripped;
+        }
+    }
+    title.to_string()
+}
+
+pub fn parse_episode_number(f_title: &str) -> Option<u32> {
+    let cleaned = clean_episode_title(f_title);
+    let upper = cleaned.to_ascii_uppercase();
+    for prefix in ["EPISODE", "EP.", "EP", "E"] {
+        let mut from = 0usize;
+        while let Some(rel) = upper[from..].find(prefix) {
+            let pos = from + rel;
+            let prev = upper[..pos].chars().next_back();
+            let valid_prev = match prev {
+                None => true,
+                Some(ch) => !ch.is_alphabetic() || (prefix == "E" && ch.is_ascii_digit()),
+            };
+            let rest = upper[pos + prefix.len()..].trim_start_matches([' ', '-', '.', '_']);
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if valid_prev && !digits.is_empty() {
+                if let Ok(num) = digits.parse::<u32>() {
+                    return Some(num);
+                }
+            }
+            from = pos + prefix.len();
+        }
+    }
+    cleaned
+        .split_whitespace()
+        .last()
+        .and_then(|tok| tok.parse::<u32>().ok())
+}
+
+#[async_trait]
+impl MediaProvider for DramachiProvider {
+    fn id(&self) -> &str {
+        "dramachi"
+    }
+
+    fn name(&self) -> &str {
+        "Dramachi"
+    }
+
+    fn kind(&self) -> &str {
+        "native"
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!(
+            "{}?interface=search&q={}&filter=all&page=1",
+            self.base_url,
+            encode_query_value(trimmed)
+        );
+        let resp: DramachiSearchResponse = self.get_json(&url).await?;
+        Ok(resp
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| {
+                let is_movie = item
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("movies") || c.eq_ignore_ascii_case("movie"));
+                let poster = item
+                    .thumb
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| absolutize_url(IMAGE_CDN_BASE, &t))
+                    .unwrap_or_default();
+                let year = item.year.as_deref().and_then(extract_4digit_year);
+                ProviderMediaItem {
+                    id: item.id,
+                    title: item.title,
+                    poster,
+                    media_type: if is_movie { "movie" } else { "tv" }.to_string(),
+                    year,
+                    genres: Vec::new(),
+                    section: None,
+                    language: None,
+                }
+            })
+            .collect())
+    }
+
+    async fn get_details(&self, media_id: &str) -> Result<ProviderMediaDetails, String> {
+        let (title_id, target_dub_rip) = match media_id.split_once("::") {
+            Some((t, r)) => (t.trim(), Some(r.trim())),
+            None => (media_id.trim(), None),
+        };
+        if title_id.is_empty() {
+            return Err("Invalid Dramachi id.".to_string());
+        }
+        let data = self.fetch_title_details(title_id).await?;
+        let album = data
+            .album
+            .as_ref()
+            .and_then(|a| a.first())
+            .ok_or_else(|| "Dramachi title not found.".to_string())?;
+        let is_movie = album
+            .content
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("movies") || c.eq_ignore_ascii_case("movie"));
+        let poster = album
+            .thumb
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| absolutize_url(IMAGE_CDN_BASE, t))
+            .unwrap_or_default();
+
+        let mut dubs = Vec::new();
+        let mut episodes = Vec::new();
+
+        if let Some(seasons_map) = data.seasons {
+            let mut keys: Vec<String> = seasons_map.keys().cloned().collect();
+            keys.sort_by_key(|k| extract_leading_season_number(k).unwrap_or(u32::MAX));
+
+            for season_key in &keys {
+                if let Some(versions) = seasons_map.get(season_key).and_then(|g| g.versions.as_ref()) {
+                    for v in versions {
+                        let label = if seasons_map.len() > 1 {
+                            format!("{season_key}: {}", v.version_name)
+                        } else {
+                            v.version_name.clone()
+                        };
+                        dubs.push(ProviderDubVariant {
+                            id: format!("{title_id}::{}", v.rip),
+                            label,
+                        });
+                    }
+                }
+            }
+
+            if !is_movie {
+                let mut tasks = JoinSet::new();
+                let sem = Arc::new(Semaphore::new(4));
+                for season_key in keys.iter().take(40) {
+                    let versions = seasons_map.get(season_key).and_then(|g| g.versions.as_ref());
+                    let rip = match (target_dub_rip, versions) {
+                        (Some(target), Some(vs)) => match vs.iter().find(|v| v.rip == target) {
+                            Some(v) => v.rip.clone(),
+                            None => continue,
+                        },
+                        (None, Some(vs)) => vs
+                            .first()
+                            .map(|v| v.rip.clone())
+                            .unwrap_or_else(|| season_key.clone()),
+                        _ => season_key.clone(),
+                    };
+                    let season_num = extract_leading_season_number(season_key).unwrap_or(1);
+                    let this_client = self.client.clone();
+                    let this_base = self.base_url.clone();
+                    let tid = title_id.to_string();
+                    let permit_sem = sem.clone();
+                    tasks.spawn(async move {
+                        let Ok(_permit) = permit_sem.acquire_owned().await else {
+                            return Vec::new();
+                        };
+                        let url = format!(
+                            "{this_base}?interface=eplist&season={}&id={}",
+                            encode_query_value(&rip),
+                            encode_query_value(&tid)
+                        );
+                        let Ok(resp) = this_client.get(&url).send().await else {
+                            return Vec::new();
+                        };
+                        let Ok(bytes) = read_capped_bytes(resp, 8 * 1024 * 1024).await else {
+                            return Vec::new();
+                        };
+                        let Ok(list) = serde_json::from_slice::<DramachiEpisodeListResponse>(&bytes)
+                        else {
+                            return Vec::new();
+                        };
+                        let mut seen_ep = HashSet::new();
+                        let mut out = Vec::new();
+                        for (idx, ep) in list.episode_list.unwrap_or_default().into_iter().take(5000).enumerate() {
+                            let ep_num = parse_episode_number(&ep.f_title).unwrap_or((idx + 1) as u32);
+                            if seen_ep.insert(ep_num) {
+                                out.push(ProviderEpisode {
+                                    id: format!("{season_num}:{ep_num}"),
+                                    season: season_num,
+                                    episode: ep_num,
+                                    title: clean_episode_title(&ep.f_title),
+                                });
+                            }
+                        }
+                        out
+                    });
+                }
+                while let Some(res) = tasks.join_next().await {
+                    if let Ok(list) = res {
+                        episodes.extend(list);
+                    }
+                }
+                episodes.sort_by_key(|e| (e.season, e.episode));
+            }
+        }
+
+        let primary_id = target_dub_rip
+            .map(|r| format!("{title_id}::{r}"))
+            .unwrap_or_else(|| title_id.to_string());
+
+        Ok(ProviderMediaDetails {
+            id: primary_id,
+            title: album.title.clone(),
+            poster,
+            description: album.storyline.clone().unwrap_or_default(),
+            media_type: if is_movie && episodes.is_empty() {
+                "movie"
+            } else {
+                "tv"
+            }
+            .to_string(),
+            episodes,
+            dubs,
+        })
+    }
+
+    async fn get_streams(
+        &self,
+        media_id: &str,
+        episode_id: Option<&str>,
+    ) -> Result<Vec<ProviderStreamSource>, String> {
+        let (title_id, target_rip) = match media_id.split_once("::") {
+            Some((t, r)) => (t.trim(), Some(r.trim())),
+            None => (media_id.trim(), None),
+        };
+        if title_id.is_empty() {
+            return Err("Invalid Dramachi id.".to_string());
+        }
+        let (season, episode) = parse_episode_key_pair(episode_id);
+        let rip = if let Some(r) = target_rip {
+            r.to_string()
+        } else {
+            let data = self.fetch_title_details(title_id).await?;
+            let resolved = data.seasons.as_ref().and_then(|seasons_map| {
+                if season > 0 {
+                    seasons_map
+                        .iter()
+                        .find(|(k, _)| extract_leading_season_number(k) == Some(season))
+                        .and_then(|(_, g)| g.versions.as_ref())
+                        .and_then(|vs| vs.first())
+                        .map(|v| v.rip.clone())
+                } else {
+                    let mut keys: Vec<&String> = seasons_map.keys().collect();
+                    keys.sort_by_key(|k| extract_leading_season_number(k).unwrap_or(u32::MAX));
+                    keys.into_iter().find_map(|k| {
+                        seasons_map
+                            .get(k)
+                            .and_then(|g| g.versions.as_ref())
+                            .and_then(|vs| vs.first())
+                            .map(|v| v.rip.clone())
+                    })
+                }
+            });
+            resolved.unwrap_or_else(|| {
+                if season > 0 {
+                    format!("Season {season:02}")
+                } else {
+                    "hd Rip".to_string()
+                }
+            })
+        };
+
+        let episodes = self.fetch_episodes(title_id, &rip).await?;
+        let matched: Vec<DramachiEpisodeItem> = if season == 0 && episode == 0 {
+            episodes
+        } else {
+            episodes
+                .into_iter()
+                .filter(|ep| parse_episode_number(&ep.f_title) == Some(episode))
+                .collect()
+        };
+
+        let mut sources = Vec::new();
+        for ep in matched.into_iter().take(6) {
+            if ep.fid.is_empty() || ep.disk.is_empty() {
+                continue;
+            }
+            match self.fetch_file_stream(&ep.fid, &ep.disk).await {
+                Ok(stream_url) => {
+                    let mut parts = Vec::new();
+                    if let Some(q) = ep.quality.filter(|s| !s.trim().is_empty()) {
+                        parts.push(q);
+                    }
+                    if let Some(sz) = ep.size.as_deref().and_then(parse_size_bytes) {
+                        parts.push(format_size_label(sz));
+                    }
+                    parts.push("Dramachi".to_string());
+                    sources.push(ProviderStreamSource {
+                        url: stream_url,
+                        quality: parts.join(" · "),
+                        referer: None,
+                        user_agent: None,
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    diagnostics::log_warn("dramachi", format!("getFile failed for fid {}: {err}", ep.fid));
+                }
+            }
+        }
+        if sources.is_empty() {
+            return Err("Dramachi returned no playable streams.".to_string());
+        }
+        sources.sort_by_key(|s| std::cmp::Reverse(parse_resolution(&s.quality).unwrap_or(0)));
+        Ok(sources)
+    }
+}
+
+impl NativeProviderExt for DramachiProvider {
+    fn runtime_note(&self) -> Option<String> {
+        Some("Public JSON API with dub variants.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn parses_dramachi_episode_and_season_labels() {
+        assert_eq!(parse_episode_number("Queen of Tears S01E16"), Some(16));
+        assert_eq!(parse_episode_number("Squid Game S02E07 DUB"), Some(7));
+        assert_eq!(parse_episode_number("Parasite 2019 002"), Some(2));
+        assert_eq!(extract_leading_season_number("Season 03"), Some(3));
+        assert_eq!(extract_leading_season_number("hd Rip"), None);
+    }
+
+    #[tokio::test]
+    async fn dramachi_mock_server_search_details_dubs_and_streams() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("interface=search") {
+                    r#"{"data":[{"id":"d1","title":"Signal","content":"series","year":"2016","thumb":"signal.jpg"}]}"#
+                } else if first_line.contains("interface=title_v2") {
+                    r#"{"album":[{"title":"Signal","content":"series","storyline":"Walkie talkie mystery"}],"seasons":{"Season 01":{"versions":[{"version_name":"Original","rip":"s1_orig"},{"version_name":"English Dub","rip":"s1_eng"}]}}}"#
+                } else if first_line.contains("interface=eplist") {
+                    r#"{"episode_list":[{"f_title":"Signal S01E01 1080p","fid":"f1","disk":"disk1","quality":"1080p","size":"900 MB"}]}"#
+                } else {
+                    r#"{"hostInfo":{"host":"cdn.dramachi.example"},"fileInfo":[{"url":"signal-ep1.mkv"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider = DramachiProvider::with_base_url(format!("http://{addr}/"), true);
+        let items = provider.search("signal").await.expect("search");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_type, "tv");
+
+        let details = provider.get_details("d1").await.expect("details");
+        assert_eq!(details.dubs.len(), 2);
+        assert_eq!(details.episodes.len(), 1);
+        assert_eq!(details.episodes[0].id, "1:1");
+
+        let streams = provider.get_streams("d1::s1_eng", Some("1:1")).await.expect("streams");
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, "https://cdn.dramachi.example/cdn/signal-ep1.mkv");
+        assert!(streams[0].quality.contains("1080p"));
+    }
+}
