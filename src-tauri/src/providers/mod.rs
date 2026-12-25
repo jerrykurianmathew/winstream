@@ -34,6 +34,21 @@ pub struct ProviderInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct JsonProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub has_home: bool,
+    #[serde(default)]
+    pub has_movies: bool,
+    #[serde(default)]
+    pub has_series: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderMediaItem {
     pub id: String,
     pub title: String,
@@ -376,19 +391,67 @@ impl ProviderRegistry {
             .map_err(|e| format!("Failed to read providers.json: {e}"))
     }
 
-    pub fn save_config_json(&self, raw_json: &str) -> Result<Vec<ProviderInfo>, String> {
-        let parsed: ProvidersConfigFile = serde_json::from_str(raw_json)
-            .map_err(|e| format!("Invalid providers.json syntax: {e}"))?;
-        validate_providers_config(&parsed)?;
-        let pretty = serde_json::to_string_pretty(&parsed)
+    fn write_providers_config_file(&self, cfg: &ProvidersConfigFile) -> Result<(), String> {
+        validate_providers_config(cfg)?;
+        let pretty = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Failed to format providers.json: {e}"))?;
-
         let tmp_path = self.config_path.with_extension("json.tmp");
         std::fs::write(&tmp_path, pretty)
             .map_err(|e| format!("Failed to write temp providers.json: {e}"))?;
         std::fs::rename(&tmp_path, &self.config_path)
             .map_err(|e| format!("Failed to replace providers.json: {e}"))?;
+        Ok(())
+    }
 
+    pub fn list_json_status(&self) -> Result<Vec<JsonProviderStatus>, String> {
+        let raw = self.read_config_json()?;
+        let parsed: ProvidersConfigFile = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid providers.json syntax: {e}"))?;
+        let has_ep = |opt: &Option<config::EndpointSpec>| {
+            opt.as_ref().is_some_and(|e| !e.path().trim().is_empty())
+        };
+        Ok(parsed
+            .providers
+            .into_iter()
+            .map(|entry| {
+                let has_home = has_ep(&entry.endpoints.home);
+                let has_movies = has_ep(&entry.endpoints.movies);
+                let has_series = has_ep(&entry.endpoints.series);
+                JsonProviderStatus {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: entry.kind,
+                    enabled: entry.enabled,
+                    has_home,
+                    has_movies,
+                    has_series,
+                }
+            })
+            .collect())
+    }
+
+    pub fn set_json_provider_enabled(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<JsonProviderStatus>, String> {
+        let clean = provider_id.trim();
+        let raw = self.read_config_json()?;
+        let mut parsed: ProvidersConfigFile = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid providers.json syntax: {e}"))?;
+        let Some(entry) = parsed.providers.iter_mut().find(|e| e.id == clean) else {
+            return Err(format!("Unknown JSON REST provider '{clean}'."));
+        };
+        entry.enabled = enabled;
+        self.write_providers_config_file(&parsed)?;
+        self.build_and_store(&parsed)?;
+        self.list_json_status()
+    }
+
+    pub fn save_config_json(&self, raw_json: &str) -> Result<Vec<ProviderInfo>, String> {
+        let parsed: ProvidersConfigFile = serde_json::from_str(raw_json)
+            .map_err(|e| format!("Invalid providers.json syntax: {e}"))?;
+        self.write_providers_config_file(&parsed)?;
         self.build_and_store(&parsed)
     }
 
@@ -713,6 +776,56 @@ mod registry_tests {
         let cftp = statuses.iter().find(|s| s.id == "bdix-circleftp").unwrap();
         assert!(!fkh.enabled);
         assert!(cftp.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggles_json_rest_provider_enabled_state_and_persists() {
+        let dir = std::env::temp_dir().join(format!("ws_json_toggle_{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
+
+        let sample = r#"{
+          "version": 1,
+          "providers": [
+            {
+              "id": "demo-rest",
+              "name": "Demo REST",
+              "enabled": true,
+              "kind": "json_rest",
+              "hosts": ["https://api.example.com"],
+              "endpoints": {
+                "search": "/search?q={query}",
+                "details": "/details?id={id}",
+                "streams": "/streams?id={id}"
+              }
+            }
+          ]
+        }"#;
+        reg.save_config_json(sample).expect("save sample config");
+        assert!(reg.get("demo-rest").is_ok());
+
+        // Disable persists to disk and removes provider from active list while keeping it visible in status.
+        let after_disable = reg
+            .set_json_provider_enabled("demo-rest", false)
+            .expect("disable demo-rest");
+        assert_eq!(after_disable.len(), 1);
+        assert!(!after_disable[0].enabled);
+        assert!(reg.get("demo-rest").is_err());
+
+        let reloaded = ProviderRegistry::load_or_init(&dir, secrets).expect("reload registry");
+        let persisted = reloaded.list_json_status().expect("list json status");
+        assert_eq!(persisted.len(), 1);
+        assert!(!persisted[0].enabled);
+
+        // Re-enable restores provider immediately.
+        let after_enable = reloaded
+            .set_json_provider_enabled("demo-rest", true)
+            .expect("enable demo-rest");
+        assert!(after_enable[0].enabled);
+        assert!(reloaded.get("demo-rest").is_ok());
+
+        assert!(reloaded.set_json_provider_enabled("missing", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

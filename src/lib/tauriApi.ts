@@ -16,6 +16,16 @@ export interface ProviderInfo {
   hasSeries?: boolean;
 }
 
+export interface JsonProviderStatus {
+  id: string;
+  name: string;
+  kind: string;
+  enabled: boolean;
+  hasHome?: boolean;
+  hasMovies?: boolean;
+  hasSeries?: boolean;
+}
+
 export interface NativeProviderStatus {
   id: string;
   name: string;
@@ -110,6 +120,17 @@ export function notifyProvidersUpdated(): void {
 
 export function listProviders(): Promise<ProviderInfo[]> {
   return invoke<ProviderInfo[]>("list_providers");
+}
+
+export function listJsonProviders(): Promise<JsonProviderStatus[]> {
+  return invoke<JsonProviderStatus[]>("list_json_providers");
+}
+
+export function toggleJsonProvider(
+  providerId: string,
+  enabled: boolean
+): Promise<JsonProviderStatus[]> {
+  return invoke<JsonProviderStatus[]>("toggle_json_provider", { providerId, enabled });
 }
 
 export function listNativeProviders(): Promise<NativeProviderStatus[]> {

@@ -123,6 +123,7 @@ export function BrowseView() {
     setProviderLanguageItems,
     detectCatalogLanguages,
     resetFilters,
+    loadDefaultCatalog,
     setActiveView,
     pushToast,
   } = useAppStore();
@@ -175,6 +176,10 @@ export function BrowseView() {
     setApiFeedError(null);
     try {
       const providers = await listProviders();
+      const activeIds = new Set(providers.map((p) => p.id));
+      setSelectedProviderDetail((cur) =>
+        cur && !activeIds.has(cur.provider.id) ? null : cur
+      );
       const feedProviders = providers.filter(
         (p) => p.hasHome || p.hasMovies || p.hasSeries
       );
@@ -703,9 +708,11 @@ export function BrowseView() {
         <EmptyState
           icon={Film}
           title="No active catalog items"
-          description="Enable an installed repository or configure a native API provider in Plugins."
-          actionLabel="Manage Plugins"
-          onAction={() => setActiveView("plugins")}
+          description="Load the default Cinemeta catalog, enable an installed repository, or configure a native API provider in Plugins."
+          actionLabel="Load Default Catalog"
+          onAction={() => void loadDefaultCatalog()}
+          secondaryLabel="Manage Plugins"
+          onSecondary={() => setActiveView("plugins")}
         />
       );
     }
@@ -721,11 +728,11 @@ export function BrowseView() {
         <EmptyState
           icon={Film}
           title="No browse catalog items yet"
-          description="Your enabled repositories or addons don't list any browse catalog items (stream-only addons only supply playback links when you open a title). Add a catalog addon or search live providers instead."
-          actionLabel="Search All Providers"
-          onAction={() => setActiveView("search")}
-          secondaryLabel="Manage Plugins"
-          onSecondary={() => setActiveView("plugins")}
+          description="Your enabled repositories or addons don't list any browse catalog items (stream-only addons only supply playback links when you open a title). Load the default Cinemeta catalog or search live providers instead."
+          actionLabel="Load Default Catalog"
+          onAction={() => void loadDefaultCatalog()}
+          secondaryLabel="Search All Providers"
+          onSecondary={() => setActiveView("search")}
         />
       );
     }

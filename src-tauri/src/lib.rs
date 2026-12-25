@@ -61,6 +61,9 @@ pub fn run() {
             downloads::recover_interrupted_downloads(&db);
             diagnostics::log_info("startup", format!("WinStream v{} initialized", env!("CARGO_PKG_VERSION")));
 
+            let detail_cache = Arc::new(TtlCache::new(std::time::Duration::from_secs(600), 128));
+            let stream_cache = Arc::new(TtlCache::new(std::time::Duration::from_secs(300), 128));
+
             let auto_sync = db.get_settings().map(|s| s.auto_sync_simkl).unwrap_or(true);
             if auto_sync {
                 let simkl_bg = simkl.clone();
@@ -70,6 +73,22 @@ pub fn run() {
                             let _ = simkl_bg.sync_lists().await;
                         }
                     }
+                });
+            }
+
+            {
+                let seed_db = db.clone();
+                let seed_detail = detail_cache.clone();
+                let seed_stream = stream_cache.clone();
+                let seed_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    commands::seed_default_catalog_if_needed(
+                        seed_db,
+                        seed_detail,
+                        seed_stream,
+                        seed_handle,
+                    )
+                    .await;
                 });
             }
 
@@ -102,8 +121,8 @@ pub fn run() {
                 providers,
                 extensions,
                 downloads,
-                detail_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(600), 128)),
-                stream_cache: Arc::new(TtlCache::new(std::time::Duration::from_secs(300), 128)),
+                detail_cache,
+                stream_cache,
             });
             Ok(())
         })
@@ -117,6 +136,7 @@ pub fn run() {
             commands::toggle_repo,
             commands::refresh_repo,
             commands::remove_repo,
+            commands::load_default_catalog,
             commands::check_mpv_status,
             commands::launch_mpv,
             commands::toggle_favorite,
@@ -143,6 +163,8 @@ pub fn run() {
             commands::embedded_mpv_handoff_external,
             commands::enrich_catalog_languages,
             commands::list_providers,
+            commands::list_json_providers,
+            commands::toggle_json_provider,
             commands::list_native_providers,
             commands::toggle_native_provider,
             commands::get_moviebox_config,

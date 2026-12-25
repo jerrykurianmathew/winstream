@@ -11,8 +11,8 @@ use crate::player::embedded::EmbeddedMpvManager;
 use crate::player::stream_dispatch::dispatch_play_stream;
 use crate::player::PlayerBackend;
 use crate::providers::{
-    MovieBoxConfigStatus, NativeProviderStatus, PlayStreamResult, ProviderInfo,
-    ProviderMediaDetails, ProviderMediaItem, ProviderRegistry, ProviderStreamSource,
+    JsonProviderStatus, MovieBoxConfigStatus, NativeProviderStatus, PlayStreamResult,
+    ProviderInfo, ProviderMediaDetails, ProviderMediaItem, ProviderRegistry, ProviderStreamSource,
 };
 use crate::proxy::StreamProxy;
 use crate::repo::{fetch_remote_repo_json, validate_http_url};
@@ -600,9 +600,124 @@ pub async fn refresh_repo(
     Ok(res)
 }
 
+pub const DEFAULT_CATALOG_MANIFEST_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
+pub const DEFAULT_CATALOG_SEEDED_KEY: &str = "default_catalog_seeded";
+pub const DEFAULT_CATALOG_REPO_ID: &str = "stremio-com-linvo-cinemeta";
+
+pub fn should_seed_default_catalog(
+    already_seeded: bool,
+    catalog_item_count: usize,
+    existing_repos: &[RepositorySummary],
+) -> bool {
+    if already_seeded || catalog_item_count > 0 {
+        return false;
+    }
+    !existing_repos.iter().any(|r| {
+        r.id == DEFAULT_CATALOG_REPO_ID
+            || r.source_url
+                .as_deref()
+                .is_some_and(|u| u.to_ascii_lowercase().contains("v3-cinemeta.strem.io"))
+    })
+}
+
+async fn install_or_refresh_default_catalog(
+    db: &Database,
+    detail_cache: &TtlCache<(String, String), MediaDetail>,
+    stream_cache: &TtlCache<(String, String, String), ResolvedStreamsResult>,
+) -> Result<RepositorySummary, AppError> {
+    let normalized_url = normalize_stremio_url(DEFAULT_CATALOG_MANIFEST_URL);
+    let raw_text = fetch_remote_repo_json(&normalized_url).await?;
+    let (repo, source_type, stored_raw, prune_missing) =
+        parse_ingested_source(&raw_text, Some(&normalized_url), true).await?;
+
+    let existing = db.list_repositories()?;
+    let matched_id = existing
+        .iter()
+        .find(|r| {
+            r.id == repo.id
+                || r.source_url
+                    .as_deref()
+                    .is_some_and(|u| u.to_ascii_lowercase().contains("v3-cinemeta.strem.io"))
+        })
+        .map(|r| r.id.clone());
+
+    let summary = if let Some(existing_id) = matched_id {
+        let _ = db.toggle_repo(&existing_id, true);
+        db.refresh_parsed_repository_with_options(
+            &existing_id,
+            &repo,
+            &source_type,
+            Some(normalized_url),
+            &stored_raw,
+            prune_missing,
+        )?
+    } else {
+        db.add_parsed_repository(&repo, &source_type, Some(normalized_url), &stored_raw)?
+    };
+
+    let _ = db.set_setting_raw(DEFAULT_CATALOG_SEEDED_KEY, "true");
+    detail_cache.clear();
+    stream_cache.clear();
+    Ok(summary)
+}
+
+pub async fn seed_default_catalog_if_needed(
+    db: Database,
+    detail_cache: Arc<TtlCache<(String, String), MediaDetail>>,
+    stream_cache: Arc<TtlCache<(String, String, String), ResolvedStreamsResult>>,
+    app_handle: AppHandle,
+) {
+    let already_seeded = db
+        .get_setting_raw(DEFAULT_CATALOG_SEEDED_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == "true");
+    let catalog_count = db
+        .query_catalog("", "all", 1, 0)
+        .map(|p| p.total)
+        .unwrap_or(0);
+    let repos = db.list_repositories().unwrap_or_default();
+
+    if !should_seed_default_catalog(already_seeded, catalog_count, &repos) {
+        if !already_seeded && catalog_count > 0 {
+            let _ = db.set_setting_raw(DEFAULT_CATALOG_SEEDED_KEY, "true");
+        }
+        return;
+    }
+
+    match install_or_refresh_default_catalog(&db, &detail_cache, &stream_cache).await {
+        Ok(summary) => {
+            crate::diagnostics::log_info(
+                "startup",
+                format!(
+                    "Seeded default catalog '{}' ({} items)",
+                    summary.name, summary.item_count
+                ),
+            );
+            let _ = app_handle.emit("winstream:catalog-seeded", ());
+        }
+        Err(err) => {
+            crate::diagnostics::log_warn(
+                "startup",
+                format!("Default catalog seed skipped (offline/fetch error): {err}"),
+            );
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn load_default_catalog(
+    state: State<'_, AppState>,
+) -> Result<RepositorySummary, AppError> {
+    install_or_refresh_default_catalog(&state.db, &state.detail_cache, &state.stream_cache).await
+}
+
 #[tauri::command]
 pub fn remove_repo(state: State<'_, AppState>, repo_id: String) -> Result<(), AppError> {
     state.db.remove_repo(&repo_id)?;
+    if repo_id == DEFAULT_CATALOG_REPO_ID {
+        let _ = state.db.set_setting_raw(DEFAULT_CATALOG_SEEDED_KEY, "true");
+    }
     state.clear_media_caches();
     Ok(())
 }
@@ -1029,6 +1144,21 @@ pub async fn enrich_catalog_languages(
 #[tauri::command]
 pub fn list_providers(state: State<'_, AppState>) -> Vec<ProviderInfo> {
     state.providers.list()
+}
+
+#[tauri::command]
+pub fn list_json_providers(state: State<'_, AppState>) -> Result<Vec<JsonProviderStatus>, String> {
+    state.providers.list_json_status()
+}
+
+#[tauri::command]
+pub fn toggle_json_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+    enabled: bool,
+) -> Result<Vec<JsonProviderStatus>, String> {
+    state.stream_cache.clear();
+    state.providers.set_json_provider_enabled(&provider_id, enabled)
 }
 
 #[tauri::command]
@@ -1506,5 +1636,43 @@ mod tests {
         assert!(!should_prune_stremio_items(4, 3, 90));
         // Declared catalogs unexpectedly all returned 0 items — guard against transient outage
         assert!(!should_prune_stremio_items(4, 4, 0));
+    }
+
+    #[test]
+    fn default_catalog_seed_policy_respects_opt_out_and_existing_catalogs() {
+        let mk_repo = |id: &str, url: Option<&str>| RepositorySummary {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            author: None,
+            source_type: "stremio".to_string(),
+            source_url: url.map(ToString::to_string),
+            enabled: true,
+            item_count: 0,
+            updated_at: None,
+            last_synced_at: None,
+        };
+
+        // Fresh install with no repos -> seed
+        assert!(should_seed_default_catalog(false, 0, &[]));
+        // Only stream-only addon installed (0 catalog items) -> seed
+        assert!(should_seed_default_catalog(
+            false,
+            0,
+            &[mk_repo(
+                "stremio-org-flickystream-addon",
+                Some("https://flixnest.app/flix-streams/manifest.json")
+            )]
+        ));
+        // Already seeded (e.g. user removed Cinemeta) -> do not re-seed
+        assert!(!should_seed_default_catalog(true, 0, &[]));
+        // Existing catalog already populated -> do not clutter Home screen
+        assert!(!should_seed_default_catalog(false, 50, &[]));
+        // Cinemeta already installed (even disabled / 0 items) -> do not duplicate
+        assert!(!should_seed_default_catalog(
+            false,
+            0,
+            &[mk_repo(DEFAULT_CATALOG_REPO_ID, None)]
+        ));
     }
 }

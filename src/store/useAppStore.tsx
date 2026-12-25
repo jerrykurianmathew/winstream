@@ -27,6 +27,8 @@ import {
   getMediaDetail,
   launchMpv,
   listHistory,
+  loadDefaultCatalog as loadDefaultCatalogCmd,
+  onDefaultCatalogSeeded,
   onEmbeddedMpvClosed,
   onHistoryUpdated,
   onLanguageScanProgress,
@@ -159,6 +161,7 @@ interface AppStoreValue {
   toggleRepository: (repoId: string, enabled: boolean) => Promise<void>;
   refreshRepository: (repoId: string) => Promise<void>;
   removeRepository: (repoId: string) => Promise<void>;
+  loadDefaultCatalog: () => Promise<RepositorySummary | null>;
 
   recheckMpv: (customPath?: string) => Promise<MpvStatus>;
   saveSettings: (patch: AppSettingsPatch) => Promise<AppSettings>;
@@ -347,6 +350,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     let unlistenSimkl: (() => void) | undefined;
     let unlistenLanguageScan: (() => void) | undefined;
     let unlistenHistoryUpdated: (() => void) | undefined;
+    let unlistenCatalogSeeded: (() => void) | undefined;
 
     (async () => {
       try {
@@ -425,6 +429,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             .then((next) => setHistory(next))
             .catch(() => {});
         });
+
+        unlistenCatalogSeeded = await onDefaultCatalogSeeded(() => {
+          void refreshAll();
+        });
       } catch {
         // Ignore when running Vite outside Tauri desktop container
       }
@@ -437,6 +445,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       unlistenSimkl?.();
       unlistenLanguageScan?.();
       unlistenHistoryUpdated?.();
+      unlistenCatalogSeeded?.();
     };
   }, [refreshAll]);
 
@@ -1182,6 +1191,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     [pushToast, refreshAll]
   );
 
+  const loadDefaultCatalog = useCallback(async () => {
+    try {
+      const summary = await loadDefaultCatalogCmd();
+      await refreshAll();
+      pushToast("success", `Default catalog loaded (${summary.itemCount} items)`, summary.name);
+      return summary;
+    } catch (err) {
+      pushToast("error", "Failed to load default catalog", parseIpcError(err).message);
+      return null;
+    }
+  }, [pushToast, refreshAll]);
+
   const toggleRepository = useCallback(
     async (repoId: string, enabled: boolean) => {
       try {
@@ -1360,6 +1381,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       toggleRepository,
       refreshRepository,
       removeRepository,
+      loadDefaultCatalog,
 
       recheckMpv,
       saveSettings,
@@ -1422,6 +1444,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       toggleRepository,
       refreshRepository,
       removeRepository,
+      loadDefaultCatalog,
       recheckMpv,
       saveSettings,
       syncSimkl,

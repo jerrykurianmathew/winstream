@@ -20,16 +20,17 @@ import {
   getMovieBoxConfig,
   getProvidersConfigJson,
   getProvidersConfigPath,
+  listJsonProviders,
   listNativeProviders,
-  listProviders,
   notifyProvidersUpdated,
   reloadProviders,
   saveMovieBoxConfig,
   saveProvidersConfig,
+  toggleJsonProvider,
   toggleNativeProvider,
+  type JsonProviderStatus,
   type MovieBoxConfigStatus,
   type NativeProviderStatus,
-  type ProviderInfo,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 
@@ -45,9 +46,10 @@ export function PluginsView() {
   } = useAppStore();
 
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
-  const [nativeProviders, setNativeProviders] = useState<ProviderInfo[]>([]);
+  const [jsonProviders, setJsonProviders] = useState<JsonProviderStatus[]>([]);
   const [builtinProviders, setBuiltinProviders] = useState<NativeProviderStatus[]>([]);
   const [togglingNativeId, setTogglingNativeId] = useState<string | null>(null);
+  const [togglingJsonId, setTogglingJsonId] = useState<string | null>(null);
   const [configPath, setConfigPath] = useState("");
   const [reloadingProviders, setReloadingProviders] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -92,18 +94,40 @@ export function PluginsView() {
 
   const loadNativeProviders = useCallback(async () => {
     try {
-      const [list, builtin, path] = await Promise.all([
-        listProviders(),
+      const [jsonList, builtin, path] = await Promise.all([
+        listJsonProviders(),
         listNativeProviders(),
         getProvidersConfigPath(),
       ]);
-      setNativeProviders(list.filter((p) => p.kind !== "native"));
+      setJsonProviders(jsonList);
       setBuiltinProviders(builtin);
       setConfigPath(path);
     } catch {
       // Ignore if backend unavailable
     }
   }, []);
+
+  const handleToggleJsonProvider = async (providerId: string, nextEnabled: boolean) => {
+    setTogglingJsonId(providerId);
+    try {
+      const updated = await toggleJsonProvider(providerId, nextEnabled);
+      setJsonProviders(updated);
+      notifyProvidersUpdated();
+      const target = updated.find((p) => p.id === providerId);
+      pushToast(
+        "success",
+        `${target?.name ?? providerId} ${nextEnabled ? "enabled" : "disabled"}`
+      );
+    } catch (err: unknown) {
+      pushToast(
+        "error",
+        "Failed to update JSON REST provider",
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setTogglingJsonId(null);
+    }
+  };
 
   const handleToggleBuiltin = async (providerId: string, nextEnabled: boolean) => {
     setTogglingNativeId(providerId);
@@ -215,10 +239,12 @@ export function PluginsView() {
   const handleReloadProviders = async () => {
     setReloadingProviders(true);
     try {
-      const list = await reloadProviders();
-      setNativeProviders(list.filter((p) => p.kind !== "native"));
+      await reloadProviders();
+      const jsonList = await listJsonProviders();
+      setJsonProviders(jsonList);
       notifyProvidersUpdated();
-      pushToast("success", `Reloaded ${list.length} native provider(s)`);
+      const activeCount = jsonList.filter((p) => p.enabled).length;
+      pushToast("success", `Reloaded providers.json (${activeCount} enabled)`);
     } catch (err: unknown) {
       pushToast("error", "Failed to reload providers.json", err instanceof Error ? err.message : String(err));
     } finally {
@@ -241,11 +267,13 @@ export function PluginsView() {
     setSavingConfig(true);
     setEditorError(null);
     try {
-      const updated = await saveProvidersConfig(editorJson);
-      setNativeProviders(updated.filter((p) => p.kind !== "native"));
+      await saveProvidersConfig(editorJson);
+      const jsonList = await listJsonProviders();
+      setJsonProviders(jsonList);
       notifyProvidersUpdated();
       setEditorOpen(false);
-      pushToast("success", `Saved providers.json (${updated.length} active)`);
+      const activeCount = jsonList.filter((p) => p.enabled).length;
+      pushToast("success", `Saved providers.json (${activeCount} enabled)`);
     } catch (err: unknown) {
       setEditorError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -478,12 +506,13 @@ export function PluginsView() {
           </div>
         </div>
         <div className="space-y-2">
-          {nativeProviders.length === 0 ? (
-            <span className="text-[12px] text-[#71717a]">No enabled JSON REST providers.</span>
+          {jsonProviders.length === 0 ? (
+            <span className="text-[12px] text-[#71717a]">No JSON REST providers configured.</span>
           ) : (
-            nativeProviders.map((p) => {
+            jsonProviders.map((p) => {
               const report = healthReports[p.id];
               const isTesting = testingProviderId === p.id;
+              const isToggling = togglingJsonId === p.id;
               return (
                 <div
                   key={p.id}
@@ -493,6 +522,15 @@ export function PluginsView() {
                     <span className="text-[12px] font-medium text-[#fafafa]">{p.name}</span>
                     <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
                       {p.kind}
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                        p.enabled
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                          : "border-[#3f3f46] bg-[#18181b] text-[#a1a1aa]"
+                      }`}
+                    >
+                      {p.enabled ? "Active" : "Disabled"}
                     </span>
                     {report &&
                       report.results.map((r) => (
@@ -509,17 +547,40 @@ export function PluginsView() {
                         </span>
                       ))}
                   </div>
-                  <button
-                    type="button"
-                    disabled={isTesting}
-                    onClick={() => void handleTestProvider(p.id)}
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
-                  >
-                    <Activity
-                      className={`h-3 w-3 ${isTesting ? "animate-pulse text-indigo-400" : "text-indigo-400"}`}
-                    />
-                    <span>{isTesting ? "Testing..." : "Test"}</span>
-                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {p.enabled && (
+                      <button
+                        type="button"
+                        disabled={isTesting}
+                        onClick={() => void handleTestProvider(p.id)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+                      >
+                        <Activity
+                          className={`h-3 w-3 ${isTesting ? "animate-pulse text-indigo-400" : "text-indigo-400"}`}
+                        />
+                        <span>{isTesting ? "Testing..." : "Test"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={p.enabled}
+                      aria-label={`Toggle ${p.name}`}
+                      disabled={isToggling}
+                      onClick={() => void handleToggleJsonProvider(p.id, !p.enabled)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60 ${
+                        p.enabled
+                          ? "border-indigo-500 bg-[#6366f1]"
+                          : "border-[#3f3f46] bg-[#27272a]"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform duration-150 ${
+                          p.enabled ? "translate-x-5" : "translate-x-1"
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               );
             })

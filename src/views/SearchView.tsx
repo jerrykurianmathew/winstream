@@ -137,6 +137,9 @@ export function SearchView() {
       setSelectedProviderId((prev) =>
         prev !== "catalog" && !list.some((p) => p.id === prev) ? "catalog" : prev
       );
+      setSelectedDetail((cur) =>
+        cur && !list.some((p) => p.id === cur.provider.id) ? null : cur
+      );
     } catch {
       // Keep local catalog available even if provider registry failed
     }

@@ -153,6 +153,10 @@ export function removeRepo(repoId: string): Promise<void> {
   return callCommand<void>("remove_repo", { repoId });
 }
 
+export function loadDefaultCatalog(): Promise<RepositorySummary> {
+  return callCommand<RepositorySummary>("load_default_catalog");
+}
+
 export function checkMpvStatus(customPath?: string): Promise<MpvStatus> {
   return callCommand<MpvStatus>("check_mpv_status", { customPath });
 }
@@ -329,4 +333,8 @@ export function onLanguageScanProgress(
 
 export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
   return listen("winstream:history-updated", () => handler());
+}
+
+export function onDefaultCatalogSeeded(handler: () => void): Promise<UnlistenFn> {
+  return listen("winstream:catalog-seeded", () => handler());
 }
