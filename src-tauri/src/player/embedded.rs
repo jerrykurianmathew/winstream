@@ -587,6 +587,16 @@ impl EmbeddedMpvManager {
     }
 }
 
+fn sanitize_mpv_hex_color<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return trimmed;
+        }
+    }
+    fallback
+}
+
 fn serialize_ipc_command(cmd: &EmbeddedMpvCommand) -> String {
     let val = match cmd {
         EmbeddedMpvCommand::TogglePause => json!({ "command": ["cycle", "pause"] }),
@@ -615,6 +625,36 @@ fn serialize_ipc_command(cmd: &EmbeddedMpvCommand) -> String {
         }
         EmbeddedMpvCommand::SetSubtitleScale { scale } => {
             json!({ "command": ["set_property", "sub-scale", scale.clamp(0.5, 2.5)] })
+        }
+        EmbeddedMpvCommand::SetSubtitleStyle {
+            scale,
+            pos,
+            color,
+            back_color,
+            border_size,
+            shadow_offset,
+            bold,
+            override_ass,
+        } => {
+            let safe_color = sanitize_mpv_hex_color(color, "#FFFFFF");
+            let safe_bg = sanitize_mpv_hex_color(back_color, "#00000000");
+            let ass_mode = if *override_ass { "force" } else { "no" };
+            let lines = [
+                json!({ "command": ["set_property", "sub-ass-override", ass_mode] }),
+                json!({ "command": ["set_property", "sub-scale", scale.clamp(0.5, 2.5)] }),
+                json!({ "command": ["set_property", "sub-pos", (*pos).clamp(0, 100)] }),
+                json!({ "command": ["set_property", "sub-color", safe_color] }),
+                json!({ "command": ["set_property", "sub-back-color", safe_bg] }),
+                json!({ "command": ["set_property", "sub-border-size", border_size.clamp(0.0, 8.0)] }),
+                json!({ "command": ["set_property", "sub-shadow-offset", (*shadow_offset).clamp(0, 8)] }),
+                json!({ "command": ["set_property", "sub-bold", bold] }),
+            ];
+            let mut out = String::new();
+            for line in lines {
+                out.push_str(&line.to_string());
+                out.push('\n');
+            }
+            return out;
         }
         EmbeddedMpvCommand::AddSubtitleFile { path } => {
             json!({ "command": ["sub-add", path, "select"] })
@@ -653,6 +693,8 @@ pub fn build_embedded_mpv_args(
         "--cursor-autohide=no".to_string(),
         "--cache=yes".to_string(),
         "--demuxer-max-bytes=50MiB".to_string(),
+        "--sub-back-color=#00000000".to_string(),
+        "--sub-ass-override=force".to_string(),
         format!("--input-ipc-server={pipe_name}"),
         format!("--title={safe_title}"),
     ];
@@ -766,6 +808,8 @@ fn prepare_embedded_spawn_args(
         "--cursor-autohide=no".to_string(),
         "--cache=yes".to_string(),
         "--demuxer-max-bytes=50MiB".to_string(),
+        "--sub-back-color=#00000000".to_string(),
+        "--sub-ass-override=force".to_string(),
         format!("--input-ipc-server={pipe_name}"),
         format!("--title={safe_title}"),
     ];
@@ -1861,6 +1905,23 @@ mod tests {
 
         let sub_ipc: Value = serde_json::from_str(serialize_ipc_command(&sub_off).trim()).unwrap();
         assert_eq!(sub_ipc["command"], json!(["set_property", "sid", "no"]));
+
+        let style_cmd: EmbeddedMpvCommand = serde_json::from_str(
+            r##"{"type":"setSubtitleStyle","scale":4.0,"pos":120,"color":"invalid","backColor":"#00000000","borderSize":2.6,"shadowOffset":1,"bold":true,"overrideAss":true}"##,
+        )
+        .unwrap();
+        let style_ipc = serialize_ipc_command(&style_cmd);
+        let parsed_lines: Vec<Value> = style_ipc
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON IPC line"))
+            .collect();
+        assert_eq!(parsed_lines.len(), 8);
+        assert_eq!(parsed_lines[0]["command"], json!(["set_property", "sub-ass-override", "force"]));
+        assert_eq!(parsed_lines[1]["command"], json!(["set_property", "sub-scale", 2.5]));
+        assert_eq!(parsed_lines[2]["command"], json!(["set_property", "sub-pos", 100]));
+        assert_eq!(parsed_lines[3]["command"], json!(["set_property", "sub-color", "#FFFFFF"]));
+        assert_eq!(parsed_lines[4]["command"], json!(["set_property", "sub-back-color", "#00000000"]));
+        assert_eq!(parsed_lines[7]["command"], json!(["set_property", "sub-bold", true]));
     }
 
     #[test]

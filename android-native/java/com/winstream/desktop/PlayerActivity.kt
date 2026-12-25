@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -48,6 +50,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -104,11 +107,46 @@ class PlayerActivity : AppCompatActivity() {
       AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom",
       AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill",
     )
+    private const val SUBTITLE_PREFS_NAME = "winstream_subtitle_prefs"
     private val SUBTITLE_SIZES = listOf(
-      "Small" to 0.036f,
+      "Extra Small" to 0.032f,
+      "Small" to 0.042f,
       "Medium" to 0.0533f,
-      "Large" to 0.072f,
-      "Extra Large" to 0.092f,
+      "Large" to 0.070f,
+      "Extra Large" to 0.088f,
+      "Huge" to 0.108f,
+    )
+    private val SUBTITLE_BACKGROUNDS = listOf(
+      "Transparent" to Color.TRANSPARENT,
+      "Light Tint (25%)" to Color.argb(64, 0, 0, 0),
+      "Semi-Dark (55%)" to Color.argb(140, 0, 0, 0),
+      "Solid Black" to Color.BLACK,
+    )
+    private val SUBTITLE_COLORS = listOf(
+      "White" to Color.WHITE,
+      "Yellow" to Color.rgb(254, 240, 138),
+      "Cyan" to Color.rgb(103, 232, 249),
+      "Green" to Color.rgb(134, 239, 172),
+      "Light Gray" to Color.rgb(212, 212, 216),
+    )
+    private val SUBTITLE_EDGES = listOf(
+      "Outline" to CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+      "Drop Shadow" to CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+      "Depressed" to CaptionStyleCompat.EDGE_TYPE_DEPRESSED,
+      "Raised" to CaptionStyleCompat.EDGE_TYPE_RAISED,
+      "None" to CaptionStyleCompat.EDGE_TYPE_NONE,
+    )
+    private val SUBTITLE_POSITIONS = listOf(
+      "Low (4%)" to 0.04f,
+      "Default (8%)" to 0.08f,
+      "Raised (15%)" to 0.15f,
+      "High (24%)" to 0.24f,
+    )
+    private val SUBTITLE_FONTS = listOf(
+      "Sans Bold" to Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD),
+      "Sans Regular" to Typeface.SANS_SERIF,
+      "Serif" to Typeface.SERIF,
+      "Monospace" to Typeface.MONOSPACE,
     )
   }
 
@@ -187,7 +225,13 @@ class PlayerActivity : AppCompatActivity() {
   private val autoSkippedIndices = mutableSetOf<Int>()
   private var activeSkipInterval: NativeSkipInterval? = null
   private var autoSkipIntro: Boolean = false
-  private var subtitleSizeIdx: Int = 1
+  private var subtitleSizeIdx: Int = 2
+  private var subtitleBgIdx: Int = 0
+  private var subtitleColorIdx: Int = 0
+  private var subtitleEdgeIdx: Int = 0
+  private var subtitlePosIdx: Int = 1
+  private var subtitleFontIdx: Int = 0
+  private var subtitleOverrideEmbedded: Boolean = true
   private var isInPipMode: Boolean = false
   private lateinit var audioManager: AudioManager
   private var currentSourceIndex: Int = 0
@@ -213,6 +257,8 @@ class PlayerActivity : AppCompatActivity() {
     hideSystemBars()
 
     bindViews()
+    loadSubtitlePrefs()
+    applySubtitleAppearance()
     if (!parsePayload(intent.getStringExtra(EXTRA_PAYLOAD_JSON))) {
       returnError("Invalid playback payload.")
       return
@@ -934,6 +980,7 @@ class PlayerActivity : AppCompatActivity() {
 
     player = exo
     playerView.player = exo
+    applySubtitleAppearance()
     exo.setPlaybackSpeed(currentSpeed)
 
     exo.addListener(object : Player.Listener {
@@ -1100,7 +1147,7 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun showTracksDialog() {
-    val options = arrayOf("Audio Track", "Subtitles", "Subtitle Size", "Video Quality")
+    val options = arrayOf("Audio Track", "Subtitles (Track)", "Subtitle Style & Controls", "Video Quality")
     showDialogWithHudHold(
       AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
         .setTitle("Tracks & Quality")
@@ -1108,7 +1155,7 @@ class PlayerActivity : AppCompatActivity() {
           when (which) {
             0 -> showTrackTypeDialog(C.TRACK_TYPE_AUDIO, "Audio Track", allowDisable = false)
             1 -> showTrackTypeDialog(C.TRACK_TYPE_TEXT, "Subtitles", allowDisable = true)
-            2 -> showSubtitleSizeDialog()
+            2 -> showSubtitleSettingsDialog()
             3 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
           }
         }
@@ -1116,19 +1163,163 @@ class PlayerActivity : AppCompatActivity() {
     )
   }
 
-  private fun showSubtitleSizeDialog() {
-    val labels = SUBTITLE_SIZES.map { it.first }.toTypedArray()
+  private fun loadSubtitlePrefs() {
+    val prefs = getSharedPreferences(SUBTITLE_PREFS_NAME, Context.MODE_PRIVATE)
+    subtitleSizeIdx = prefs.getInt("size_idx", 2).coerceIn(0, SUBTITLE_SIZES.lastIndex)
+    subtitleBgIdx = prefs.getInt("bg_idx", 0).coerceIn(0, SUBTITLE_BACKGROUNDS.lastIndex)
+    subtitleColorIdx = prefs.getInt("color_idx", 0).coerceIn(0, SUBTITLE_COLORS.lastIndex)
+    subtitleEdgeIdx = prefs.getInt("edge_idx", 0).coerceIn(0, SUBTITLE_EDGES.lastIndex)
+    subtitlePosIdx = prefs.getInt("pos_idx", 1).coerceIn(0, SUBTITLE_POSITIONS.lastIndex)
+    subtitleFontIdx = prefs.getInt("font_idx", 0).coerceIn(0, SUBTITLE_FONTS.lastIndex)
+    subtitleOverrideEmbedded = prefs.getBoolean("override_embedded", true)
+  }
+
+  private fun saveSubtitlePrefs() {
+    getSharedPreferences(SUBTITLE_PREFS_NAME, Context.MODE_PRIVATE).edit()
+      .putInt("size_idx", subtitleSizeIdx)
+      .putInt("bg_idx", subtitleBgIdx)
+      .putInt("color_idx", subtitleColorIdx)
+      .putInt("edge_idx", subtitleEdgeIdx)
+      .putInt("pos_idx", subtitlePosIdx)
+      .putInt("font_idx", subtitleFontIdx)
+      .putBoolean("override_embedded", subtitleOverrideEmbedded)
+      .apply()
+  }
+
+  private fun applySubtitleAppearance() {
+    val subView = playerView.subtitleView ?: return
+    val sizeFraction = SUBTITLE_SIZES.getOrElse(subtitleSizeIdx) { SUBTITLE_SIZES[2] }.second
+    val bgColor = SUBTITLE_BACKGROUNDS.getOrElse(subtitleBgIdx) { SUBTITLE_BACKGROUNDS[0] }.second
+    val fgColor = SUBTITLE_COLORS.getOrElse(subtitleColorIdx) { SUBTITLE_COLORS[0] }.second
+    val edgeType = SUBTITLE_EDGES.getOrElse(subtitleEdgeIdx) { SUBTITLE_EDGES[0] }.second
+    val bottomPad = SUBTITLE_POSITIONS.getOrElse(subtitlePosIdx) { SUBTITLE_POSITIONS[1] }.second
+    val typeface = SUBTITLE_FONTS.getOrElse(subtitleFontIdx) { SUBTITLE_FONTS[0] }.second
+
+    // Disable embedded cue styles & font sizes when override is enabled so
+    // transparent background and user font size apply to styled VTT/ASS cues.
+    subView.setApplyEmbeddedStyles(!subtitleOverrideEmbedded)
+    subView.setApplyEmbeddedFontSizes(!subtitleOverrideEmbedded)
+    subView.setStyle(
+      CaptionStyleCompat(
+        fgColor,
+        bgColor,
+        Color.TRANSPARENT,
+        edgeType,
+        Color.BLACK,
+        typeface,
+      )
+    )
+    subView.setFractionalTextSize(sizeFraction)
+    subView.setBottomPaddingFraction(bottomPad)
+    subView.invalidate()
+  }
+
+  private fun showSubtitleChoiceDialog(
+    title: String,
+    labels: Array<String>,
+    selectedIdx: Int,
+    onPicked: (Int) -> Unit,
+  ) {
     showDialogWithHudHold(
       AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
-        .setTitle("Subtitle Size")
-        .setSingleChoiceItems(labels, subtitleSizeIdx) { dialog, which ->
-          subtitleSizeIdx = which
-          val (label, fraction) = SUBTITLE_SIZES[which]
-          playerView.subtitleView?.setFractionalTextSize(fraction)
-          showOsd("Subtitle Size: $label")
+        .setTitle(title)
+        .setSingleChoiceItems(labels, selectedIdx) { dialog, which ->
+          onPicked(which)
+          saveSubtitlePrefs()
+          applySubtitleAppearance()
           dialog.dismiss()
+          showSubtitleSettingsDialog()
         }
-        .setNegativeButton("Cancel", null)
+        .setNegativeButton("Back") { _, _ -> showSubtitleSettingsDialog() }
+    )
+  }
+
+  private fun showSubtitleSettingsDialog() {
+    val options = arrayOf(
+      "Font Size: ${SUBTITLE_SIZES[subtitleSizeIdx].first}",
+      "Background: ${SUBTITLE_BACKGROUNDS[subtitleBgIdx].first}",
+      "Text Color: ${SUBTITLE_COLORS[subtitleColorIdx].first}",
+      "Edge / Outline: ${SUBTITLE_EDGES[subtitleEdgeIdx].first}",
+      "Vertical Position: ${SUBTITLE_POSITIONS[subtitlePosIdx].first}",
+      "Font Style: ${SUBTITLE_FONTS[subtitleFontIdx].first}",
+      "Override Embedded Cue Styles: ${if (subtitleOverrideEmbedded) "On" else "Off"}",
+      "Reset Subtitle Defaults",
+    )
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Subtitle Style & Controls")
+        .setItems(options) { _, which ->
+          when (which) {
+            0 -> showSubtitleChoiceDialog(
+              "Subtitle Font Size",
+              SUBTITLE_SIZES.map { it.first }.toTypedArray(),
+              subtitleSizeIdx,
+            ) { idx ->
+              subtitleSizeIdx = idx
+              showOsd("Subtitle Size: ${SUBTITLE_SIZES[idx].first}")
+            }
+            1 -> showSubtitleChoiceDialog(
+              "Subtitle Background",
+              SUBTITLE_BACKGROUNDS.map { it.first }.toTypedArray(),
+              subtitleBgIdx,
+            ) { idx ->
+              subtitleBgIdx = idx
+              showOsd("Background: ${SUBTITLE_BACKGROUNDS[idx].first}")
+            }
+            2 -> showSubtitleChoiceDialog(
+              "Subtitle Text Color",
+              SUBTITLE_COLORS.map { it.first }.toTypedArray(),
+              subtitleColorIdx,
+            ) { idx ->
+              subtitleColorIdx = idx
+              showOsd("Color: ${SUBTITLE_COLORS[idx].first}")
+            }
+            3 -> showSubtitleChoiceDialog(
+              "Subtitle Edge Style",
+              SUBTITLE_EDGES.map { it.first }.toTypedArray(),
+              subtitleEdgeIdx,
+            ) { idx ->
+              subtitleEdgeIdx = idx
+              showOsd("Edge: ${SUBTITLE_EDGES[idx].first}")
+            }
+            4 -> showSubtitleChoiceDialog(
+              "Subtitle Vertical Position",
+              SUBTITLE_POSITIONS.map { it.first }.toTypedArray(),
+              subtitlePosIdx,
+            ) { idx ->
+              subtitlePosIdx = idx
+              showOsd("Position: ${SUBTITLE_POSITIONS[idx].first}")
+            }
+            5 -> showSubtitleChoiceDialog(
+              "Subtitle Font Style",
+              SUBTITLE_FONTS.map { it.first }.toTypedArray(),
+              subtitleFontIdx,
+            ) { idx ->
+              subtitleFontIdx = idx
+              showOsd("Font: ${SUBTITLE_FONTS[idx].first}")
+            }
+            6 -> {
+              subtitleOverrideEmbedded = !subtitleOverrideEmbedded
+              saveSubtitlePrefs()
+              applySubtitleAppearance()
+              showOsd("Override Embedded: ${if (subtitleOverrideEmbedded) "On" else "Off"}")
+              showSubtitleSettingsDialog()
+            }
+            7 -> {
+              subtitleSizeIdx = 2
+              subtitleBgIdx = 0
+              subtitleColorIdx = 0
+              subtitleEdgeIdx = 0
+              subtitlePosIdx = 1
+              subtitleFontIdx = 0
+              subtitleOverrideEmbedded = true
+              saveSubtitlePrefs()
+              applySubtitleAppearance()
+              showOsd("Subtitles reset to defaults")
+            }
+          }
+        }
+        .setNegativeButton("Done", null)
     )
   }
 

@@ -34,6 +34,18 @@ import {
 import { useMediaSession } from "../lib/mediaSession";
 import { extractChapterSkipIntervals } from "../lib/subtitles";
 import {
+  DEFAULT_SUBTITLE_STYLE,
+  SUBTITLE_BG_OPTIONS,
+  SUBTITLE_COLOR_OPTIONS,
+  SUBTITLE_EDGE_OPTIONS,
+  SUBTITLE_POSITION_OPTIONS,
+  SUBTITLE_SIZE_OPTIONS,
+  loadSubtitleStyle,
+  saveSubtitleStyle,
+  toMpvSubtitleStyle,
+  type SubtitleStylePrefs,
+} from "../lib/subtitleStyle";
+import {
   getEmbeddedMpvState,
   handoffEmbeddedMpvExternal,
   onEmbeddedMpvState,
@@ -89,6 +101,8 @@ export function EmbeddedMpvHud() {
   const optimisticSeekTimerRef = useRef<number | null>(null);
   const scrubBarRef = useRef<HTMLDivElement | null>(null);
   const subFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [subStyle, setSubStyle] = useState<SubtitleStylePrefs>(() => loadSubtitleStyle());
+  const appliedStyleSessionRef = useRef<string | null>(null);
   const autoSkippedRef = useRef<Set<string>>(new Set());
   const autoAdvancedSessionRef = useRef<string | null>(null);
   const hadPlaybackProgressRef = useRef<boolean>(false);
@@ -260,6 +274,32 @@ export function EmbeddedMpvHud() {
     },
     [showOsd]
   );
+
+  const applySubStyleToMpv = useCallback(
+    (next: SubtitleStylePrefs) => {
+      sendCmd({ type: "setSubtitleStyle", ...toMpvSubtitleStyle(next) });
+    },
+    [sendCmd]
+  );
+
+  const updateSubStyle = useCallback(
+    (patch: Partial<SubtitleStylePrefs>) => {
+      setSubStyle((prev) => {
+        const next = { ...prev, ...patch };
+        saveSubtitleStyle(next);
+        applySubStyleToMpv(next);
+        return next;
+      });
+    },
+    [applySubStyleToMpv]
+  );
+
+  useEffect(() => {
+    const sid = snapshot?.sessionId;
+    if (!sid || appliedStyleSessionRef.current === sid) return;
+    appliedStyleSessionRef.current = sid;
+    applySubStyleToMpv(subStyle);
+  }, [applySubStyleToMpv, snapshot?.sessionId, subStyle]);
 
   const togglePlayPause = useCallback(() => {
     if (!snapshot) return;
@@ -1032,7 +1072,7 @@ export function EmbeddedMpvHud() {
             />
 
             {activeMenu === "subtitles" && (
-              <div className="absolute top-11 right-0 z-30 max-h-96 w-60 overflow-y-auto rounded-xl border border-[#27272a] bg-[#18181b]/95 p-2 shadow-2xl backdrop-blur-md">
+              <div className="absolute top-11 right-0 z-30 max-h-[75vh] w-72 overflow-y-auto rounded-xl border border-[#27272a] bg-[#18181b]/95 p-2.5 shadow-2xl backdrop-blur-md">
                 <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
                   Subtitles
                 </p>
@@ -1080,7 +1120,7 @@ export function EmbeddedMpvHud() {
                     <span>Load Local .srt / .vtt</span>
                   </button>
 
-                  <div className="px-2">
+                  <div className="px-1">
                     <div className="mb-1 flex items-center justify-between text-[11px] text-[#71717a]">
                       <span>Timing Delay</span>
                       <span className="font-mono text-[#d4d4d8] tabular-nums">
@@ -1088,59 +1128,49 @@ export function EmbeddedMpvHud() {
                       </span>
                     </div>
                     <div className="flex gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = (snapshot.subtitleDelay ?? 0) - 0.5;
-                          sendCmd({ type: "setSubtitleDelay", delaySecs: next });
-                          showOsd(`Sub delay: ${next.toFixed(1)}s`);
-                        }}
-                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#fafafa] hover:bg-[#27272a]"
-                      >
-                        -0.5s
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          sendCmd({ type: "setSubtitleDelay", delaySecs: 0 });
-                          showOsd("Sub delay: 0.0s");
-                        }}
-                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#a1a1aa] hover:bg-[#27272a] hover:text-[#fafafa]"
-                      >
-                        Reset
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = (snapshot.subtitleDelay ?? 0) + 0.5;
-                          sendCmd({ type: "setSubtitleDelay", delaySecs: next });
-                          showOsd(`Sub delay: ${next.toFixed(1)}s`);
-                        }}
-                        className="h-7 flex-1 rounded bg-[#111114] text-[11px] text-[#fafafa] hover:bg-[#27272a]"
-                      >
-                        +0.5s
-                      </button>
+                      {[
+                        { label: "-0.5", delta: -0.5 },
+                        { label: "-0.1", delta: -0.1 },
+                        { label: "0", delta: null },
+                        { label: "+0.1", delta: 0.1 },
+                        { label: "+0.5", delta: 0.5 },
+                      ].map((btn) => (
+                        <button
+                          key={btn.label}
+                          type="button"
+                          onClick={() => {
+                            const next =
+                              btn.delta === null
+                                ? 0
+                                : Math.round(((snapshot.subtitleDelay ?? 0) + btn.delta) * 10) / 10;
+                            sendCmd({ type: "setSubtitleDelay", delaySecs: next });
+                            showOsd(`Sub delay: ${next.toFixed(1)}s`);
+                          }}
+                          className={`h-7 flex-1 rounded text-[11px] tabular-nums hover:bg-[#27272a] ${
+                            btn.delta === null
+                              ? "bg-[#111114] text-[#a1a1aa] hover:text-[#fafafa]"
+                              : "bg-[#111114] text-[#fafafa]"
+                          }`}
+                        >
+                          {btn.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
 
-                  <div className="px-2 pb-1">
-                    <span className="mb-1 block text-[11px] text-[#71717a]">Size</span>
-                    <div className="flex gap-1">
-                      {[
-                        { label: "S", val: 0.8 },
-                        { label: "M", val: 1.0 },
-                        { label: "L", val: 1.25 },
-                        { label: "XL", val: 1.5 },
-                      ].map((sz) => (
+                  <div className="px-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Font Size</span>
+                    <div className="grid grid-cols-6 gap-1">
+                      {SUBTITLE_SIZE_OPTIONS.map((sz) => (
                         <button
-                          key={sz.label}
+                          key={sz.id}
                           type="button"
                           onClick={() => {
-                            sendCmd({ type: "setSubtitleScale", scale: sz.val });
+                            updateSubStyle({ size: sz.id });
                             showOsd(`Sub size: ${sz.label}`);
                           }}
-                          className={`h-7 flex-1 rounded text-[11px] font-medium ${
-                            Math.abs((snapshot.subtitleScale ?? 1.0) - sz.val) < 0.08
+                          className={`h-7 rounded text-[10px] font-medium ${
+                            subStyle.size === sz.id
                               ? "bg-[#6366f1] text-white"
                               : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
                           }`}
@@ -1149,6 +1179,146 @@ export function EmbeddedMpvHud() {
                         </button>
                       ))}
                     </div>
+                  </div>
+
+                  <div className="px-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Background</span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {SUBTITLE_BG_OPTIONS.map((bg) => (
+                        <button
+                          key={bg.id}
+                          type="button"
+                          onClick={() => {
+                            updateSubStyle({ background: bg.id });
+                            showOsd(`Sub BG: ${bg.label}`);
+                          }}
+                          className={`h-7 rounded text-[11px] font-medium ${
+                            subStyle.background === bg.id
+                              ? "bg-[#6366f1] text-white"
+                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                          }`}
+                        >
+                          {bg.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="px-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Text Color</span>
+                    <div className="flex items-center gap-1.5">
+                      {SUBTITLE_COLOR_OPTIONS.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          title={c.label}
+                          aria-label={`Subtitle color ${c.label}`}
+                          onClick={() => {
+                            updateSubStyle({ color: c.id });
+                            showOsd(`Sub color: ${c.label}`);
+                          }}
+                          className={`h-7 flex-1 rounded border text-[10px] font-semibold ${
+                            subStyle.color === c.id
+                              ? "border-indigo-400 ring-1 ring-indigo-400"
+                              : "border-[#27272a] hover:border-[#3f3f46]"
+                          }`}
+                          style={{ backgroundColor: c.hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="px-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Edge Style</span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {SUBTITLE_EDGE_OPTIONS.map((edge) => (
+                        <button
+                          key={edge.id}
+                          type="button"
+                          onClick={() => {
+                            updateSubStyle({ edge: edge.id });
+                            showOsd(`Sub edge: ${edge.label}`);
+                          }}
+                          className={`h-7 rounded text-[11px] font-medium ${
+                            subStyle.edge === edge.id
+                              ? "bg-[#6366f1] text-white"
+                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                          }`}
+                        >
+                          {edge.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="px-1">
+                    <span className="mb-1 block text-[11px] text-[#71717a]">Position</span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {SUBTITLE_POSITION_OPTIONS.map((pos) => (
+                        <button
+                          key={pos.id}
+                          type="button"
+                          onClick={() => {
+                            updateSubStyle({ position: pos.id });
+                            showOsd(`Sub position: ${pos.label}`);
+                          }}
+                          className={`h-7 rounded text-[10px] font-medium ${
+                            subStyle.position === pos.id
+                              ? "bg-[#6366f1] text-white"
+                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                          }`}
+                        >
+                          {pos.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex gap-1.5 px-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSubStyle({ bold: !subStyle.bold });
+                        showOsd(`Sub bold: ${!subStyle.bold ? "On" : "Off"}`);
+                      }}
+                      className={`h-7 flex-1 rounded text-[11px] font-semibold ${
+                        subStyle.bold
+                          ? "bg-[#6366f1] text-white"
+                          : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                      }`}
+                    >
+                      Bold
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSubStyle({ overrideEmbedded: !subStyle.overrideEmbedded });
+                        showOsd(`Override ASS: ${!subStyle.overrideEmbedded ? "On" : "Off"}`);
+                      }}
+                      className={`h-7 flex-1 rounded text-[11px] font-medium ${
+                        subStyle.overrideEmbedded
+                          ? "bg-[#6366f1] text-white"
+                          : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
+                      }`}
+                    >
+                      Override ASS
+                    </button>
+                  </div>
+
+                  <div className="px-1 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubStyle(DEFAULT_SUBTITLE_STYLE);
+                        saveSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
+                        applySubStyleToMpv(DEFAULT_SUBTITLE_STYLE);
+                        sendCmd({ type: "setSubtitleDelay", delaySecs: 0 });
+                        showOsd("Subtitle style reset");
+                      }}
+                      className="h-7 w-full rounded border border-[#27272a] bg-[#111114] text-[11px] font-medium text-[#d4d4d8] hover:bg-[#27272a]"
+                    >
+                      Reset Style
+                    </button>
                   </div>
                 </div>
               </div>

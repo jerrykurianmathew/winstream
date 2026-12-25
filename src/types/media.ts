@@ -438,6 +438,17 @@ export type EmbeddedMpvCommand =
   | { type: "setSubtitleTrack"; id: number | null }
   | { type: "setSubtitleDelay"; delaySecs: number }
   | { type: "setSubtitleScale"; scale: number }
+  | {
+      type: "setSubtitleStyle";
+      scale: number;
+      pos: number;
+      color: string;
+      backColor: string;
+      borderSize: number;
+      shadowOffset: number;
+      bold: boolean;
+      overrideAss: boolean;
+    }
   | { type: "addSubtitleFile"; path: string };
 
 export interface LanguageScanProgressEvent {

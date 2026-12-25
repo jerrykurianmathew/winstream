@@ -1,6 +1,6 @@
 [package]
 name = "winstream"
-version = "0.3.2"
+version = "0.3.3"
 description = "WinStream — Lightweight Native Windows Media Hub"
 authors = ["WinStream"]
 edition = "2021"

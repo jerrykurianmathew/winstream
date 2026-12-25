@@ -46,6 +46,49 @@ interface ProviderCardGridProps {
   onSelect: (item: ProviderMediaItem) => void;
 }
 
+interface ExtResultCardProps {
+  entry: ExtSearchItem;
+  sourceName: string;
+  onSelect: () => void;
+}
+
+const ExtResultCard = memo(function ExtResultCard({
+  entry,
+  sourceName,
+  onSelect,
+}: ExtResultCardProps) {
+  const [failedPoster, setFailedPoster] = useState<string | null>(null);
+  const showPoster = Boolean(entry.posterUrl) && failedPoster !== entry.posterUrl;
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className="card-auto group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+    >
+      <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+        {showPoster ? (
+          <img
+            src={entry.posterUrl}
+            alt={entry.name}
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailedPoster(entry.posterUrl || null)}
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+            <Tv className="h-8 w-8" />
+          </div>
+        )}
+      </div>
+      <div className="p-2.5">
+        <p className="truncate text-[13px] font-semibold text-[#fafafa]">{entry.name}</p>
+        <p className="mt-0.5 text-[11px] text-[#71717a]">{sourceName}</p>
+      </div>
+    </button>
+  );
+});
+
 const ProviderCardGrid = memo(function ProviderCardGrid({
   items,
   keyPrefix = "",
@@ -107,6 +150,11 @@ export function SearchView() {
     ext: ExtInstalledEntry;
     item: ExtSearchItem;
   } | null>(null);
+  const [showFailedSources, setShowFailedSources] = useState(false);
+
+  useEffect(() => {
+    setShowFailedSources(false);
+  }, [debouncedQuery]);
 
   const lastGlobalQueryRef = useRef(debouncedQuery.trim());
   const selectedProviderIdRef = useRef(selectedProviderId);
@@ -472,6 +520,36 @@ export function SearchView() {
     [globalProviderResults]
   );
 
+  const failedGlobalSources = useMemo(() => {
+    const out: Array<{
+      key: string;
+      name: string;
+      kind: "provider" | "extension";
+      error: string;
+    }> = [];
+    for (const row of globalProviderResults) {
+      if (row.error && row.items.length === 0) {
+        out.push({
+          key: `provider:${row.provider.id}`,
+          name: row.provider.name,
+          kind: "provider",
+          error: row.error,
+        });
+      }
+    }
+    for (const row of rawGlobalExtResults) {
+      if (!row.loading && row.error && row.items.length === 0) {
+        out.push({
+          key: `ext:${row.ext.id}`,
+          name: row.ext.name,
+          kind: "extension",
+          error: row.error,
+        });
+      }
+    }
+    return out;
+  }, [globalProviderResults, rawGlobalExtResults]);
+
   const closeDetailView = useCallback(() => {
     setSelectedDetail(null);
   }, []);
@@ -753,8 +831,8 @@ export function SearchView() {
 
           {debouncedQuery.trim() &&
             !globalProvidersLoading &&
-            globalProviderResults.map(({ provider, items, error }) => {
-              if (items.length === 0 && !error) return null;
+            globalProviderResults.map(({ provider, items }) => {
+              if (items.length === 0) return null;
               return (
                 <div key={provider.id} className="space-y-3">
                   <div className="flex items-center gap-2">
@@ -765,18 +843,11 @@ export function SearchView() {
                       {items.length}
                     </span>
                   </div>
-                  {error && (
-                    <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-[12px] text-red-300">
-                      {error}
-                    </div>
-                  )}
-                  {items.length > 0 && (
-                    <ProviderCardGrid
-                      items={items}
-                      keyPrefix={provider.id}
-                      onSelect={(item) => setSelectedDetail({ provider, item })}
-                    />
-                  )}
+                  <ProviderCardGrid
+                    items={items}
+                    keyPrefix={provider.id}
+                    onSelect={(item) => setSelectedDetail({ provider, item })}
+                  />
                 </div>
               );
             })}
@@ -790,8 +861,8 @@ export function SearchView() {
           )}
 
           {debouncedQuery.trim() &&
-            rawGlobalExtResults.map(({ ext, items, error, loading }) => {
-              if (loading || (items.length === 0 && !error)) return null;
+            rawGlobalExtResults.map(({ ext, items, loading }) => {
+              if (loading || items.length === 0) return null;
               return (
                 <div key={`global-ext-${ext.id}`} className="space-y-3">
                   <div className="flex items-center gap-2">
@@ -801,48 +872,57 @@ export function SearchView() {
                       {items.length}
                     </span>
                   </div>
-                  {error && (
-                    <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-[12px] text-red-300">
-                      {error}
-                    </div>
-                  )}
-                  {items.length > 0 && (
-                    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
-                      {items.map((entry) => (
-                        <button
-                          key={`${ext.id}-${entry.url}`}
-                          type="button"
-                          onClick={() => setSelectedGlobalExtDetail({ ext, item: entry })}
-                          className="card-auto group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
-                        >
-                          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
-                            {entry.posterUrl ? (
-                              <img
-                                src={entry.posterUrl}
-                                alt={entry.name}
-                                loading="lazy"
-                                decoding="async"
-                                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-                              />
-                            ) : (
-                              <div className="flex h-full w-full items-center justify-center text-[#52525b]">
-                                <Tv className="h-8 w-8" />
-                              </div>
-                            )}
-                          </div>
-                          <div className="p-2.5">
-                            <p className="truncate text-[13px] font-semibold text-[#fafafa]">
-                              {entry.name}
-                            </p>
-                            <p className="mt-0.5 text-[11px] text-[#71717a]">{ext.name}</p>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+                    {items.map((entry) => (
+                      <ExtResultCard
+                        key={`${ext.id}-${entry.url}`}
+                        entry={entry}
+                        sourceName={ext.name}
+                        onSelect={() => setSelectedGlobalExtDetail({ ext, item: entry })}
+                      />
+                    ))}
+                  </div>
                 </div>
               );
             })}
+
+          {debouncedQuery.trim() && failedGlobalSources.length > 0 && (
+            <div className="rounded-xl border border-[#27272a] bg-[#111114] px-3.5 py-2.5 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="min-w-0 truncate text-[#a1a1aa]">
+                  <span className="font-medium text-amber-300">
+                    {failedGlobalSources.length} source
+                    {failedGlobalSources.length === 1 ? "" : "s"} unavailable
+                  </span>{" "}
+                  ({failedGlobalSources.map((s) => s.name).join(", ")})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowFailedSources((prev) => !prev)}
+                  className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 py-1 text-[11px] font-medium text-[#d4d4d8] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                >
+                  {showFailedSources ? "Hide details" : "Show details"}
+                </button>
+              </div>
+              {showFailedSources && (
+                <div className="mt-2.5 space-y-1.5 border-t border-[#27272a] pt-2.5">
+                  {failedGlobalSources.map((src) => (
+                    <div
+                      key={src.key}
+                      className="flex flex-col gap-0.5 rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 py-1.5 text-[11px] sm:flex-row sm:items-baseline sm:gap-2"
+                    >
+                      <span className="shrink-0 font-semibold text-[#d4d4d8]">
+                        {src.name}
+                      </span>
+                      <span className="min-w-0 break-words [overflow-wrap:anywhere] text-rose-300/90">
+                        {src.error}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Local Catalog Results */}
           {bootstrapping || catalogLoading ? (

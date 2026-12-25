@@ -88,9 +88,16 @@ class Client {
 class SharedPreferences {
   constructor() {}
   get(key) {
-    const raw = __ext_pref_get(String(key || ""));
-    if (!raw || raw === "undefined") return null;
-    try { return JSON.parse(raw); } catch (_) { return raw; }
+    const k = String(key || "");
+    const raw = __ext_pref_get(k);
+    if (raw && raw !== "undefined") {
+      try { return JSON.parse(raw); } catch (_) { return raw; }
+    }
+    const defaults = globalThis.__WINSTREAM_PREF_DEFAULTS__;
+    if (defaults && Object.prototype.hasOwnProperty.call(defaults, k)) {
+      return defaults[k];
+    }
+    return null;
   }
   set(key, value) {
     __ext_pref_set(String(key || ""), JSON.stringify(value === undefined ? null : value));
@@ -102,6 +109,37 @@ class SharedPreferences {
   setString(key, value) {
     this.set(key, value === undefined || value === null ? "" : String(value));
   }
+}
+
+function __wsSeedPrefDefaults(ext) {
+  const defaults = {};
+  try {
+    const prefs = ext && typeof ext.getSourcePreferences === "function"
+      ? ext.getSourcePreferences()
+      : [];
+    if (Array.isArray(prefs)) {
+      for (const item of prefs) {
+        if (!item || !item.key) continue;
+        if (item.editTextPreference) {
+          const et = item.editTextPreference;
+          defaults[item.key] = et.value !== undefined ? et.value : (et.text !== undefined ? et.text : "");
+        } else if (item.switchPreferenceCompat) {
+          defaults[item.key] = Boolean(item.switchPreferenceCompat.value);
+        } else if (item.listPreference) {
+          const lp = item.listPreference;
+          const vals = Array.isArray(lp.entryValues) ? lp.entryValues : [];
+          const idx = typeof lp.valueIndex === "number" ? lp.valueIndex : 0;
+          defaults[item.key] = vals[idx] !== undefined ? vals[idx] : (vals[0] !== undefined ? vals[0] : "");
+        } else if (item.multiSelectListPreference) {
+          const mp = item.multiSelectListPreference;
+          defaults[item.key] = Array.isArray(mp.values) ? mp.values : [];
+        }
+      }
+    }
+  } catch (_) {
+    // Some extensions throw "getSourcePreferences not implemented"; ignore safely.
+  }
+  globalThis.__WINSTREAM_PREF_DEFAULTS__ = defaults;
 }
 
 class MProvider {
@@ -321,6 +359,34 @@ fn save_cookie_jar(path: &std::path::Path, jar: &CookieJarMap) {
     }
 }
 
+fn format_ext_network_error(host: &str, err: &reqwest::Error) -> String {
+    let target = if host.trim().is_empty() {
+        "upstream host"
+    } else {
+        host.trim()
+    };
+    if err.is_timeout() {
+        return format!("Request to {target} timed out");
+    }
+    if err.is_connect() {
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower.contains("dns")
+            || lower.contains("resolve")
+            || lower.contains("no such host")
+            || lower.contains("failed to lookup")
+        {
+            return format!("Could not resolve host {target}");
+        }
+        return format!("Could not connect to {target}");
+    }
+    if err.is_redirect() {
+        return format!("Redirect blocked for {target}");
+    }
+    let clean = crate::diagnostics::redact_secrets(&err.to_string());
+    let truncated: String = clean.chars().take(180).collect();
+    format!("Network error contacting {target}: {truncated}")
+}
+
 fn perform_http_sync(
     ctx: &ExtHttpCtx<'_>,
     method: &str,
@@ -407,8 +473,12 @@ fn perform_http_sync(
             .timeout(Duration::from_secs(8))
     };
 
+    let err_host = host_key.clone();
     let result = handle.block_on(async move {
-        let resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format_ext_network_error(&err_host, &e))?;
         let status_code = resp.status().as_u16();
         let mut resp_headers = HashMap::new();
         let mut set_cookies: Vec<String> = Vec::new();
@@ -737,15 +807,27 @@ fn execute_in_quickjs(
 globalThis.__ws_done = false;
 globalThis.__ws_ok = null;
 globalThis.__ws_err = null;
+globalThis.__ws_err_stack = null;
 Promise.resolve()
   .then(() => {{
     if (typeof DefaultExtension === "undefined") {{
       throw new Error("Extension does not define class DefaultExtension");
     }}
-    const __ext = new DefaultExtension();
-    if (!__ext.source || !__ext.source.baseUrl) {{
-      __ext.source = globalThis.__WINSTREAM_SOURCE__ || {{}};
+    const __manifestSrc = globalThis.__WINSTREAM_SOURCE__ || {{}};
+    let __scriptSrc = {{}};
+    try {{
+      if (typeof mangayomiSources !== "undefined" && Array.isArray(mangayomiSources) && mangayomiSources.length > 0 && mangayomiSources[0] && typeof mangayomiSources[0] === "object") {{
+        __scriptSrc = mangayomiSources[0];
+      }}
+    }} catch (_) {{}}
+    const __mergedSource = Object.assign({{}}, __scriptSrc, __manifestSrc);
+    if (!__mergedSource.apiUrl && __scriptSrc.apiUrl) {{
+      __mergedSource.apiUrl = __scriptSrc.apiUrl;
     }}
+    globalThis.__WINSTREAM_SOURCE__ = __mergedSource;
+    const __ext = new DefaultExtension();
+    __ext.source = Object.assign({{}}, __mergedSource, __ext.source || {{}});
+    __wsSeedPrefDefaults(__ext);
     return ({call_expr_js});
   }})
   .then(
@@ -754,7 +836,10 @@ Promise.resolve()
       globalThis.__ws_done = true;
     }},
     (e) => {{
-      globalThis.__ws_err = String(e && (e.stack || e.message) ? (e.stack || e.message) : e);
+      const msg = e && typeof e === "object" && e.message ? String(e.message) : String(e);
+      const stack = e && typeof e === "object" && e.stack ? String(e.stack) : "";
+      globalThis.__ws_err = msg;
+      globalThis.__ws_err_stack = stack;
       globalThis.__ws_done = true;
     }}
   );
@@ -778,6 +863,14 @@ Promise.resolve()
 
         let err_msg: Option<String> = globals.get("__ws_err").ok().flatten();
         if let Some(err) = err_msg {
+            let err_stack: Option<String> = globals.get("__ws_err_stack").ok().flatten();
+            let stack_suffix = err_stack
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\n{s}"))
+                .unwrap_or_default();
+            log_warn("ext", format!("[{}] {err}{stack_suffix}", manifest.name));
             return Err(err);
         }
         let ok_json: Option<String> = globals.get("__ws_ok").ok().flatten();
@@ -1081,7 +1174,8 @@ pub fn normalize_preferences(val: &Value, saved: &HashMap<String, Value>) -> Vec
             });
         } else if let Some(et) = item.get("editTextPreference") {
             let default_val = et
-                .get("text")
+                .get("value")
+                .or_else(|| et.get("text"))
                 .cloned()
                 .unwrap_or(Value::String(String::new()));
             out.push(ExtPrefEntry {
@@ -1179,5 +1273,99 @@ class DefaultExtension extends MProvider {
         .await
         .expect_err("should fail cleanly");
         assert!(err.contains("failed to load") || err.contains("SyntaxError"));
+    }
+
+    #[tokio::test]
+    async fn merges_mangayomi_sources_api_url_and_pref_defaults_and_returns_clean_error_message() {
+        let script = r#"
+const mangayomiSources = [
+  {
+    name: "Test",
+    baseUrl: "https://example.invalid",
+    apiUrl: "https://api.example.test/v1"
+  }
+];
+class DefaultExtension extends MProvider {
+  async search(query, page, filters) {
+    const sp = new SharedPreferences();
+    return {
+      list: [{
+        name: [
+          this.source.apiUrl,
+          sp.get("base_override"),
+          sp.get("lang_pref"),
+          String(sp.get("ep_thumb")),
+          sp.get("servers").join(","),
+          sp.get("user_override")
+        ].join("|"),
+        link: "https://example.invalid/item/1",
+        imageUrl: ""
+      }],
+      hasNextPage: false
+    };
+  }
+  getSourcePreferences() {
+    return [
+      { key: "base_override", editTextPreference: { title: "Base", value: "https://default.test" } },
+      { key: "lang_pref", listPreference: { title: "Lang", valueIndex: 1, entries: ["En", "Ro"], entryValues: ["en", "romaji"] } },
+      { key: "ep_thumb", switchPreferenceCompat: { title: "Thumb", value: true } },
+      { key: "servers", multiSelectListPreference: { title: "Servers", values: ["pahe", "kite"], entries: ["Pahe", "Kite"], entryValues: ["pahe", "kite"] } },
+      { key: "user_override", editTextPreference: { title: "Override", value: "default_val" } }
+    ];
+  }
+}
+"#;
+        let prefs_path = std::env::temp_dir().join(format!("ws_ext_defaults_{}.json", uuid::Uuid::new_v4()));
+        let mut initial = HashMap::new();
+        initial.insert("user_override".to_string(), Value::String("custom_val".to_string()));
+        save_prefs(&prefs_path, &initial);
+
+        let res = run_extension_call(
+            build_extension_http_client().expect("http"),
+            script.to_string(),
+            dummy_manifest(),
+            prefs_path.clone(),
+            r#"__ext.search("q", 1, [])"#.to_string(),
+        )
+        .await
+        .expect("run extension");
+        let _ = fs::remove_file(&prefs_path);
+
+        let page = normalize_search_page(&res);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].name,
+            "https://api.example.test/v1|https://default.test|romaji|true|pahe,kite|custom_val"
+        );
+
+        let prefs_ui = normalize_preferences(
+            &serde_json::json!([
+                { "key": "base_override", "editTextPreference": { "title": "Base", "value": "https://default.test" } }
+            ]),
+            &HashMap::new(),
+        );
+        assert_eq!(prefs_ui[0].value, Value::String("https://default.test".to_string()));
+
+        // Verify QuickJS rejection returns clean message without eval_script stack frames
+        let err_script = r#"
+class DefaultExtension extends MProvider {
+  _request() { throw new Error("Could not resolve host animetsu.bz"); }
+  async search() { return this._request(); }
+}
+"#;
+        let err_prefs = std::env::temp_dir().join(format!("ws_ext_err_{}.json", uuid::Uuid::new_v4()));
+        let err = run_extension_call(
+            build_extension_http_client().expect("http"),
+            err_script.to_string(),
+            dummy_manifest(),
+            err_prefs.clone(),
+            r#"__ext.search("q", 1, [])"#.to_string(),
+        )
+        .await
+        .expect_err("should fail with clean error");
+        let _ = fs::remove_file(&err_prefs);
+        assert_eq!(err, "Could not resolve host animetsu.bz");
+        assert!(!err.contains("eval_script"));
+        assert!(!err.contains("at _request"));
     }
 }

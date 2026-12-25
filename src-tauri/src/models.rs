@@ -729,6 +729,16 @@ pub enum EmbeddedMpvCommand {
     SetSubtitleTrack { id: Option<i64> },
     SetSubtitleDelay { delay_secs: f64 },
     SetSubtitleScale { scale: f64 },
+    SetSubtitleStyle {
+        scale: f64,
+        pos: i64,
+        color: String,
+        back_color: String,
+        border_size: f64,
+        shadow_offset: i64,
+        bold: bool,
+        override_ass: bool,
+    },
     AddSubtitleFile { path: String },
 }
 
