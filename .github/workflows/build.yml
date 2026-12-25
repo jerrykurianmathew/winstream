@@ -347,6 +347,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           mkdir -p dist-android
@@ -362,17 +363,25 @@ jobs:
 
           ALIGNED_APK="dist-android/aligned.apk"
           OUT_APK="dist-android/WinStream-android-arm64.apk"
+          trap 'rm -f "$ALIGNED_APK" release.keystore ci-temp.keystore' EXIT
 
           "$BUILD_TOOLS/zipalign" -f -p 4 "$SRC_APK" "$ALIGNED_APK"
 
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > release.keystore
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > release.keystore
+            if [ ! -s release.keystore ]; then
+              echo "::error::Decoded ANDROID_KEYSTORE_BASE64 is empty."
+              exit 1
+            fi
             KS_FILE="release.keystore"
             KS_PASS="$KEYSTORE_PASSWORD"
             ALIAS="$KEY_ALIAS"
             K_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          elif [ "$IS_RELEASE_TAG" = "true" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets. Refusing to sign a tagged release with a temporary keystore because Android cannot update in-place across different signing keys."
+            exit 1
           else
-            echo "No release keystore secrets configured; generating temporary signing keystore."
+            echo "::warning::No release keystore secrets configured; generating temporary signing keystore. In-place updates will not work until GitHub Actions signing secrets are added."
             keytool -genkeypair -v \
               -keystore ci-temp.keystore \
               -storepass android \
@@ -397,7 +406,6 @@ jobs:
             "$ALIGNED_APK"
 
           "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
-          rm -f "$ALIGNED_APK" release.keystore ci-temp.keystore
           ls -lh "$OUT_APK"
 
       - name: Upload Android APK artifact

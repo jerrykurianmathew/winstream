@@ -149,28 +149,44 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $KeystoreDir = Join-Path $env:USERPROFILE ".winstream"
 New-Item -ItemType Directory -Force -Path $KeystoreDir | Out-Null
-$KeystorePath = Join-Path $KeystoreDir "winstream-local.keystore"
-
-if (-not (Test-Path $KeystorePath)) {
-    Write-Host "Creating persistent local signing keystore at $KeystorePath..." -ForegroundColor Yellow
-    & $KeyTool -genkeypair -v `
-        -keystore $KeystorePath `
-        -storepass "winstream" `
-        -keypass "winstream" `
-        -alias "winstream" `
-        -keyalg RSA `
-        -keysize 2048 `
-        -validity 10000 `
-        -dname "CN=WinStream Local, O=WinStream, C=US"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$ReleaseKeystore = if ($env:WINSTREAM_ANDROID_KEYSTORE) {
+    $env:WINSTREAM_ANDROID_KEYSTORE
+} else {
+    Join-Path $KeystoreDir "winstream-release.keystore"
 }
 
-Write-Host "Signing APK..." -ForegroundColor Green
+if ((Test-Path $ReleaseKeystore) -and $env:WINSTREAM_ANDROID_KEYSTORE_PASSWORD) {
+    $KeystorePath = $ReleaseKeystore
+    $StorePass = $env:WINSTREAM_ANDROID_KEYSTORE_PASSWORD
+    $KeyAlias = if ($env:WINSTREAM_ANDROID_KEY_ALIAS) { $env:WINSTREAM_ANDROID_KEY_ALIAS } else { "winstream" }
+    $KeyPass = if ($env:WINSTREAM_ANDROID_KEY_PASSWORD) { $env:WINSTREAM_ANDROID_KEY_PASSWORD } else { $StorePass }
+    Write-Host "Signing APK with release keystore ($KeystorePath, alias '$KeyAlias')..." -ForegroundColor Green
+} else {
+    $KeystorePath = Join-Path $KeystoreDir "winstream-local.keystore"
+    $StorePass = "winstream"
+    $KeyAlias = "winstream"
+    $KeyPass = "winstream"
+    if (-not (Test-Path $KeystorePath)) {
+        Write-Host "Creating persistent local signing keystore at $KeystorePath..." -ForegroundColor Yellow
+        & $KeyTool -genkeypair -v `
+            -keystore $KeystorePath `
+            -storepass $StorePass `
+            -keypass $KeyPass `
+            -alias $KeyAlias `
+            -keyalg RSA `
+            -keysize 2048 `
+            -validity 10000 `
+            -dname "CN=WinStream Local, O=WinStream, C=US"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    Write-Host "Signing APK with local keystore ($KeystorePath)..." -ForegroundColor Green
+}
+
 & $ApkSigner sign `
     --ks $KeystorePath `
-    --ks-pass "pass:winstream" `
-    --ks-key-alias "winstream" `
-    --key-pass "pass:winstream" `
+    --ks-pass "pass:$StorePass" `
+    --ks-key-alias $KeyAlias `
+    --key-pass "pass:$KeyPass" `
     --out $OutApk `
     $AlignedApk
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
