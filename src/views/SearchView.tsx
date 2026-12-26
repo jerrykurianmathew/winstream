@@ -118,6 +118,7 @@ export function SearchView() {
     includeUntaggedInLanguageFilter,
     settings,
     resetFilters,
+    setActiveView,
     searchInputRef,
   } = useAppStore();
 
@@ -919,6 +920,17 @@ export function SearchView() {
                       </span>
                     </div>
                   ))}
+                  {failedGlobalSources.some((src) => !src.key.startsWith("ext:")) && (
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setActiveView("plugins")}
+                        className="rounded-md border border-[#27272a] bg-[#18181b] px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-[#1f1f23] hover:text-indigo-200"
+                      >
+                        Open Plugins / Repos
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1000,8 +1012,17 @@ export function SearchView() {
           </div>
 
           {providerError && (
-            <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 text-[12px] text-red-300">
-              {providerError}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 text-[12px] text-red-300">
+              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                {providerError}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveView("plugins")}
+                className="shrink-0 rounded-lg border border-red-400/35 bg-red-500/15 px-3 py-1.5 text-[11px] font-medium text-red-100 hover:bg-red-500/25"
+              >
+                Open Plugins / Repos
+              </button>
             </div>
           )}
 

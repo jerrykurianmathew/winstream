@@ -145,6 +145,8 @@ pub struct ProviderBackupState {
     #[serde(default)]
     pub native_enabled: HashMap<String, bool>,
     #[serde(default)]
+    pub native_endpoints: HashMap<String, String>,
+    #[serde(default)]
     pub moviebox_non_secret: Option<MovieBoxPersistedSettings>,
     #[serde(default)]
     pub json_provider_enabled: HashMap<String, bool>,
@@ -158,17 +160,24 @@ pub struct ProviderRegistry {
     native_providers: Vec<NativeProviderEntry>,
     moviebox_provider: Arc<MovieBoxNativeProvider>,
     native_enabled: RwLock<HashMap<String, bool>>,
+    native_endpoints: RwLock<HashMap<String, String>>,
     moviebox_settings: RwLock<Option<MovieBoxPersistedSettings>>,
 }
 
-fn load_native_state_file(path: &Path) -> (HashMap<String, bool>, Option<MovieBoxPersistedSettings>) {
+fn load_native_state_file(
+    path: &Path,
+) -> (
+    HashMap<String, bool>,
+    Option<MovieBoxPersistedSettings>,
+    HashMap<String, String>,
+) {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return (HashMap::new(), None);
+        return (HashMap::new(), None, HashMap::new());
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return (HashMap::new(), None);
+        return (HashMap::new(), None, HashMap::new());
     };
-    // Support both new structured format `{ "enabled": {...}, "moviebox": {...} }`
+    // Support both new structured format `{ "enabled": {...}, "moviebox": {...}, "endpoints": {...} }`
     // and legacy flat `{ "provider-id": true }` map.
     if let Some(enabled_obj) = val.get("enabled").and_then(Value::as_object) {
         let enabled = enabled_obj
@@ -178,15 +187,24 @@ fn load_native_state_file(path: &Path) -> (HashMap<String, bool>, Option<MovieBo
         let mb = val
             .get("moviebox")
             .and_then(|m| serde_json::from_value::<MovieBoxPersistedSettings>(m.clone()).ok());
-        (enabled, mb)
+        let endpoints = val
+            .get("endpoints")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (enabled, mb, endpoints)
     } else if let Some(obj) = val.as_object() {
         let enabled = obj
             .iter()
             .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
             .collect();
-        (enabled, None)
+        (enabled, None, HashMap::new())
     } else {
-        (HashMap::new(), None)
+        (HashMap::new(), None, HashMap::new())
     }
 }
 
@@ -205,19 +223,46 @@ impl ProviderRegistry {
                 .map_err(|e| format!("Failed to write default providers.json: {e}"))?;
         }
 
-        let (persisted_states, mb_settings) = load_native_state_file(&native_states_path);
+        let (persisted_states, mb_settings, persisted_endpoints) =
+            load_native_state_file(&native_states_path);
         let stored_secret = secrets.get_secret(MOVIEBOX_SECRET_KEY).ok().flatten();
         let mb_cfg = MovieBoxConfig::resolve(mb_settings.as_ref(), stored_secret.as_deref());
         let moviebox_provider = Arc::new(MovieBoxNativeProvider::new(mb_cfg));
         let native_providers = builtin_native_providers(moviebox_provider.clone());
 
         let mut initial_enabled = HashMap::new();
+        let mut applied_endpoints = HashMap::new();
         for entry in &native_providers {
             let enabled = persisted_states
                 .get(entry.id)
                 .copied()
                 .unwrap_or(entry.default_enabled);
             initial_enabled.insert(entry.id.to_string(), enabled);
+            if entry.id != "moviebox" {
+                if let Some(raw_ep) = persisted_endpoints.get(entry.id) {
+                    let trimmed = raw_ep.trim();
+                    if !trimmed.is_empty() {
+                        match entry.provider.set_endpoint_override(Some(trimmed)) {
+                            Ok(()) => {
+                                let normalized = entry
+                                    .provider
+                                    .current_endpoint()
+                                    .unwrap_or_else(|| trimmed.to_string());
+                                applied_endpoints.insert(entry.id.to_string(), normalized);
+                            }
+                            Err(err) => {
+                                crate::diagnostics::log_warn(
+                                    "providers",
+                                    format!(
+                                        "Ignoring invalid persisted endpoint for '{}': {err}",
+                                        entry.id
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let registry = Self {
@@ -228,6 +273,7 @@ impl ProviderRegistry {
             native_providers,
             moviebox_provider,
             native_enabled: RwLock::new(initial_enabled),
+            native_endpoints: RwLock::new(applied_endpoints),
             moviebox_settings: RwLock::new(mb_settings),
         };
         registry.reload()?;
@@ -240,6 +286,11 @@ impl ProviderRegistry {
             .read()
             .map_err(|_| "Native provider state lock poisoned".to_string())?
             .clone();
+        let endpoints = self
+            .native_endpoints
+            .read()
+            .map_err(|_| "Native provider endpoints lock poisoned".to_string())?
+            .clone();
         let mb = self
             .moviebox_settings
             .read()
@@ -248,6 +299,7 @@ impl ProviderRegistry {
         let payload = serde_json::json!({
             "enabled": enabled,
             "moviebox": mb,
+            "endpoints": endpoints,
         });
         let pretty = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("Failed to serialize native_providers.json: {e}"))?;
@@ -340,6 +392,11 @@ impl ProviderRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let native_endpoints = self
+            .native_endpoints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let moviebox_non_secret = self
             .moviebox_settings
             .read()
@@ -353,9 +410,68 @@ impl ProviderRegistry {
             .collect();
         ProviderBackupState {
             native_enabled,
+            native_endpoints,
             moviebox_non_secret,
             json_provider_enabled,
         }
+    }
+
+    pub fn save_native_provider_endpoint(
+        &self,
+        provider_id: &str,
+        url: &str,
+    ) -> Result<Vec<NativeProviderStatus>, String> {
+        let clean = provider_id.trim();
+        if clean == "moviebox" {
+            return Err("Use the MovieBox configuration dialog to update MovieBox hosts.".to_string());
+        }
+        let Some(entry) = self.native_providers.iter().find(|e| e.id == clean) else {
+            return Err(format!("Unknown native provider '{clean}'."));
+        };
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Endpoint URL cannot be empty. Use Reset to Default to clear a custom URL."
+                    .to_string(),
+            );
+        }
+        entry.provider.set_endpoint_override(Some(trimmed))?;
+        let normalized = entry
+            .provider
+            .current_endpoint()
+            .unwrap_or_else(|| trimmed.to_string());
+        {
+            let mut guard = self
+                .native_endpoints
+                .write()
+                .map_err(|_| "Native provider endpoints lock poisoned".to_string())?;
+            guard.insert(entry.id.to_string(), normalized);
+        }
+        self.persist_native_state()?;
+        Ok(self.list_native_status())
+    }
+
+    pub fn clear_native_provider_endpoint(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<NativeProviderStatus>, String> {
+        let clean = provider_id.trim();
+        if clean == "moviebox" {
+            return Err("Use the MovieBox configuration dialog to clear MovieBox settings.".to_string());
+        }
+        let Some(entry) = self.native_providers.iter().find(|e| e.id == clean) else {
+            return Err(format!("Unknown native provider '{clean}'."));
+        };
+        entry.provider.set_endpoint_override(None)?;
+        {
+            let mut guard = self
+                .native_endpoints
+                .write()
+                .map_err(|_| "Native provider endpoints lock poisoned".to_string())?;
+            guard.remove(entry.id);
+        }
+        self.persist_native_state()?;
+        Ok(self.list_native_status())
     }
 
     pub fn import_backup_state(&self, backup: &ProviderBackupState) -> Result<usize, String> {
@@ -372,6 +488,33 @@ impl ProviderRegistry {
                     guard.insert(entry.id.to_string(), enabled);
                     native_changed = true;
                     restored += 1;
+                }
+            }
+        }
+
+        if !backup.native_endpoints.is_empty() {
+            let mut ep_guard = self
+                .native_endpoints
+                .write()
+                .map_err(|_| "Native provider endpoints lock poisoned".to_string())?;
+            for entry in &self.native_providers {
+                if entry.id == "moviebox" {
+                    continue;
+                }
+                if let Some(raw_ep) = backup.native_endpoints.get(entry.id) {
+                    let trimmed = raw_ep.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if entry.provider.set_endpoint_override(Some(trimmed)).is_ok() {
+                        let normalized = entry
+                            .provider
+                            .current_endpoint()
+                            .unwrap_or_else(|| trimmed.to_string());
+                        ep_guard.insert(entry.id.to_string(), normalized);
+                        native_changed = true;
+                        restored += 1;
+                    }
                 }
             }
         }
@@ -462,6 +605,8 @@ impl ProviderRegistry {
                     config_source: entry.provider.config_source().to_string(),
                     requires_restart_for_env: true,
                     supports_ui_config: entry.provider.supports_ui_config(),
+                    endpoint_url: entry.provider.current_endpoint(),
+                    default_endpoint_url: entry.provider.default_endpoint(),
                     has_home,
                     has_movies,
                     has_series,
@@ -1012,6 +1157,84 @@ mod registry_tests {
             Some("cafebabe"),
             "backup restore must not overwrite existing secrets"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn native_provider_endpoint_save_reload_backup_and_clear() {
+        let dir = std::env::temp_dir().join(format!("ws_native_ep_{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
+
+        assert!(reg
+            .save_native_provider_endpoint("moviebox", "https://api.example.com")
+            .is_err());
+        assert!(reg
+            .save_native_provider_endpoint("unknown", "https://api.example.com")
+            .is_err());
+        assert!(reg
+            .save_native_provider_endpoint("fourkhdhub", "http://mirror.example.com/")
+            .is_err());
+        assert!(reg
+            .save_native_provider_endpoint("fourkhdhub", "https://127.0.0.1/")
+            .is_err());
+        assert!(reg.save_native_provider_endpoint("fourkhdhub", "   ").is_err());
+
+        let updated = reg
+            .save_native_provider_endpoint("fourkhdhub", "https://mirror.example.org")
+            .expect("save valid 4khdhub mirror");
+        let fkh = updated.iter().find(|s| s.id == "fourkhdhub").unwrap();
+        assert_eq!(fkh.config_source, "ui");
+        assert_eq!(
+            fkh.endpoint_url.as_deref(),
+            Some("https://mirror.example.org/")
+        );
+        assert!(fkh.supports_ui_config);
+
+        // Reloading from disk restores the custom endpoint override.
+        let reloaded = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("reload");
+        let fkh_reloaded = reloaded
+            .list_native_status()
+            .into_iter()
+            .find(|s| s.id == "fourkhdhub")
+            .unwrap();
+        assert_eq!(fkh_reloaded.config_source, "ui");
+        assert_eq!(
+            fkh_reloaded.endpoint_url.as_deref(),
+            Some("https://mirror.example.org/")
+        );
+
+        // Backup exports valid endpoint and rejects tampered unsafe URL on import.
+        let mut exported = reloaded.export_backup_state();
+        assert_eq!(
+            exported.native_endpoints.get("fourkhdhub").map(String::as_str),
+            Some("https://mirror.example.org/")
+        );
+        exported
+            .native_endpoints
+            .insert("dramachi".to_string(), "http://127.0.0.1:8080/".to_string());
+
+        let dir2 = std::env::temp_dir().join(format!("ws_native_ep_bkp_{}", uuid::Uuid::new_v4()));
+        let reg2 = ProviderRegistry::load_or_init(&dir2, secrets).expect("init registry 2");
+        reg2.import_backup_state(&exported).expect("import backup");
+        let statuses2 = reg2.list_native_status();
+        let fkh2 = statuses2.iter().find(|s| s.id == "fourkhdhub").unwrap();
+        let dram2 = statuses2.iter().find(|s| s.id == "dramachi").unwrap();
+        assert_eq!(
+            fkh2.endpoint_url.as_deref(),
+            Some("https://mirror.example.org/")
+        );
+        assert_eq!(dram2.config_source, "default");
+
+        // Clearing restores default endpoint.
+        let cleared = reloaded
+            .clear_native_provider_endpoint("fourkhdhub")
+            .expect("clear 4khdhub endpoint");
+        let fkh_cleared = cleared.iter().find(|s| s.id == "fourkhdhub").unwrap();
+        assert_eq!(fkh_cleared.config_source, "default");
+        assert_eq!(fkh_cleared.endpoint_url, fkh_cleared.default_endpoint_url);
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);

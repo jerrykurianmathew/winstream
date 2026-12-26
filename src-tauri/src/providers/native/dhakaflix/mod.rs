@@ -25,99 +25,137 @@ const DEFAULT_SERVERS: &[(&str, &str)] = &[
 ];
 const DEAD_TTL: Duration = Duration::from_secs(60);
 
-pub struct DhakaFlixProvider {
+struct DhakaFlixEndpointState {
     client: reqwest::Client,
     servers: Vec<(String, String, UrlOrigin)>,
+    source: &'static str,
+}
+
+pub struct DhakaFlixProvider {
+    endpoint: RwLock<DhakaFlixEndpointState>,
     allow_loopback_for_test: bool,
     recent_fails: Arc<RwLock<HashMap<String, Instant>>>,
 }
 
+fn env_dhakaflix_servers() -> Option<Vec<(String, String)>> {
+    std::env::var("WINSTREAM_DHAKAFLIX_URL")
+        .ok()
+        .and_then(|raw| parse_custom_server_specs(&raw).ok())
+}
+
+fn default_server_pairs() -> Vec<(String, String)> {
+    DEFAULT_SERVERS
+        .iter()
+        .map(|(b, p)| ((*b).to_string(), (*p).to_string()))
+        .collect()
+}
+
+fn build_endpoint_state(
+    servers: Vec<(String, String)>,
+    allow_loopback_for_test: bool,
+    source: &'static str,
+) -> Result<DhakaFlixEndpointState, String> {
+    let mut validated = Vec::new();
+    let mut origins = Vec::new();
+    for (base, share) in servers {
+        let clean_base = base.trim().trim_end_matches('/').to_string();
+        if !is_allowed_bdix_url(&clean_base, allow_loopback_for_test) {
+            return Err(format!(
+                "Unsafe or invalid DhakaFlix server URL '{clean_base}'. Loopback, link-local/metadata, and credentialed URLs are blocked."
+            ));
+        }
+        let parsed = Url::parse(&clean_base)
+            .map_err(|e| format!("Invalid DhakaFlix URL '{clean_base}': {e}"))?;
+        let origin = extract_url_origin(&parsed)
+            .ok_or_else(|| format!("Invalid DhakaFlix origin '{clean_base}'"))?;
+        let clean_share = if share.trim_matches('/').is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}/", share.trim_matches('/'))
+        };
+        origins.push(origin.clone());
+        validated.push((clean_base, clean_share, origin));
+    }
+    if validated.is_empty() {
+        return Err("DhakaFlix requires at least one configured server.".to_string());
+    }
+    let client = build_origin_locked_http_client(
+        5,
+        2,
+        Some(DEFAULT_BROWSER_UA),
+        origins,
+        allow_loopback_for_test,
+    );
+    Ok(DhakaFlixEndpointState {
+        client,
+        servers: validated,
+        source,
+    })
+}
+
 impl DhakaFlixProvider {
     pub fn from_env() -> Self {
-        let custom = std::env::var("WINSTREAM_DHAKAFLIX_URL")
-            .ok()
-            .and_then(|raw| parse_custom_server_spec(&raw));
-        let servers = match custom {
-            Some(pair) => vec![pair],
-            None => DEFAULT_SERVERS
-                .iter()
-                .map(|(b, p)| ((*b).to_string(), (*p).to_string()))
-                .collect(),
+        let state = match env_dhakaflix_servers() {
+            Some(servers) => build_endpoint_state(servers, false, "env").unwrap_or_else(|_| {
+                build_endpoint_state(default_server_pairs(), false, "default")
+                    .expect("valid default BDIX servers")
+            }),
+            None => build_endpoint_state(default_server_pairs(), false, "default")
+                .expect("valid default BDIX servers"),
         };
-        Self::with_servers(servers).unwrap_or_else(|_| {
-            Self::with_servers(
-                DEFAULT_SERVERS
-                    .iter()
-                    .map(|(b, p)| ((*b).to_string(), (*p).to_string()))
-                    .collect(),
-            )
-            .expect("valid default BDIX servers")
-        })
+        Self {
+            endpoint: RwLock::new(state),
+            allow_loopback_for_test: false,
+            recent_fails: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
+    #[cfg(test)]
     pub fn with_servers(servers: Vec<(String, String)>) -> Result<Self, String> {
         Self::with_servers_inner(servers, false)
     }
 
+    #[cfg(test)]
     fn with_servers_inner(
         servers: Vec<(String, String)>,
         allow_loopback_for_test: bool,
     ) -> Result<Self, String> {
-        let mut validated = Vec::new();
-        let mut origins = Vec::new();
-        for (base, share) in servers {
-            let clean_base = base.trim().trim_end_matches('/').to_string();
-            if !is_allowed_bdix_url(&clean_base, allow_loopback_for_test) {
-                return Err(format!(
-                    "Unsafe or invalid DhakaFlix server URL '{clean_base}'. Loopback, link-local/metadata, and credentialed URLs are blocked."
-                ));
-            }
-            let parsed = Url::parse(&clean_base)
-                .map_err(|e| format!("Invalid DhakaFlix URL '{clean_base}': {e}"))?;
-            let origin = extract_url_origin(&parsed)
-                .ok_or_else(|| format!("Invalid DhakaFlix origin '{clean_base}'"))?;
-            let clean_share = if share.trim_matches('/').is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}/", share.trim_matches('/'))
-            };
-            origins.push(origin.clone());
-            validated.push((clean_base, clean_share, origin));
-        }
-        if validated.is_empty() {
-            return Err("DhakaFlix requires at least one configured server.".to_string());
-        }
-        let client = build_origin_locked_http_client(
-            5,
-            2,
-            Some(DEFAULT_BROWSER_UA),
-            origins,
-            allow_loopback_for_test,
-        );
+        let state = build_endpoint_state(servers, allow_loopback_for_test, "default")?;
         Ok(Self {
-            client,
-            servers: validated,
+            endpoint: RwLock::new(state),
             allow_loopback_for_test,
             recent_fails: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
-    fn healthy_servers(&self) -> Vec<(String, String)> {
+    fn snapshot_endpoint(&self) -> (reqwest::Client, Vec<(String, String, UrlOrigin)>, &'static str) {
+        let guard = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+        (guard.client.clone(), guard.servers.clone(), guard.source)
+    }
+
+    fn healthy_servers(
+        &self,
+        servers: &[(String, String, UrlOrigin)],
+    ) -> Vec<(String, String)> {
         let guard = self.recent_fails.read().unwrap_or_else(|e| e.into_inner());
-        self.servers
+        servers
             .iter()
             .filter(|(base, _, _)| guard.get(base).is_none_or(|at| at.elapsed() >= DEAD_TTL))
             .map(|(b, p, _)| (b.clone(), p.clone()))
             .collect()
     }
 
-    fn match_configured_server(&self, raw_base: &str) -> Option<&(String, String, UrlOrigin)> {
+    fn match_configured_server(
+        &self,
+        servers: &[(String, String, UrlOrigin)],
+        raw_base: &str,
+    ) -> Option<(String, String, UrlOrigin)> {
         if !is_allowed_bdix_url(raw_base, self.allow_loopback_for_test) {
             return None;
         }
         let parsed = Url::parse(raw_base).ok()?;
         let origin = extract_url_origin(&parsed)?;
-        self.servers.iter().find(|(_, _, o)| o == &origin)
+        servers.iter().find(|(_, _, o)| o == &origin).cloned()
     }
 }
 
@@ -134,6 +172,23 @@ fn parse_custom_server_spec(raw: &str) -> Option<(String, String)> {
         format!("/{}/", url.path().trim_matches('/'))
     };
     Some((base, path))
+}
+
+fn parse_custom_server_specs(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut parsed = Vec::new();
+    for entry in raw.split([',', '\n', '\r']) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pair = parse_custom_server_spec(trimmed)
+            .ok_or_else(|| format!("Invalid DhakaFlix server URL '{trimmed}'."))?;
+        parsed.push(pair);
+    }
+    if parsed.is_empty() {
+        return Err("DhakaFlix requires at least one configured server URL.".to_string());
+    }
+    Ok(parsed)
 }
 
 fn parse_dhakaflix_id(id: &str) -> Option<(&str, &str)> {
@@ -212,14 +267,15 @@ impl MediaProvider for DhakaFlixProvider {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let servers = self.healthy_servers();
+        let (base_client, configured_servers, _) = self.snapshot_endpoint();
+        let servers = self.healthy_servers(&configured_servers);
         if servers.is_empty() {
             return Err("DhakaFlix servers temporarily unreachable (requires BDIX network).".to_string());
         }
 
         let mut join = JoinSet::new();
         for (base_url, href) in servers {
-            let client = self.client.clone();
+            let client = base_client.clone();
             let fails = self.recent_fails.clone();
             let q = trimmed.to_string();
             let allow_loopback = self.allow_loopback_for_test;
@@ -326,7 +382,11 @@ impl MediaProvider for DhakaFlixProvider {
     async fn get_details(&self, media_id: &str) -> Result<ProviderMediaDetails, String> {
         let (raw_base, path) =
             parse_dhakaflix_id(media_id).ok_or_else(|| "Invalid DhakaFlix item id.".to_string())?;
-        if self.match_configured_server(raw_base).is_none() {
+        let (_, configured_servers, _) = self.snapshot_endpoint();
+        if self
+            .match_configured_server(&configured_servers, raw_base)
+            .is_none()
+        {
             return Err("DhakaFlix item id does not match a configured BDIX server.".to_string());
         }
         let title = path
@@ -354,8 +414,10 @@ impl MediaProvider for DhakaFlixProvider {
         let Some((raw_base, path)) = parse_dhakaflix_id(media_id) else {
             return Err("Invalid DhakaFlix item id.".to_string());
         };
+        let (client, configured_servers, _) = self.snapshot_endpoint();
         // Reject any media_id whose origin is not in the configured BDIX server allowlist.
-        let Some((base_url, share_prefix, expected_origin)) = self.match_configured_server(raw_base)
+        let Some((base_url, share_prefix, expected_origin)) =
+            self.match_configured_server(&configured_servers, raw_base)
         else {
             return Err("Blocked DhakaFlix item id: host is not in configured BDIX servers.".to_string());
         };
@@ -371,8 +433,7 @@ impl MediaProvider for DhakaFlixProvider {
             "action": "get",
             "items": { "href": path, "what": 1 }
         });
-        let resp = self
-            .client
+        let resp = client
             .post(&api_url)
             .json(&body)
             .send()
@@ -414,9 +475,9 @@ impl MediaProvider for DhakaFlixProvider {
                 }
             }
             let Some(stream_url) = join_under_share(
-                base_url,
-                expected_origin,
-                share_prefix,
+                &base_url,
+                &expected_origin,
+                &share_prefix,
                 href,
                 self.allow_loopback_for_test,
             ) else {
@@ -463,17 +524,69 @@ impl NativeProviderExt for DhakaFlixProvider {
     }
 
     fn config_source(&self) -> &'static str {
-        if std::env::var("WINSTREAM_DHAKAFLIX_URL").is_ok() {
-            "env"
-        } else {
-            "default"
+        self.snapshot_endpoint().2
+    }
+
+    fn supports_ui_config(&self) -> bool {
+        true
+    }
+
+    fn current_endpoint(&self) -> Option<String> {
+        let (_, servers, _) = self.snapshot_endpoint();
+        Some(
+            servers
+                .iter()
+                .map(|(b, p, _)| format!("{b}{p}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+
+    fn default_endpoint(&self) -> Option<String> {
+        Some(
+            DEFAULT_SERVERS
+                .iter()
+                .map(|(b, p)| format!("{b}{p}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+
+    fn set_endpoint_override(&self, url: Option<&str>) -> Result<(), String> {
+        let next = match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let pairs = parse_custom_server_specs(raw)?;
+                build_endpoint_state(pairs, self.allow_loopback_for_test, "ui")?
+            }
+            None => match env_dhakaflix_servers()
+                .and_then(|s| build_endpoint_state(s, self.allow_loopback_for_test, "env").ok())
+            {
+                Some(state) => state,
+                None => build_endpoint_state(
+                    default_server_pairs(),
+                    self.allow_loopback_for_test,
+                    "default",
+                )?,
+            },
+        };
+        {
+            let mut guard = self
+                .endpoint
+                .write()
+                .map_err(|_| "DhakaFlix endpoint lock poisoned".to_string())?;
+            *guard = next;
         }
+        if let Ok(mut fails) = self.recent_fails.write() {
+            fails.clear();
+        }
+        Ok(())
     }
 
     fn bdix_allowlist(&self) -> Vec<(UrlOrigin, Option<String>)> {
-        self.servers
-            .iter()
-            .map(|(_, share, origin)| (origin.clone(), Some(share.clone())))
+        let (_, servers, _) = self.snapshot_endpoint();
+        servers
+            .into_iter()
+            .map(|(_, share, origin)| (origin, Some(share)))
             .collect()
     }
 }
@@ -582,5 +695,31 @@ mod tests {
         assert!(streams[0].quality.contains("2160p"));
         assert!(streams[0].quality.contains("HEVC"));
         assert!(streams[0].quality.contains("Dual Audio"));
+    }
+
+    #[test]
+    fn dhakaflix_live_endpoint_override_updates_allowlist_and_rejects_bad_specs() {
+        let provider = DhakaFlixProvider::with_servers(default_server_pairs()).unwrap();
+        assert!(provider.set_endpoint_override(Some("http://127.0.0.1:9200/")).is_err());
+        assert!(provider.set_endpoint_override(Some("http://169.254.169.254/")).is_err());
+        assert!(provider.set_endpoint_override(Some("not-a-url")).is_err());
+        provider
+            .set_endpoint_override(Some("http://172.16.50.20/SHARE-A/\nhttp://172.16.50.21/SHARE-B"))
+            .expect("valid BDIX multi-server override");
+        assert_eq!(provider.config_source(), "ui");
+        assert_eq!(
+            provider.current_endpoint().as_deref(),
+            Some("http://172.16.50.20/SHARE-A/, http://172.16.50.21/SHARE-B/")
+        );
+        let allowlist = provider.bdix_allowlist();
+        assert_eq!(allowlist.len(), 2);
+        assert_eq!(allowlist[0].0 .1, "172.16.50.20");
+        assert_eq!(allowlist[0].1.as_deref(), Some("/SHARE-A/"));
+        assert_eq!(allowlist[1].0 .1, "172.16.50.21");
+        assert_eq!(allowlist[1].1.as_deref(), Some("/SHARE-B/"));
+
+        provider.set_endpoint_override(None).expect("reset");
+        assert_eq!(provider.config_source(), "default");
+        assert_eq!(provider.bdix_allowlist().len(), DEFAULT_SERVERS.len());
     }
 }

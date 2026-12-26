@@ -15,10 +15,11 @@ use models::*;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use url::Url;
 
 const DEFAULT_BASE_URL: &str = "https://api.nodeobjects.com/";
 const IMAGE_CDN_BASE: &str = "https://static.nodeobjects.com/thumbnail/";
@@ -27,36 +28,90 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 type TitleCache = Arc<Mutex<Option<(String, Instant, DramachiTitleDetailsResponse)>>>;
 type EpListCache = Arc<Mutex<HashMap<(String, String), (Instant, Vec<DramachiEpisodeItem>)>>>;
 
+struct DramachiEndpointState {
+    base_url: String,
+    source: &'static str,
+}
+
 pub struct DramachiProvider {
     client: Client,
-    base_url: String,
+    endpoint: RwLock<DramachiEndpointState>,
     title_cache: TitleCache,
     eplist_cache: EpListCache,
     allow_private: bool,
 }
 
+fn env_dramachi_url() -> Option<String> {
+    std::env::var("WINSTREAM_DRAMACHI_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_dramachi_base_url(raw: &str, allow_private: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !is_public_https_or_http_url(trimmed, !allow_private, allow_private) {
+        return Err(format!("Unsafe or invalid Dramachi base URL '{trimmed}'."));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("Invalid Dramachi base URL '{trimmed}': {e}"))?;
+    Ok(parsed.to_string())
+}
+
+fn enrich_dramachi_dns_error(err: String) -> String {
+    if err.starts_with("DNS resolution failed") {
+        format!("{err} — domain may be offline or rotated. Update the Dramachi URL or disable it in Plugins / Repos.")
+    } else {
+        err
+    }
+}
+
 impl DramachiProvider {
     pub fn from_env() -> Self {
-        let base = std::env::var("WINSTREAM_DRAMACHI_URL")
-            .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-        Self::with_base_url(base, false).unwrap_or_else(|_| {
-            Self::with_base_url(DEFAULT_BASE_URL, false).expect("valid default URL")
-        })
+        let (base_url, source) = match env_dramachi_url() {
+            Some(env_url) => match normalize_dramachi_base_url(&env_url, false) {
+                Ok(clean) => (clean, "env"),
+                Err(_) => (DEFAULT_BASE_URL.to_string(), "default"),
+            },
+            None => (DEFAULT_BASE_URL.to_string(), "default"),
+        };
+        Self {
+            client: build_native_http_client(15, 5, None, false, false),
+            endpoint: RwLock::new(DramachiEndpointState { base_url, source }),
+            title_cache: Arc::new(Mutex::new(None)),
+            eplist_cache: Arc::new(Mutex::new(HashMap::new())),
+            allow_private: false,
+        }
     }
 
+    #[cfg(test)]
     pub fn with_base_url(base_url: impl Into<String>, allow_private: bool) -> Result<Self, String> {
         let raw = base_url.into();
-        let trimmed = raw.trim().to_string();
-        if !is_public_https_or_http_url(&trimmed, !allow_private, allow_private) {
-            return Err(format!("Unsafe or invalid Dramachi base URL '{trimmed}'."));
-        }
+        let clean = normalize_dramachi_base_url(&raw, allow_private)?;
         Ok(Self {
             client: build_native_http_client(15, 5, None, allow_private, allow_private),
-            base_url: trimmed,
+            endpoint: RwLock::new(DramachiEndpointState {
+                base_url: clean,
+                source: "default",
+            }),
             title_cache: Arc::new(Mutex::new(None)),
             eplist_cache: Arc::new(Mutex::new(HashMap::new())),
             allow_private,
         })
+    }
+
+    fn current_endpoint_state(&self) -> (String, &'static str) {
+        let guard = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+        (guard.base_url.clone(), guard.source)
+    }
+
+    fn clear_caches(&self) {
+        if let Ok(mut guard) = self.title_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.eplist_cache.lock() {
+            guard.clear();
+        }
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, String> {
@@ -64,7 +119,9 @@ impl DramachiProvider {
             return Err("Blocked unsafe Dramachi request URL.".to_string());
         }
         if !self.allow_private {
-            verify_public_dns_host(url).await?;
+            verify_public_dns_host(url)
+                .await
+                .map_err(enrich_dramachi_dns_error)?;
         }
         let resp = self
             .client
@@ -89,9 +146,9 @@ impl DramachiProvider {
                 }
             }
         }
+        let (base_url, _) = self.current_endpoint_state();
         let url = format!(
-            "{}?interface=title_v2&id={}",
-            self.base_url,
+            "{base_url}?interface=title_v2&id={}",
             encode_query_value(title_id)
         );
         let data: DramachiTitleDetailsResponse = self.get_json(&url).await?;
@@ -114,9 +171,9 @@ impl DramachiProvider {
                 }
             }
         }
+        let (base_url, _) = self.current_endpoint_state();
         let url = format!(
-            "{}?interface=eplist&season={}&id={}",
-            self.base_url,
+            "{base_url}?interface=eplist&season={}&id={}",
             encode_query_value(rip),
             encode_query_value(title_id)
         );
@@ -134,9 +191,9 @@ impl DramachiProvider {
     }
 
     async fn fetch_file_stream(&self, fid: &str, disk: &str) -> Result<String, String> {
+        let (base_url, _) = self.current_endpoint_state();
         let url = format!(
-            "{}?interface=getFile&fid={}&findex={}",
-            self.base_url,
+            "{base_url}?interface=getFile&fid={}&findex={}",
             encode_query_value(fid),
             encode_query_value(disk)
         );
@@ -243,9 +300,9 @@ impl MediaProvider for DramachiProvider {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let (base_url, _) = self.current_endpoint_state();
         let url = format!(
-            "{}?interface=search&q={}&filter=all&page=1",
-            self.base_url,
+            "{base_url}?interface=search&q={}&filter=all&page=1",
             encode_query_value(trimmed)
         );
         let resp: DramachiSearchResponse = self.get_json(&url).await?;
@@ -345,7 +402,7 @@ impl MediaProvider for DramachiProvider {
                     };
                     let season_num = extract_leading_season_number(season_key).unwrap_or(1);
                     let this_client = self.client.clone();
-                    let this_base = self.base_url.clone();
+                    let (this_base, _) = self.current_endpoint_state();
                     let tid = title_id.to_string();
                     let permit_sem = sem.clone();
                     let allow_private = self.allow_private;
@@ -524,7 +581,12 @@ impl MediaProvider for DramachiProvider {
 
 impl NativeProviderExt for DramachiProvider {
     fn runtime_note(&self) -> Option<String> {
-        Some("Public JSON API with dub variants.".to_string())
+        let (base_url, _) = self.current_endpoint_state();
+        let host = Url::parse(&base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_else(|| "api.nodeobjects.com".to_string());
+        Some(format!("Public JSON API with dub variants (Host: {host})."))
     }
 
     fn env_vars(&self) -> &'static [&'static str] {
@@ -532,11 +594,49 @@ impl NativeProviderExt for DramachiProvider {
     }
 
     fn config_source(&self) -> &'static str {
-        if std::env::var("WINSTREAM_DRAMACHI_URL").is_ok() {
-            "env"
-        } else {
-            "default"
+        self.current_endpoint_state().1
+    }
+
+    fn supports_ui_config(&self) -> bool {
+        true
+    }
+
+    fn current_endpoint(&self) -> Option<String> {
+        Some(self.current_endpoint_state().0)
+    }
+
+    fn default_endpoint(&self) -> Option<String> {
+        Some(DEFAULT_BASE_URL.to_string())
+    }
+
+    fn set_endpoint_override(&self, url: Option<&str>) -> Result<(), String> {
+        let next = match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => DramachiEndpointState {
+                base_url: normalize_dramachi_base_url(raw, self.allow_private)?,
+                source: "ui",
+            },
+            None => match env_dramachi_url()
+                .and_then(|e| normalize_dramachi_base_url(&e, self.allow_private).ok())
+            {
+                Some(clean) => DramachiEndpointState {
+                    base_url: clean,
+                    source: "env",
+                },
+                None => DramachiEndpointState {
+                    base_url: DEFAULT_BASE_URL.to_string(),
+                    source: "default",
+                },
+            },
+        };
+        {
+            let mut guard = self
+                .endpoint
+                .write()
+                .map_err(|_| "Dramachi endpoint lock poisoned".to_string())?;
+            *guard = next;
         }
+        self.clear_caches();
+        Ok(())
     }
 }
 
@@ -621,5 +721,23 @@ mod tests {
 
         // Malicious hostInfo.host must be rejected
         assert!(provider.get_streams("d1::s2_orig", Some("2:1")).await.is_err());
+    }
+
+    #[test]
+    fn dramachi_live_endpoint_override_validates_and_resets() {
+        let provider = DramachiProvider::with_base_url(DEFAULT_BASE_URL, false).unwrap();
+        assert!(provider.set_endpoint_override(Some("http://api.example.com/")).is_err());
+        assert!(provider.set_endpoint_override(Some("https://127.0.0.1/")).is_err());
+        provider
+            .set_endpoint_override(Some("https://dramachi.example.org"))
+            .expect("valid https override");
+        assert_eq!(provider.config_source(), "ui");
+        assert_eq!(
+            provider.current_endpoint().as_deref(),
+            Some("https://dramachi.example.org/")
+        );
+        provider.set_endpoint_override(None).expect("reset");
+        assert_eq!(provider.config_source(), "default");
+        assert_eq!(provider.current_endpoint().as_deref(), Some(DEFAULT_BASE_URL));
     }
 }

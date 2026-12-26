@@ -39,6 +39,18 @@ pub trait NativeProviderExt: MediaProvider {
     fn bdix_allowlist(&self) -> Vec<(UrlOrigin, Option<String>)> {
         Vec::new()
     }
+
+    fn current_endpoint(&self) -> Option<String> {
+        None
+    }
+
+    fn default_endpoint(&self) -> Option<String> {
+        None
+    }
+
+    fn set_endpoint_override(&self, _url: Option<&str>) -> Result<(), String> {
+        Err("This provider does not support endpoint URL configuration.".to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -70,6 +82,10 @@ pub struct NativeProviderStatus {
     pub requires_restart_for_env: bool,
     #[serde(default)]
     pub supports_ui_config: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_endpoint_url: Option<String>,
     #[serde(default)]
     pub has_home: bool,
     #[serde(default)]

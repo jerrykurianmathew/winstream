@@ -167,6 +167,8 @@ pub fn run() {
             commands::toggle_json_provider,
             commands::list_native_providers,
             commands::toggle_native_provider,
+            commands::save_native_provider_endpoint,
+            commands::clear_native_provider_endpoint,
             commands::get_moviebox_config,
             commands::save_moviebox_config,
             commands::clear_moviebox_config,

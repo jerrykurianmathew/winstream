@@ -23,6 +23,7 @@ import {
 } from "../lib/providerHelpers";
 import {
   clearMovieBoxConfig,
+  clearNativeProviderEndpoint,
   getMovieBoxConfig,
   getProvidersConfigJson,
   getProvidersConfigPath,
@@ -31,6 +32,7 @@ import {
   notifyProvidersUpdated,
   reloadProviders,
   saveMovieBoxConfig,
+  saveNativeProviderEndpoint,
   saveProvidersConfig,
   toggleJsonProvider,
   toggleNativeProvider,
@@ -75,6 +77,13 @@ export function PluginsView() {
   const [mbAdvancedOpen, setMbAdvancedOpen] = useState(false);
   const [mbSaving, setMbSaving] = useState(false);
   const [mbClearing, setMbClearing] = useState(false);
+  const [endpointModalProvider, setEndpointModalProvider] = useState<NativeProviderStatus | null>(
+    null
+  );
+  const [endpointUrlInput, setEndpointUrlInput] = useState("");
+  const [endpointError, setEndpointError] = useState<string | null>(null);
+  const [endpointSaving, setEndpointSaving] = useState(false);
+  const [endpointClearing, setEndpointClearing] = useState(false);
 
   const handleTestProvider = async (providerId: string) => {
     setTestingProviderId(providerId);
@@ -171,6 +180,60 @@ export function PluginsView() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mbModalOpen]);
+
+  useEffect(() => {
+    if (!endpointModalProvider) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setEndpointModalProvider(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [endpointModalProvider]);
+
+  const handleOpenEndpointConfig = (provider: NativeProviderStatus) => {
+    setEndpointError(null);
+    setEndpointModalProvider(provider);
+    setEndpointUrlInput(provider.endpointUrl ?? provider.defaultEndpointUrl ?? "");
+  };
+
+  const handleSaveEndpointConfig = async () => {
+    if (!endpointModalProvider) return;
+    setEndpointSaving(true);
+    setEndpointError(null);
+    try {
+      const updated = await saveNativeProviderEndpoint(
+        endpointModalProvider.id,
+        endpointUrlInput.trim()
+      );
+      setBuiltinProviders(updated);
+      notifyProvidersUpdated();
+      setEndpointModalProvider(null);
+      pushToast("success", `Saved ${endpointModalProvider.name} endpoint (applied immediately)`);
+    } catch (err: unknown) {
+      setEndpointError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEndpointSaving(false);
+    }
+  };
+
+  const handleClearEndpointConfig = async () => {
+    if (!endpointModalProvider) return;
+    setEndpointClearing(true);
+    setEndpointError(null);
+    try {
+      const updated = await clearNativeProviderEndpoint(endpointModalProvider.id);
+      setBuiltinProviders(updated);
+      notifyProvidersUpdated();
+      setEndpointModalProvider(null);
+      pushToast("success", `Reset ${endpointModalProvider.name} to default endpoint`);
+    } catch (err: unknown) {
+      setEndpointError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEndpointClearing(false);
+    }
+  };
 
   const handleOpenMovieBoxConfig = async () => {
     setMbError(null);
@@ -434,7 +497,13 @@ export function PluginsView() {
                     {p.supportsUiConfig && (
                       <button
                         type="button"
-                        onClick={() => void handleOpenMovieBoxConfig()}
+                        onClick={() => {
+                          if (p.id === "moviebox") {
+                            void handleOpenMovieBoxConfig();
+                          } else {
+                            handleOpenEndpointConfig(p);
+                          }
+                        }}
                         className="inline-flex h-7 items-center gap-1 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
                       >
                         <Settings2 className="h-3 w-3 text-indigo-400" />
@@ -913,6 +982,119 @@ export function PluginsView() {
                     className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
                   >
                     {mbSaving ? "Saving..." : "Save"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {endpointModalProvider && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Configure ${endpointModalProvider.name}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#09090b]/80 p-4"
+          onClick={() => setEndpointModalProvider(null)}
+        >
+          <div
+            className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#27272a] px-5 py-3.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="truncate text-[15px] font-semibold text-[#fafafa]">
+                  Configure {endpointModalProvider.name}
+                </h2>
+                {endpointModalProvider.configSource && (
+                  <span className="shrink-0 rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[10px] text-[#a1a1aa]">
+                    {endpointModalProvider.configSource}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setEndpointModalProvider(null)}
+                aria-label="Close endpoint configuration"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto p-5">
+              <p className="text-[12px] leading-relaxed text-[#a1a1aa]">
+                Changes save locally and apply immediately on both Desktop and Android without
+                restarting.{" "}
+                {endpointModalProvider.id === "bdix-dhakaflix" ||
+                endpointModalProvider.id === "bdix-circleftp"
+                  ? "Enter BDIX ISP server URL(s); loopback, link-local, and credentialed URLs are blocked."
+                  : "Enter a public HTTPS base URL; HTTP, loopback, private LAN, and credentialed URLs are blocked."}
+              </p>
+
+              <label className="block space-y-1.5">
+                <span className="text-[12px] font-medium text-[#fafafa]">
+                  {endpointModalProvider.id === "bdix-dhakaflix"
+                    ? "Server URL(s) (comma or newline separated)"
+                    : "Base URL"}
+                </span>
+                {endpointModalProvider.id === "bdix-dhakaflix" ? (
+                  <textarea
+                    value={endpointUrlInput}
+                    onChange={(e) => setEndpointUrlInput(e.target.value)}
+                    rows={3}
+                    spellCheck={false}
+                    placeholder={endpointModalProvider.defaultEndpointUrl ?? "http://172.16.50.7/DHAKA-FLIX-7/"}
+                    className="w-full resize-none rounded-lg border border-[#27272a] bg-[#09090b] p-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  />
+                ) : (
+                  <input
+                    type="url"
+                    value={endpointUrlInput}
+                    onChange={(e) => setEndpointUrlInput(e.target.value)}
+                    spellCheck={false}
+                    placeholder={endpointModalProvider.defaultEndpointUrl ?? "https://example.com/"}
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  />
+                )}
+                {endpointModalProvider.defaultEndpointUrl && (
+                  <span className="block break-words [overflow-wrap:anywhere] font-mono text-[11px] text-[#71717a]">
+                    Default: {endpointModalProvider.defaultEndpointUrl}
+                  </span>
+                )}
+              </label>
+
+              {endpointError && (
+                <div className="break-words [overflow-wrap:anywhere] rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-[12px] text-red-300">
+                  {endpointError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#27272a] pt-3">
+                <button
+                  type="button"
+                  disabled={endpointClearing || endpointSaving}
+                  onClick={() => void handleClearEndpointConfig()}
+                  className="h-9 rounded-lg border border-red-500/35 bg-red-500/10 px-3.5 text-[12px] font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-60"
+                >
+                  {endpointClearing ? "Resetting..." : "Reset to Default"}
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEndpointModalProvider(null)}
+                    className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#a1a1aa] hover:text-[#fafafa]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={endpointSaving || endpointClearing}
+                    onClick={() => void handleSaveEndpointConfig()}
+                    className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
+                  >
+                    {endpointSaving ? "Saving..." : "Save"}
                   </button>
                 </div>
               </div>

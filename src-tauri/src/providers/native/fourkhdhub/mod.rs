@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use reqwest::header::RANGE;
 use reqwest::{Client, StatusCode};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use url::Url;
@@ -23,42 +23,99 @@ const PAGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 type PageCache = Arc<Mutex<Option<(String, Instant, String)>>>;
 
+struct FourKHdHubEndpointState {
+    base_url: Url,
+    source: &'static str,
+}
+
 pub struct FourKHdHubProvider {
     client: Client,
-    base_url: Url,
+    endpoint: RwLock<FourKHdHubEndpointState>,
     page_cache: PageCache,
     allow_private: bool,
 }
 
+fn env_base_url() -> Option<String> {
+    std::env::var("WINSTREAM_FOURKHDHUB_URL")
+        .or_else(|_| std::env::var("MOVIEBOX_FOURKHDHUB_URL"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_base_url(base: &str, allow_private: bool) -> Result<Url, String> {
+    let trimmed = base.trim();
+    if !is_public_https_or_http_url(trimmed, !allow_private, allow_private) {
+        return Err(format!("Unsafe or invalid 4KHDHub base URL '{trimmed}'"));
+    }
+    Url::parse(trimmed).map_err(|e| format!("Invalid 4KHDHub URL '{trimmed}': {e}"))
+}
+
+fn enrich_fourkhdhub_dns_error(err: String) -> String {
+    if err.starts_with("DNS resolution failed") {
+        format!("{err} — domain may be offline or rotated. Update the 4KHDHub URL or disable it in Plugins / Repos.")
+    } else {
+        err
+    }
+}
+
 impl FourKHdHubProvider {
     pub fn from_env() -> Self {
-        let base = std::env::var("WINSTREAM_FOURKHDHUB_URL")
-            .or_else(|_| std::env::var("MOVIEBOX_FOURKHDHUB_URL"))
-            .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-        Self::with_base_url(&base, false)
-            .unwrap_or_else(|_| Self::with_base_url(DEFAULT_BASE_URL, false).expect("valid default URL"))
+        let (base_url, source) = match env_base_url() {
+            Some(env_url) => match parse_base_url(&env_url, false) {
+                Ok(parsed) => (parsed, "env"),
+                Err(_) => (
+                    parse_base_url(DEFAULT_BASE_URL, false).expect("valid default URL"),
+                    "default",
+                ),
+            },
+            None => (
+                parse_base_url(DEFAULT_BASE_URL, false).expect("valid default URL"),
+                "default",
+            ),
+        };
+        let client = build_native_http_client(18, 5, Some(DEFAULT_BROWSER_UA), false, false);
+        Self {
+            client,
+            endpoint: RwLock::new(FourKHdHubEndpointState { base_url, source }),
+            page_cache: Arc::new(Mutex::new(None)),
+            allow_private: false,
+        }
     }
 
+    #[cfg(test)]
     pub fn with_base_url(base: &str, allow_private: bool) -> Result<Self, String> {
-        if !is_public_https_or_http_url(base, !allow_private, allow_private) {
-            return Err(format!("Unsafe or invalid 4KHDHub base URL '{base}'"));
-        }
-        let base_url = Url::parse(base).map_err(|e| format!("Invalid 4KHDHub URL '{base}': {e}"))?;
-        let client = build_native_http_client(18, 5, Some(DEFAULT_BROWSER_UA), allow_private, allow_private);
+        let base_url = parse_base_url(base, allow_private)?;
+        let client =
+            build_native_http_client(18, 5, Some(DEFAULT_BROWSER_UA), allow_private, allow_private);
         Ok(Self {
             client,
-            base_url,
+            endpoint: RwLock::new(FourKHdHubEndpointState {
+                base_url,
+                source: "default",
+            }),
             page_cache: Arc::new(Mutex::new(None)),
             allow_private,
         })
     }
 
+    fn current_endpoint_state(&self) -> (Url, &'static str) {
+        let guard = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+        (guard.base_url.clone(), guard.source)
+    }
+
+    fn clear_cache(&self) {
+        if let Ok(mut guard) = self.page_cache.lock() {
+            *guard = None;
+        }
+    }
+
     fn provider_url(&self, id: &str) -> Result<Url, String> {
-        let url = self
-            .base_url
+        let (base_url, _) = self.current_endpoint_state();
+        let url = base_url
             .join(id.trim_start_matches('/'))
             .map_err(|e| format!("Invalid 4KHDHub item path '{id}': {e}"))?;
-        if url.host_str() != self.base_url.host_str() {
+        if url.host_str() != base_url.host_str() {
             return Err(format!("Refusing cross-host 4KHDHub path '{id}'"));
         }
         Ok(url)
@@ -69,7 +126,9 @@ impl FourKHdHubProvider {
             return Err("Blocked unsafe 4KHDHub request URL".to_string());
         }
         if !self.allow_private {
-            verify_public_dns_host(url.as_str()).await?;
+            verify_public_dns_host(url.as_str())
+                .await
+                .map_err(enrich_fourkhdhub_dns_error)?;
         }
         let resp = self
             .client
@@ -99,14 +158,19 @@ impl FourKHdHubProvider {
         Ok(html)
     }
 
-    async fn preflight_mirror(&self, url: &str, referer: &str) -> Result<(String, bool), String> {
-        let valid = hubcloud::validate_playback_url(url, self.allow_private)?;
-        if !self.allow_private {
+    async fn preflight_mirror(
+        client: &Client,
+        allow_private: bool,
+        url: &str,
+        referer: &str,
+    ) -> Result<(String, bool), String> {
+        let valid = hubcloud::validate_playback_url(url, allow_private)?;
+        if !allow_private {
             verify_public_dns_host(&valid).await?;
         }
         let resp = tokio::time::timeout(
             Duration::from_millis(3500),
-            self.client
+            client
                 .get(&valid)
                 .header(RANGE, "bytes=0-8191")
                 .header("Referer", referer)
@@ -120,7 +184,7 @@ impl FourKHdHubProvider {
 
         let seekable = resp.status() == StatusCode::PARTIAL_CONTENT;
         let final_url = resp.url().to_string();
-        hubcloud::validate_playback_url(&final_url, self.allow_private)?;
+        hubcloud::validate_playback_url(&final_url, allow_private)?;
         let ctype = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -201,8 +265,9 @@ impl MediaProvider for FourKHdHubProvider {
     }
 
     async fn get_feed(&self, feed: &str) -> Result<Vec<ProviderMediaItem>, String> {
+        let (base_url, _) = self.current_endpoint_state();
         let html = self.fetch_cached_page("/").await?;
-        let all = parser::parse_search(&self.base_url, &html);
+        let all = parser::parse_search(&base_url, &html);
         let filtered = match feed.trim().to_ascii_lowercase().as_str() {
             "movies" => all
                 .into_iter()
@@ -225,10 +290,11 @@ impl MediaProvider for FourKHdHubProvider {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let mut url = self.base_url.clone();
+        let (base_url, _) = self.current_endpoint_state();
+        let mut url = base_url.clone();
         url.query_pairs_mut().append_pair("s", trimmed);
         let html = self.fetch_text(url).await?;
-        Ok(parser::parse_search(&self.base_url, &html))
+        Ok(parser::parse_search(&base_url, &html))
     }
 
     async fn get_details(&self, media_id: &str) -> Result<ProviderMediaDetails, String> {
@@ -241,6 +307,7 @@ impl MediaProvider for FourKHdHubProvider {
         media_id: &str,
         episode_id: Option<&str>,
     ) -> Result<Vec<ProviderStreamSource>, String> {
+        let (base_url, _) = self.current_endpoint_state();
         let html = self.fetch_cached_page(media_id).await?;
         let (season, episode) = parse_episode_key_pair(episode_id);
         let releases = parser::parse_releases_with_options(&html, season, episode, self.allow_private);
@@ -248,7 +315,7 @@ impl MediaProvider for FourKHdHubProvider {
             return Err("4KHDHub found no releases for this title/episode.".to_string());
         }
 
-        let referer = self.base_url.as_str().trim_end_matches('/').to_string();
+        let referer = base_url.as_str().trim_end_matches('/').to_string();
         let mut tasks = JoinSet::new();
         let mut launched = 0usize;
         for rel in releases.into_iter().take(6) {
@@ -315,17 +382,12 @@ impl MediaProvider for FourKHdHubProvider {
         let mut probes = JoinSet::new();
         for (score, res, size, url, quality_label, _) in raw_candidates.into_iter().take(8) {
             let client = self.client.clone();
-            let base = self.base_url.clone();
             let ref_clone = referer.clone();
             let allow_private = self.allow_private;
-            let helper = FourKHdHubProvider {
-                client,
-                base_url: base,
-                page_cache: Arc::new(Mutex::new(None)),
-                allow_private,
-            };
             probes.spawn(async move {
-                let (playable_url, seekable) = helper.preflight_mirror(&url, &ref_clone).await?;
+                let (playable_url, seekable) =
+                    FourKHdHubProvider::preflight_mirror(&client, allow_private, &url, &ref_clone)
+                        .await?;
                 Ok::<_, String>((seekable, score, res, size, playable_url, quality_label))
             });
         }
@@ -367,7 +429,8 @@ impl MediaProvider for FourKHdHubProvider {
 
 impl NativeProviderExt for FourKHdHubProvider {
     fn runtime_note(&self) -> Option<String> {
-        Some(format!("Host: {}", self.base_url.host_str().unwrap_or("4khdhub")))
+        let (base_url, _) = self.current_endpoint_state();
+        Some(format!("Host: {}", base_url.host_str().unwrap_or("4khdhub")))
     }
 
     fn env_vars(&self) -> &'static [&'static str] {
@@ -375,13 +438,47 @@ impl NativeProviderExt for FourKHdHubProvider {
     }
 
     fn config_source(&self) -> &'static str {
-        if std::env::var("WINSTREAM_FOURKHDHUB_URL").is_ok()
-            || std::env::var("MOVIEBOX_FOURKHDHUB_URL").is_ok()
+        self.current_endpoint_state().1
+    }
+
+    fn supports_ui_config(&self) -> bool {
+        true
+    }
+
+    fn current_endpoint(&self) -> Option<String> {
+        Some(self.current_endpoint_state().0.to_string())
+    }
+
+    fn default_endpoint(&self) -> Option<String> {
+        Some(DEFAULT_BASE_URL.to_string())
+    }
+
+    fn set_endpoint_override(&self, url: Option<&str>) -> Result<(), String> {
+        let next = match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => FourKHdHubEndpointState {
+                base_url: parse_base_url(raw, self.allow_private)?,
+                source: "ui",
+            },
+            None => match env_base_url().and_then(|e| parse_base_url(&e, self.allow_private).ok()) {
+                Some(parsed) => FourKHdHubEndpointState {
+                    base_url: parsed,
+                    source: "env",
+                },
+                None => FourKHdHubEndpointState {
+                    base_url: parse_base_url(DEFAULT_BASE_URL, self.allow_private)?,
+                    source: "default",
+                },
+            },
+        };
         {
-            "env"
-        } else {
-            "default"
+            let mut guard = self
+                .endpoint
+                .write()
+                .map_err(|_| "4KHDHub endpoint lock poisoned".to_string())?;
+            *guard = next;
         }
+        self.clear_cache();
+        Ok(())
     }
 }
 
@@ -493,5 +590,64 @@ mod tests {
         let series = provider.get_feed("series").await.expect("series feed");
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].title, "Fallout");
+    }
+
+    #[tokio::test]
+    async fn fourkhdhub_live_endpoint_override_validates_clears_cache_and_resets() {
+        let strict = FourKHdHubProvider::with_base_url(DEFAULT_BASE_URL, false).unwrap();
+        assert!(strict.set_endpoint_override(Some("http://mirror.example.com/")).is_err());
+        assert!(strict.set_endpoint_override(Some("https://127.0.0.1/")).is_err());
+        strict
+            .set_endpoint_override(Some("https://mirror.example.com/"))
+            .expect("valid https mirror");
+        assert_eq!(strict.config_source(), "ui");
+        assert_eq!(
+            strict.current_endpoint().as_deref(),
+            Some("https://mirror.example.com/")
+        );
+        strict.set_endpoint_override(None).expect("reset to default");
+        assert_eq!(strict.config_source(), "default");
+        assert_eq!(strict.current_endpoint().as_deref(), Some(DEFAULT_BASE_URL));
+
+        // Prove cache invalidation when switching endpoint live
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener_a.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"<a class="movie-card" href="/a/"><h3 class="movie-card-title">Title A</h3></a>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener_b.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"<a class="movie-card" href="/b/"><h3 class="movie-card-title">Title B</h3></a>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider =
+            FourKHdHubProvider::with_base_url(&format!("http://{addr_a}/"), true).unwrap();
+        let feed_a = provider.get_feed("home").await.expect("feed A");
+        assert_eq!(feed_a[0].title, "Title A");
+
+        provider
+            .set_endpoint_override(Some(&format!("http://{addr_b}/")))
+            .expect("switch to server B");
+        let feed_b = provider.get_feed("home").await.expect("feed B");
+        assert_eq!(feed_b[0].title, "Title B");
     }
 }

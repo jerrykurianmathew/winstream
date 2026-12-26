@@ -1184,6 +1184,29 @@ pub fn toggle_native_provider(
 }
 
 #[tauri::command]
+pub fn save_native_provider_endpoint(
+    state: State<'_, AppState>,
+    provider_id: String,
+    url: String,
+) -> Result<Vec<NativeProviderStatus>, String> {
+    state.stream_cache.clear();
+    state
+        .providers
+        .save_native_provider_endpoint(&provider_id, &url)
+}
+
+#[tauri::command]
+pub fn clear_native_provider_endpoint(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<Vec<NativeProviderStatus>, String> {
+    state.stream_cache.clear();
+    state
+        .providers
+        .clear_native_provider_endpoint(&provider_id)
+}
+
+#[tauri::command]
 pub fn get_moviebox_config(state: State<'_, AppState>) -> MovieBoxConfigStatus {
     state.providers.get_moviebox_config()
 }

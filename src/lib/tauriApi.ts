@@ -39,6 +39,8 @@ export interface NativeProviderStatus {
   configSource?: string;
   requiresRestartForEnv?: boolean;
   supportsUiConfig?: boolean;
+  endpointUrl?: string | null;
+  defaultEndpointUrl?: string | null;
   hasHome?: boolean;
   hasMovies?: boolean;
   hasSeries?: boolean;
@@ -142,6 +144,19 @@ export function toggleNativeProvider(
   enabled: boolean
 ): Promise<NativeProviderStatus[]> {
   return invoke<NativeProviderStatus[]>("toggle_native_provider", { providerId, enabled });
+}
+
+export function saveNativeProviderEndpoint(
+  providerId: string,
+  url: string
+): Promise<NativeProviderStatus[]> {
+  return invoke<NativeProviderStatus[]>("save_native_provider_endpoint", { providerId, url });
+}
+
+export function clearNativeProviderEndpoint(
+  providerId: string
+): Promise<NativeProviderStatus[]> {
+  return invoke<NativeProviderStatus[]>("clear_native_provider_endpoint", { providerId });
 }
 
 export function getMovieBoxConfig(): Promise<MovieBoxConfigStatus> {
