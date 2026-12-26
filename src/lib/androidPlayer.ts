@@ -17,6 +17,7 @@ export interface AndroidSourcePayload {
 
 export interface AndroidEpisodePayload {
   episodeKey: string;
+  displayLabel?: string;
   title: string;
   completed: boolean;
   positionSecs: number;
@@ -32,6 +33,7 @@ export interface AndroidSkipIntervalPayload {
 export interface AndroidPlayerPayload {
   title: string;
   episodeKey?: string;
+  episodeBadge?: string;
   episodeTitle?: string;
   pluginName: string;
   resumeSecs?: number;

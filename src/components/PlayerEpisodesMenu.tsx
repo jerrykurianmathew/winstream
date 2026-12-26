@@ -1,5 +1,6 @@
 import { Check, Loader2, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { formatEpisodeBadge } from "../lib/episodeStreams";
 import { formatProgressPct } from "../lib/format";
 import type { EpisodeDetail } from "../types/media";
 
@@ -75,6 +76,7 @@ export function PlayerEpisodesMenu({
     if (!trimmedFilter) return seasonEpisodes;
     return seasonEpisodes.filter(
       (ep) =>
+        formatEpisodeBadge(ep).toLowerCase().includes(trimmedFilter) ||
         ep.episodeKey.toLowerCase().includes(trimmedFilter) ||
         String(ep.episodeNumber).includes(trimmedFilter) ||
         ep.title.toLowerCase().includes(trimmedFilter)
@@ -175,6 +177,14 @@ export function PlayerEpisodesMenu({
           visibleEpisodes.map((ep) => {
             const isCurrent = ep.episodeKey === currentEpisodeKey;
             const isLoading = loadingEpisodeKey === ep.episodeKey;
+            const badge = formatEpisodeBadge(ep);
+            const rowTitle =
+              ep.title.trim().length > 0 &&
+              ep.title.trim().toLowerCase() !== badge.toLowerCase()
+                ? ep.title
+                : ep.episodeNumber > 0
+                  ? `Episode ${ep.episodeNumber}`
+                  : badge;
             const pct =
               ep.durationSecs > 0 ? formatProgressPct(ep.positionSecs, ep.durationSecs) : 0;
 
@@ -199,14 +209,14 @@ export function PlayerEpisodesMenu({
                         : "border border-[#27272a] bg-[#111114] text-indigo-300"
                     }`}
                   >
-                    {ep.episodeKey}
+                    {badge}
                   </span>
                   <span
                     className={`truncate text-[12px] font-medium ${
                       ep.completed && !isCurrent ? "text-[#a1a1aa]" : ""
                     }`}
                   >
-                    {ep.title}
+                    {rowTitle}
                   </span>
                 </div>
 

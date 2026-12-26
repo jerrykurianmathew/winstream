@@ -1,0 +1,95 @@
+import { describe, expect, it } from "vitest";
+import type { EpisodeDetail } from "../../types/media";
+import {
+  findNextEpisode,
+  formatEpisodeBadge,
+  mapExtVideoToStreamSource,
+  normalizeEpisodeOrder,
+  parseExtEpisodeNumber,
+} from "../episodeStreams";
+
+function makeEp(season: number, ep: number, key: string, title = `E${ep}`): EpisodeDetail {
+  return {
+    seasonNumber: season,
+    episodeNumber: ep,
+    episodeKey: key,
+    title,
+    sources: [],
+    positionSecs: 0,
+    durationSecs: 0,
+    completed: false,
+  };
+}
+
+describe("episodeStreams", () => {
+  it("parses episode numbers from common extension labels", () => {
+    expect(parseExtEpisodeNumber("E1", 0)).toBe(1);
+    expect(parseExtEpisodeNumber("E12", 0)).toBe(12);
+    expect(parseExtEpisodeNumber("Episode 4", 0)).toBe(4);
+    expect(parseExtEpisodeNumber("Ep. 7 - Battle", 0)).toBe(7);
+    expect(parseExtEpisodeNumber("S01E05 - Intro", 0)).toBe(5);
+    expect(parseExtEpisodeNumber("Title - 9", 0)).toBe(9);
+    expect(parseExtEpisodeNumber("Special OVA", 2)).toBe(3);
+  });
+
+  it("reverses descending Mangayomi episode lists and keeps ascending lists intact", () => {
+    const desc = [
+      makeEp(1, 12, "197715|12"),
+      makeEp(1, 11, "197715|11"),
+      makeEp(1, 2, "197715|2"),
+      makeEp(1, 1, "197715|1"),
+    ];
+    expect(normalizeEpisodeOrder(desc).map((e) => e.episodeNumber)).toEqual([1, 2, 11, 12]);
+
+    const asc = [makeEp(1, 1, "1:1"), makeEp(1, 2, "1:2"), makeEp(1, 3, "1:3")];
+    expect(normalizeEpisodeOrder(asc).map((e) => e.episodeNumber)).toEqual([1, 2, 3]);
+  });
+
+  it("finds next episode chronologically even for descending input lists", () => {
+    const desc = [
+      makeEp(1, 12, "197715|12"),
+      makeEp(1, 3, "197715|3"),
+      makeEp(1, 2, "197715|2"),
+      makeEp(1, 1, "197715|1"),
+    ];
+    expect(findNextEpisode(desc, "197715|2")?.episodeKey).toBe("197715|3");
+    expect(findNextEpisode(desc, "197715|1")?.episodeKey).toBe("197715|2");
+    expect(findNextEpisode(desc, "197715|12")).toBeNull();
+  });
+
+  it("formats clean episode badges instead of leaking raw IDs or URLs", () => {
+    expect(
+      formatEpisodeBadge({ episodeKey: "197715|2", seasonNumber: 1, episodeNumber: 2, title: "E2" })
+    ).toBe("E2");
+    expect(
+      formatEpisodeBadge({
+        episodeKey: "https://example.com/watch/show-ep-3-really-long-slug",
+        seasonNumber: 1,
+        episodeNumber: 3,
+        title: "Episode 3",
+      })
+    ).toBe("E3");
+    expect(formatEpisodeBadge({ episodeKey: "2:5", seasonNumber: 2, episodeNumber: 5 })).toBe(
+      "S2E5"
+    );
+    expect(formatEpisodeBadge({ episodeKey: "S01E04" })).toBe("S01E04");
+    expect(
+      formatEpisodeBadge({ episodeKey: "ext-id-99", seasonNumber: 2, episodeNumber: 10 })
+    ).toBe("S2E10");
+  });
+
+  it("maps extension video sources with headers, subtitles, stream type, and quality badge", () => {
+    const mapped = mapExtVideoToStreamSource({
+      url: "https://cdn.example.com/master.m3u8",
+      quality: "1080p Sub",
+      headers: { Referer: "https://site.example.com/" },
+      subtitles: [{ url: "https://cdn.example.com/en.vtt", label: "English", lang: "en" }],
+    });
+    expect(mapped.streamType).toBe("hls");
+    expect(mapped.quality).toBe("1080p");
+    expect(mapped.headers).toEqual({ Referer: "https://site.example.com/" });
+    expect(mapped.subtitles).toEqual([
+      { label: "English", lang: "en", url: "https://cdn.example.com/en.vtt" },
+    ]);
+  });
+});

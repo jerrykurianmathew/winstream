@@ -73,6 +73,7 @@ data class NativeSource(
 
 data class NativeEpisode(
   val episodeKey: String,
+  val displayLabel: String = "",
   val title: String,
   val completed: Boolean,
   val positionSecs: Double,
@@ -208,6 +209,7 @@ class PlayerActivity : AppCompatActivity() {
 
   private var mediaTitle: String = "WinStream"
   private var episodeKey: String = ""
+  private var episodeBadge: String = ""
   private var episodeTitle: String = ""
   private var pluginName: String = ""
   private var resumeSecs: Double = 0.0
@@ -423,6 +425,7 @@ class PlayerActivity : AppCompatActivity() {
       val root = JSONObject(rawJson)
       mediaTitle = root.optString("title", "WinStream")
       episodeKey = root.optString("episodeKey", "")
+      episodeBadge = root.optString("episodeBadge", "").trim().ifBlank { episodeKey }
       episodeTitle = root.optString("episodeTitle", "")
       pluginName = root.optString("pluginName", "")
       resumeSecs = root.optDouble("resumeSecs", 0.0).coerceAtLeast(0.0)
@@ -502,6 +505,7 @@ class PlayerActivity : AppCompatActivity() {
         episodes.add(
           NativeEpisode(
             episodeKey = key,
+            displayLabel = eObj.optString("displayLabel", "").trim().ifBlank { key },
             title = eObj.optString("title", key).ifBlank { key },
             completed = eObj.optBoolean("completed", false),
             positionSecs = eObj.optDouble("positionSecs", 0.0).coerceAtLeast(0.0),
@@ -520,8 +524,8 @@ class PlayerActivity : AppCompatActivity() {
 
   private fun setupHeaderAndButtons() {
     txtTitle.text = mediaTitle
-    if (episodeKey.isNotBlank()) {
-      txtEpBadge.text = episodeKey
+    if (episodeBadge.isNotBlank()) {
+      txtEpBadge.text = episodeBadge
       txtEpBadge.visibility = View.VISIBLE
     } else {
       txtEpBadge.visibility = View.GONE
@@ -865,7 +869,9 @@ class PlayerActivity : AppCompatActivity() {
   private fun updateSubtitleText() {
     val src = sources.getOrNull(currentSourceIndex)
     val parts = mutableListOf<String>()
-    if (episodeTitle.isNotBlank()) parts.add(episodeTitle)
+    if (episodeTitle.isNotBlank() && !episodeTitle.equals(episodeBadge, ignoreCase = true)) {
+      parts.add(episodeTitle)
+    }
     if (pluginName.isNotBlank()) parts.add(pluginName)
     if (src != null) {
       if (src.quality.isNotBlank()) {
@@ -1108,7 +1114,13 @@ class PlayerActivity : AppCompatActivity() {
       } else {
         ""
       }
-      "$prefix${ep.episodeKey} · ${ep.title}$pct"
+      val badge = ep.displayLabel.ifBlank { ep.episodeKey }
+      val titlePart = if (ep.title.isBlank() || ep.title.equals(badge, ignoreCase = true)) {
+        ""
+      } else {
+        " · ${ep.title}"
+      }
+      "$prefix$badge$titlePart$pct"
     }.toTypedArray()
 
     showDialogWithHudHold(

@@ -13,9 +13,18 @@ import {
   hasNativeAndroidPlayer,
   launchNativeAndroidPlayer,
 } from "../lib/androidPlayer";
+import {
+  formatEpisodeBadge,
+  mapExtVideoToStreamSource,
+  normalizeEpisodeOrder,
+  parseExtEpisodeNumber,
+  providerQualityRank,
+  resolveEpisodeStreamSources,
+} from "../lib/episodeStreams";
 import { fetchSkipTimes } from "../lib/features";
 import { isWindowsPlatform } from "../lib/platform";
 import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
+import { extGetDetail, extGetVideoList } from "../types/extensions";
 import {
   addRepoFromJson,
   addRepoFromUrl,
@@ -615,8 +624,21 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const playStreamRequest = useCallback(
     async (request: PlayRequest, options?: PlayOptions) => {
       const useExternal = Boolean(options?.forceExternal || settings.defaultPlayer === "mpv");
-      const subtitle = request.episodeKey
-        ? `${request.episodeKey}${request.episodeTitle ? ` Â· ${request.episodeTitle}` : ""}`
+      const currentBadge = request.episodeKey
+        ? formatEpisodeBadge({
+            episodeKey: request.episodeKey,
+            seasonNumber: request.seasonNumber,
+            episodeNumber: request.episodeNumber,
+            title: request.episodeTitle,
+          })
+        : null;
+      const subtitle = currentBadge
+        ? `${currentBadge}${
+            request.episodeTitle &&
+            request.episodeTitle.trim().toLowerCase() !== currentBadge.toLowerCase()
+              ? ` · ${request.episodeTitle}`
+              : ""
+          }`
         : request.pluginName;
 
       setPlayingItemId(request.itemId);
@@ -635,7 +657,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         if (hasNativeAndroidPlayer()) {
           void recordPlaybackStart(request).catch(() => {});
 
-          const episodes = options?.episodes ?? [];
+          const episodes = normalizeEpisodeOrder(options?.episodes ?? []);
           const currentEpIdx = request.episodeKey
             ? episodes.findIndex((e) => e.episodeKey === request.episodeKey)
             : -1;
@@ -653,7 +675,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
                   quality: src.quality,
                   streamType: src.streamType,
                   headers: src.headers ?? request.headers,
-                  subtitles: (request.subtitles ?? []).map((sub) => ({
+                  subtitles: (
+                    src.subtitles && src.subtitles.length > 0
+                      ? src.subtitles
+                      : (request.subtitles ?? [])
+                  ).map((sub) => ({
                     url: sub.url,
                     label: sub.label,
                     lang: sub.lang ?? "",
@@ -694,13 +720,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           const result = await launchNativeAndroidPlayer({
             title: request.title,
             episodeKey: request.episodeKey,
+            episodeBadge: currentBadge ?? undefined,
             episodeTitle: request.episodeTitle,
             pluginName: request.pluginName,
             resumeSecs: request.resumeSecs,
             scrobbleThreshold: settings.scrobbleThreshold,
             hasNextEpisode: Boolean(nextEp),
             nextEpisodeKey: nextEp?.episodeKey,
-            nextEpisodeLabel: nextEp ? `Next (${nextEp.episodeKey})` : undefined,
+            nextEpisodeLabel: nextEp ? `Next (${formatEpisodeBadge(nextEp)})` : undefined,
             selectedSourceIndex: selectedIdx,
             preferredAudioLang: settings.preferredAudioLang,
             preferredSubtitleLang: settings.preferredSubtitleLang,
@@ -714,6 +741,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             sources: payloadSources,
             episodes: episodes.map((ep) => ({
               episodeKey: ep.episodeKey,
+              displayLabel: formatEpisodeBadge(ep),
               title: ep.title,
               completed: ep.completed,
               positionSecs: ep.positionSecs,
@@ -744,39 +772,40 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
               window.setTimeout(() => void refreshAll(), 60);
             });
 
+          const updatedEpisodes = episodes.map((ep) =>
+            request.episodeKey && ep.episodeKey === request.episodeKey
+              ? {
+                  ...ep,
+                  positionSecs: Math.max(0, result.positionSecs),
+                  durationSecs: Math.max(ep.durationSecs, Math.max(0, result.durationSecs)),
+                  completed: ep.completed || result.completed,
+                }
+              : ep
+          );
+
           const requestedEp = result.nextEpisodeKey
-            ? episodes.find((e) => e.episodeKey === result.nextEpisodeKey)
+            ? updatedEpisodes.find((e) => e.episodeKey === result.nextEpisodeKey)
             : undefined;
           if (requestedEp) {
+            const reqBadge = formatEpisodeBadge(requestedEp);
             setLaunchingPlayback({
               title: request.title,
-              subtitle: `${requestedEp.episodeKey} Â· ${requestedEp.title}`,
+              subtitle:
+                requestedEp.title &&
+                requestedEp.title.trim().toLowerCase() !== reqBadge.toLowerCase()
+                  ? `${reqBadge} · ${requestedEp.title}`
+                  : reqBadge,
               stage: "Resolving episode...",
             });
             try {
-              let nextSources = requestedEp.sources;
-              if (nextSources.length === 0) {
-                if (request.pluginId.startsWith("provider:")) {
-                  const providerId = request.pluginId.slice("provider:".length);
-                  const found = await getStreams(
-                    providerId,
-                    request.itemId,
-                    requestedEp.episodeKey
-                  );
-                  nextSources = found.map((s) =>
-                    mapProviderStreamToStreamSource(s, request.pluginName)
-                  );
-                } else {
-                  const resolved = await resolveMediaStreams(
-                    request.pluginId,
-                    request.itemId,
-                    request.category,
-                    requestedEp.stremioVideoId,
-                    options?.stremioType
-                  );
-                  nextSources = resolved.sources;
-                }
-              }
+              let nextSources = await resolveEpisodeStreamSources({
+                pluginId: request.pluginId,
+                pluginName: request.pluginName,
+                itemId: request.itemId,
+                category: request.category,
+                episode: requestedEp,
+                stremioType: options?.stremioType,
+              });
               nextSources = sortSourcesByAudioPreference(
                 nextSources,
                 settings.audioPreference,
@@ -803,12 +832,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
                   },
                   {
                     sources: nextSources,
-                    episodes,
+                    episodes: updatedEpisodes,
                     stremioType: options?.stremioType,
                   }
                 );
               } else {
-                pushToast("info", "No streams found for episode", requestedEp.episodeKey);
+                pushToast("info", "No streams found for episode", reqBadge);
               }
             } catch (err) {
               pushToast("error", "Failed to load episode", parseIpcError(err).message);
@@ -824,7 +853,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             await startEmbeddedMpv({
               request,
               sources: options?.sources ?? [],
-              episodes: options?.episodes ?? [],
+              episodes: normalizeEpisodeOrder(options?.episodes ?? []),
               stremioType: options?.stremioType,
             });
             void refreshAll();
@@ -842,7 +871,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         setActivePlayback({
           request,
           sources: options?.sources ?? [],
-          episodes: options?.episodes ?? [],
+          episodes: normalizeEpisodeOrder(options?.episodes ?? []),
           stremioType: options?.stremioType,
         });
       } finally {
@@ -1032,12 +1061,47 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       let posterUrl = entry.posterUrl;
       setLaunchingPlayback({
         title: entry.title,
-        subtitle: entry.episodeKey ?? entry.pluginName,
+        subtitle: entry.episodeKey
+          ? formatEpisodeBadge({
+              episodeKey: entry.episodeKey,
+              title: entry.episodeTitle,
+            })
+          : entry.pluginName,
         stage: "Resolving stream...",
       });
 
       try {
-        if (entry.pluginId.startsWith("provider:")) {
+        if (entry.pluginId.startsWith("ext:")) {
+          const extId = entry.pluginId.slice("ext:".length);
+          const detail = await extGetDetail(extId, entry.itemId).catch(() => null);
+          if (detail) {
+            posterUrl = detail.posterUrl || entry.posterUrl;
+            episodes = normalizeEpisodeOrder(
+              detail.episodes.map((ep, idx) => ({
+                seasonNumber: 1,
+                episodeNumber: parseExtEpisodeNumber(ep.name, idx),
+                episodeKey: ep.url,
+                title: ep.name,
+                sources: [],
+                positionSecs: 0,
+                durationSecs: 0,
+                completed: false,
+              }))
+            );
+          }
+          if (entry.episodeKey) {
+            const videos = await extGetVideoList(extId, entry.episodeKey);
+            sources = [...videos]
+              .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
+              .map(mapExtVideoToStreamSource);
+            sources = sortSourcesByAudioPreference(
+              sources,
+              settings.audioPreference,
+              settings.preferredAudioLang
+            );
+            matchedSource = sources.find((s) => s.url === entry.streamUrl) ?? sources[0];
+          }
+        } else if (entry.pluginId.startsWith("provider:")) {
           const providerId = entry.pluginId.slice("provider:".length);
           const resolved = await getStreams(providerId, entry.itemId, entry.episodeKey);
           sources = resolved.map((s) => mapProviderStreamToStreamSource(s, entry.pluginName));

@@ -24,6 +24,11 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  findNextEpisode,
+  formatEpisodeBadge,
+  resolveEpisodeStreamSources,
+} from "../lib/episodeStreams";
 import { fetchSkipTimes, type SkipInterval } from "../lib/features";
 import { formatSeconds } from "../lib/format";
 import { sortSourcesByAudioPreference } from "../lib/languages";
@@ -53,9 +58,7 @@ import {
   parseIpcError,
   recordPlaybackStart,
   reportPlaybackProgress,
-  resolveMediaStreams,
 } from "../lib/tauri";
-import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import type { EpisodeDetail, PlayRequest, StreamSource } from "../types/media";
 import { PlayerEpisodesMenu } from "./PlayerEpisodesMenu";
@@ -70,17 +73,6 @@ interface ResolvedTrack {
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
-
-function providerQualityRank(q: string): number {
-  const lower = q.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return 2160;
-  if (lower.includes("1440") || lower.includes("2k")) return 1440;
-  if (lower.includes("1080")) return 1080;
-  if (lower.includes("720")) return 720;
-  if (lower.includes("480")) return 480;
-  if (lower.includes("360")) return 360;
-  return 500;
-}
 
 export function VideoPlayerOverlay() {
   const {
@@ -189,14 +181,10 @@ export function VideoPlayerOverlay() {
     setUpNextCountdown(null);
   }, [request?.pluginId, request?.itemId, request?.episodeKey]);
 
-  const nextEpisode = useMemo<EpisodeDetail | null>(() => {
-    if (!request?.episodeKey || episodes.length === 0) return null;
-    const idx = episodes.findIndex((e) => e.episodeKey === request.episodeKey);
-    if (idx >= 0 && idx + 1 < episodes.length) {
-      return episodes[idx + 1] ?? null;
-    }
-    return null;
-  }, [episodes, request?.episodeKey]);
+  const nextEpisode = useMemo<EpisodeDetail | null>(
+    () => findNextEpisode(episodes, request?.episodeKey),
+    [episodes, request?.episodeKey]
+  );
 
   const showOsd = useCallback((text: string) => {
     setOsdText(text);
@@ -867,29 +855,19 @@ export function VideoPlayerOverlay() {
         return;
       }
       setLoadingEpisodeKey(ep.episodeKey);
+      const epBadge = formatEpisodeBadge(ep);
       if (!endedPrev) {
-        showOsd(`Loading ${ep.episodeKey}...`);
+        showOsd(`Loading ${epBadge}...`);
       }
       try {
-        let epSources = ep.sources;
-        if (epSources.length === 0) {
-          if (request.pluginId.startsWith("provider:")) {
-            const providerId = request.pluginId.slice("provider:".length);
-            const found = await getStreams(providerId, request.itemId, ep.episodeKey);
-            epSources = [...found]
-              .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
-              .map((s) => mapProviderStreamToStreamSource(s, request.pluginName));
-          } else {
-            const res = await resolveMediaStreams(
-              request.pluginId,
-              request.itemId,
-              request.category,
-              ep.stremioVideoId,
-              activePlayback?.stremioType
-            );
-            epSources = res.sources;
-          }
-        }
+        let epSources = await resolveEpisodeStreamSources({
+          pluginId: request.pluginId,
+          pluginName: request.pluginName,
+          itemId: request.itemId,
+          category: request.category,
+          episode: ep,
+          stremioType: activePlayback?.stremioType,
+        });
         epSources = sortSourcesByAudioPreference(
           epSources,
           settings.audioPreference,
@@ -898,7 +876,7 @@ export function VideoPlayerOverlay() {
         const src = epSources[0];
         if (!src) {
           if (!endedPrev) {
-            showOsd(`No playable stream for ${ep.episodeKey}`);
+            showOsd(`No playable stream for ${epBadge}`);
           }
           return;
         }
@@ -927,7 +905,7 @@ export function VideoPlayerOverlay() {
         });
       } catch {
         if (!endedPrev) {
-          showOsd(`Failed to load ${ep.episodeKey}`);
+          showOsd(`Failed to load ${epBadge}`);
         }
       } finally {
         setLoadingEpisodeKey(null);
@@ -1332,7 +1310,12 @@ export function VideoPlayerOverlay() {
               <h2 className="truncate text-[16px] font-semibold text-white">{request.title}</h2>
               {request.episodeKey && (
                 <span className="shrink-0 rounded-md border border-indigo-400/35 bg-indigo-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-200">
-                  {request.episodeKey}
+                  {formatEpisodeBadge({
+                    episodeKey: request.episodeKey,
+                    seasonNumber: request.seasonNumber,
+                    episodeNumber: request.episodeNumber,
+                    title: request.episodeTitle,
+                  })}
                 </span>
               )}
             </div>
@@ -2089,7 +2072,7 @@ export function VideoPlayerOverlay() {
                 <span>
                   {loadingEpisodeKey === nextEpisode.episodeKey
                     ? "Loading..."
-                    : `Next (${nextEpisode.episodeKey})`}
+                    : `Next (${formatEpisodeBadge(nextEpisode)})`}
                 </span>
                 <SkipForward className="h-3.5 w-3.5" />
               </button>
@@ -2121,7 +2104,7 @@ export function VideoPlayerOverlay() {
               Up Next in {upNextCountdown}s
             </p>
             <p className="mt-0.5 truncate text-[13px] font-medium text-[#fafafa]">
-              {nextEpisode.title || nextEpisode.episodeKey}
+              {nextEpisode.title || formatEpisodeBadge(nextEpisode)}
             </p>
           </div>
           <button

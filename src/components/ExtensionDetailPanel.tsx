@@ -1,6 +1,12 @@
 import { ArrowLeft, Check, Film, Loader2, Play, Star, Tv } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
+  inferExtStreamType,
+  mapExtVideoToStreamSource,
+  normalizeEpisodeOrder,
+  parseExtEpisodeNumber,
+} from "../lib/episodeStreams";
+import {
   enrichTitleMetadata,
   markEpisodeWatched,
   type EnrichedMetadata,
@@ -14,7 +20,7 @@ import {
   type ExtInstalledEntry,
   type ExtVideoSource,
 } from "../types/extensions";
-import type { QualityBadge, StreamSource, StreamType } from "../types/media";
+import type { StreamSource } from "../types/media";
 import { useAppStore } from "../store/useAppStore";
 import { PlaylistPickerButton } from "./PlaylistPickerButton";
 
@@ -26,35 +32,6 @@ interface ExtensionDetailPanelProps {
   initialEpisodeKey?: string;
   backLabel?: string;
   onBack: () => void;
-}
-
-function inferStreamType(url: string): StreamType {
-  const lower = url.toLowerCase();
-  if (lower.includes(".m3u8")) return "hls";
-  return "mp4";
-}
-
-function inferQualityBadge(quality: string): QualityBadge {
-  const lower = quality.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return "4K";
-  if (lower.includes("1080")) return "1080p";
-  if (lower.includes("720")) return "720p";
-  if (lower.includes("480") || lower.includes("360") || lower.includes("sd")) return "SD";
-  return "HLS";
-}
-
-function parseEpNumber(name: string, fallbackIdx: number): number {
-  const m = /\b(?:ep(?:isode)?\s*|#)(\d+(?:\.\d+)?)\b/i.exec(name);
-  if (m && m[1]) {
-    const parsed = Math.floor(Number(m[1]));
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  const trailing = /(\d+)\s*$/.exec(name.trim());
-  if (trailing && trailing[1]) {
-    const parsed = Number(trailing[1]);
-    if (Number.isFinite(parsed) && parsed > 0 && parsed < 5000) return parsed;
-  }
-  return fallbackIdx + 1;
 }
 
 export function ExtensionDetailPanel({
@@ -168,7 +145,7 @@ export function ExtensionDetailPanel({
 
   const handleMarkEpisodeWatched = async (ep: ExtEpisode, idx: number) => {
     try {
-      const epNum = parseEpNumber(ep.name, idx);
+      const epNum = parseExtEpisodeNumber(ep.name, idx);
       const synced = await markEpisodeWatched({
         pluginId,
         itemId: itemUrl,
@@ -197,43 +174,35 @@ export function ExtensionDetailPanel({
   };
 
   const handlePlay = async (source: ExtVideoSource) => {
-    const mappedSources: StreamSource[] = videos.map((v) => ({
-      label: v.quality || "Stream",
-      url: v.url,
-      streamType: inferStreamType(v.url),
-      quality: inferQualityBadge(v.quality),
-      headers: Object.keys(v.headers).length > 0 ? v.headers : undefined,
-      subtitles: v.subtitles.map((s) => ({
-        label: s.label,
-        lang: s.lang || undefined,
-        url: s.url,
-      })),
-    }));
+    const mappedSources: StreamSource[] = videos.map(mapExtVideoToStreamSource);
+    const sourceMapped = mapExtVideoToStreamSource(source);
 
-    const mappedEpisodes = (detail?.episodes ?? []).map((ep, idx) => {
-      const h = history.find(
-        (entry) =>
-          entry.pluginId === pluginId &&
-          entry.itemId === itemUrl &&
-          (entry.episodeKey ?? "") === ep.url
-      );
-      return {
-        seasonNumber: 1,
-        episodeNumber: parseEpNumber(ep.name, idx),
-        episodeKey: ep.url,
-        title: ep.name,
-        sources: [],
-        positionSecs: h?.positionSecs ?? 0,
-        durationSecs: h?.durationSecs ?? 0,
-        completed: h?.completed ?? false,
-      };
-    });
+    const mappedEpisodes = normalizeEpisodeOrder(
+      (detail?.episodes ?? []).map((ep, idx) => {
+        const h = history.find(
+          (entry) =>
+            entry.pluginId === pluginId &&
+            entry.itemId === itemUrl &&
+            (entry.episodeKey ?? "") === ep.url
+        );
+        return {
+          seasonNumber: 1,
+          episodeNumber: parseExtEpisodeNumber(ep.name, idx),
+          episodeKey: ep.url,
+          title: ep.name,
+          sources: [],
+          positionSecs: h?.positionSecs ?? 0,
+          durationSecs: h?.durationSecs ?? 0,
+          completed: h?.completed ?? false,
+        };
+      })
+    );
 
     const epIdx = selectedEpisode
       ? (detail?.episodes ?? []).findIndex((e) => e.url === selectedEpisode.url)
       : -1;
     const epNumber =
-      selectedEpisode && epIdx >= 0 ? parseEpNumber(selectedEpisode.name, epIdx) : undefined;
+      selectedEpisode && epIdx >= 0 ? parseExtEpisodeNumber(selectedEpisode.name, epIdx) : undefined;
 
     try {
       await playStreamRequest(
@@ -247,17 +216,13 @@ export function ExtensionDetailPanel({
           seasonNumber: epNumber ? 1 : undefined,
           episodeNumber: epNumber,
           category: "anime",
-          streamUrl: source.url,
-          streamType: inferStreamType(source.url),
-          quality: inferQualityBadge(source.quality),
+          streamUrl: sourceMapped.url,
+          streamType: sourceMapped.streamType,
+          quality: sourceMapped.quality,
           posterUrl: detail?.posterUrl || itemPoster,
           resumeSecs,
-          headers: Object.keys(source.headers).length > 0 ? source.headers : undefined,
-          subtitles: source.subtitles.map((s) => ({
-            label: s.label,
-            lang: s.lang || undefined,
-            url: s.url,
-          })),
+          headers: sourceMapped.headers,
+          subtitles: sourceMapped.subtitles,
           externalIds: enriched?.imdbId ? { imdbId: enriched.imdbId } : {},
         },
         {
@@ -409,7 +374,7 @@ export function ExtensionDetailPanel({
                           {src.quality}
                         </span>
                         <span className="rounded border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#a1a1aa]">
-                          {inferStreamType(src.url)}
+                          {inferExtStreamType(src.url)}
                         </span>
                         {headerCount > 0 && (
                           <span className="rounded border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">

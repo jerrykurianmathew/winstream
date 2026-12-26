@@ -22,6 +22,11 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  findNextEpisode,
+  formatEpisodeBadge,
+  resolveEpisodeStreamSources,
+} from "../lib/episodeStreams";
 import { fetchSkipTimes, saveTempSubtitleFile, type SkipInterval } from "../lib/features";
 import { formatSeconds } from "../lib/format";
 import {
@@ -49,7 +54,6 @@ import {
   getEmbeddedMpvState,
   handoffEmbeddedMpvExternal,
   onEmbeddedMpvState,
-  resolveMediaStreams,
   sendEmbeddedMpvCommand,
   startEmbeddedMpv,
   stopEmbeddedMpv,
@@ -57,7 +61,6 @@ import {
   toggleEmbeddedMpvFullscreen,
   updateSettings,
 } from "../lib/tauri";
-import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
 import type {
   AudioPreference,
   EmbeddedMpvSnapshot,
@@ -69,17 +72,6 @@ import { PlayerEpisodesMenu } from "./PlayerEpisodesMenu";
 type ActiveMenu = "sources" | "audio" | "subtitles" | "speed" | "episodes" | null;
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
-
-function providerQualityRank(q: string): number {
-  const lower = q.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return 2160;
-  if (lower.includes("1440") || lower.includes("2k")) return 1440;
-  if (lower.includes("1080")) return 1080;
-  if (lower.includes("720")) return 720;
-  if (lower.includes("480")) return 480;
-  if (lower.includes("360")) return 360;
-  return 500;
-}
 
 export function EmbeddedMpvHud() {
   const [snapshot, setSnapshot] = useState<EmbeddedMpvSnapshot | null>(null);
@@ -244,16 +236,10 @@ export function EmbeddedMpvHud() {
     };
   }, [needsStatePoll]);
 
-  const nextEpisode = useMemo<EpisodeDetail | null>(() => {
-    if (!snapshot?.request.episodeKey || snapshot.episodes.length === 0) return null;
-    const idx = snapshot.episodes.findIndex(
-      (e) => e.episodeKey === snapshot.request.episodeKey
-    );
-    if (idx >= 0 && idx + 1 < snapshot.episodes.length) {
-      return snapshot.episodes[idx + 1] ?? null;
-    }
-    return null;
-  }, [snapshot?.episodes, snapshot?.request.episodeKey]);
+  const nextEpisode = useMemo<EpisodeDetail | null>(
+    () => findNextEpisode(snapshot?.episodes ?? [], snapshot?.request.episodeKey),
+    [snapshot?.episodes, snapshot?.request.episodeKey]
+  );
 
   const audioLabels = useMemo(
     () => buildTrackDisplayLabels(snapshot?.audioTracks ?? [], "Track"),
@@ -582,33 +568,19 @@ export function EmbeddedMpvHud() {
         setActiveMenu(null);
         return;
       }
+      const epBadge = formatEpisodeBadge(ep);
       setSwitchingAction(true);
       setLoadingEpisodeKey(ep.episodeKey);
-      showOsd(`Loading ${ep.episodeKey}...`);
+      showOsd(`Loading ${epBadge}...`);
       try {
-        let epSources = ep.sources;
-        if (epSources.length === 0) {
-          if (snapshot.request.pluginId.startsWith("provider:")) {
-            const providerId = snapshot.request.pluginId.slice("provider:".length);
-            const found = await getStreams(
-              providerId,
-              snapshot.request.itemId,
-              ep.episodeKey
-            );
-            epSources = [...found]
-              .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
-              .map((s) => mapProviderStreamToStreamSource(s, snapshot.request.pluginName));
-          } else {
-            const res = await resolveMediaStreams(
-              snapshot.request.pluginId,
-              snapshot.request.itemId,
-              snapshot.request.category,
-              ep.stremioVideoId,
-              snapshot.stremioType
-            );
-            epSources = res.sources;
-          }
-        }
+        let epSources = await resolveEpisodeStreamSources({
+          pluginId: snapshot.request.pluginId,
+          pluginName: snapshot.request.pluginName,
+          itemId: snapshot.request.itemId,
+          category: snapshot.request.category,
+          episode: ep,
+          stremioType: snapshot.stremioType,
+        });
         epSources = sortSourcesByAudioPreference(
           epSources,
           effectiveAudioMode,
@@ -616,7 +588,7 @@ export function EmbeddedMpvHud() {
         );
         const src = epSources[0];
         if (!src) {
-          showOsd(`No playable stream for ${ep.episodeKey}`);
+          showOsd(`No playable stream for ${epBadge}`);
           return;
         }
         const activeAudio =
@@ -650,9 +622,7 @@ export function EmbeddedMpvHud() {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
-        showOsd(
-          msg ? `Failed to load ${ep.episodeKey}: ${msg.slice(0, 48)}` : `Failed to load ${ep.episodeKey}`
-        );
+        showOsd(msg ? `Failed to load ${epBadge}: ${msg.slice(0, 48)}` : `Failed to load ${epBadge}`);
       } finally {
         setLoadingEpisodeKey(null);
         setSwitchingAction(false);
@@ -913,7 +883,12 @@ export function EmbeddedMpvHud() {
               </h2>
               {snapshot.request.episodeKey && (
                 <span className="shrink-0 rounded-md border border-indigo-400/35 bg-indigo-500/25 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-200">
-                  {snapshot.request.episodeKey}
+                  {formatEpisodeBadge({
+                    episodeKey: snapshot.request.episodeKey,
+                    seasonNumber: snapshot.request.seasonNumber,
+                    episodeNumber: snapshot.request.episodeNumber,
+                    title: snapshot.request.episodeTitle,
+                  })}
                 </span>
               )}
             </div>
@@ -1432,13 +1407,22 @@ export function EmbeddedMpvHud() {
               </h3>
               {snapshot.request.episodeKey && (
                 <span className="shrink-0 rounded-md border border-indigo-400/35 bg-indigo-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-200">
-                  {snapshot.request.episodeKey}
+                  {formatEpisodeBadge({
+                    episodeKey: snapshot.request.episodeKey,
+                    seasonNumber: snapshot.request.seasonNumber,
+                    episodeNumber: snapshot.request.episodeNumber,
+                    title: snapshot.request.episodeTitle,
+                  })}
                 </span>
               )}
             </div>
             <p className="mt-2 text-[13px] font-medium text-indigo-300">
               {switchingAction && loadingEpisodeKey
-                ? `Loading ${loadingEpisodeKey}...`
+                ? `Loading ${formatEpisodeBadge(
+                    snapshot.episodes.find((e) => e.episodeKey === loadingEpisodeKey) ?? {
+                      episodeKey: loadingEpisodeKey,
+                    }
+                  )}...`
                 : "Connecting to stream..."}
             </p>
           </div>
@@ -1725,7 +1709,7 @@ export function EmbeddedMpvHud() {
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-black/55 px-3 text-[12px] font-medium text-white hover:bg-white/15 disabled:opacity-60"
               >
                 <span>
-                  {switchingAction ? "Loading..." : `Next (${nextEpisode.episodeKey})`}
+                  {switchingAction ? "Loading..." : `Next (${formatEpisodeBadge(nextEpisode)})`}
                 </span>
                 <SkipForward className="h-3.5 w-3.5" />
               </button>
