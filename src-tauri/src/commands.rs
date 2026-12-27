@@ -131,6 +131,7 @@ impl AppState {
         self.stream_cache.clear();
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn record_stream_playback_failure(
         &self,
         plugin_id: &str,
