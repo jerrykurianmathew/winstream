@@ -1,39 +1,319 @@
 use crate::diagnostics::{compare_semver, log_info};
 use crate::extensions::models::{
-    sanitize_ext_id, ExtCatalogEntry, ExtDetail, ExtInstalledEntry, ExtManifest,
-    ExtNetworkOverrides, ExtPrefEntry, ExtRepo, ExtRepoTestResult, ExtSearchPage, ExtVideoSource,
+    build_nuvio_ext_id, sanitize_ext_id, ExtCatalogEntry, ExtDetail, ExtDomainOverrides,
+    ExtInstalledEntry, ExtManifest, ExtNetworkOverrides, ExtPrefEntry, ExtRepo, ExtRepoTestResult,
+    ExtSearchPage, ExtVideoSource, NuvioPluginHealthEntry, EXT_KIND_MANGAYOMI, EXT_KIND_NUVIO,
 };
 use crate::extensions::runtime::{
-    build_extension_http_client, load_prefs_public, normalize_detail, normalize_preferences,
-    normalize_search_page, normalize_video_list, run_extension_call, save_prefs_public,
+    build_extension_http_client, count_non_http_nuvio_entries, load_prefs_public,
+    normalize_detail, normalize_nuvio_streams, normalize_preferences, normalize_search_page,
+    normalize_video_list, parse_domain_overrides_input, run_extension_call,
+    run_nuvio_get_streams_with_telemetry, save_prefs_public, ExtHttpTelemetry,
 };
 use crate::repo::validate_public_http_url;
 use reqwest::Client;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_SCRIPT_BYTES: usize = 5 * 1024 * 1024;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
 const DETAIL_CACHE_TTL: Duration = Duration::from_secs(300);
+const NUVIO_STREAM_CACHE_TTL: Duration = Duration::from_secs(120);
+const DEAD_STREAM_HOST_TTL: Duration = Duration::from_secs(300);
+const MAX_DEAD_HOST_ENTRIES: usize = 256;
+const NUVIO_HEALTH_DECAY_MS: i64 = 7 * 24 * 3600 * 1000;
 const MAX_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedRepoEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub lang: String,
+    pub icon_url: String,
+    pub source_code_url: String,
+    pub base_url: String,
+    pub is_nsfw: bool,
+    pub has_cloudflare: bool,
+    pub kind: String,
+    pub description: String,
+    pub supported_types: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedRepoManifest {
+    pub repo_name: Option<String>,
+    pub entries: Vec<ParsedRepoEntry>,
+}
+
+fn resolve_repo_relative_url(base_url: Option<&reqwest::Url>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return validate_public_http_url(trimmed, "nuvio url").ok();
+    }
+    let resolved = base_url?.join(trimmed).ok()?.to_string();
+    validate_public_http_url(&resolved, "nuvio url").ok()
+}
+
+fn format_nuvio_languages(val: Option<&Value>) -> String {
+    let mut langs: Vec<String> = Vec::new();
+    match val {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let lower = s.to_ascii_lowercase();
+                    if !langs.contains(&lower) {
+                        langs.push(lower);
+                    }
+                }
+                if langs.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                langs.push(trimmed.to_ascii_lowercase());
+            }
+        }
+        _ => {}
+    }
+    if langs.is_empty() {
+        "all".to_string()
+    } else {
+        langs.join("/")
+    }
+}
+
+pub(crate) fn parse_repo_manifest_json(
+    repo_url: &str,
+    text: &str,
+) -> Result<ParsedRepoManifest, String> {
+    let val: Value = serde_json::from_str(text)
+        .map_err(|e| format!("Invalid extension repository JSON: {e}"))?;
+
+    match val {
+        Value::Array(_) => {
+            let manifests: Vec<ExtManifest> = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid anime_index.json manifest: {e}"))?;
+            let mut entries = Vec::new();
+            for m in manifests {
+                let is_js = m.source_code_language.unwrap_or(1) == 1
+                    || m.source_code_url.to_ascii_lowercase().ends_with(".js");
+                if m.is_manga || !is_js || m.source_code_url.trim().is_empty() {
+                    continue;
+                }
+                let Ok(safe_id) = sanitize_ext_id(&m.id) else {
+                    continue;
+                };
+                entries.push(ParsedRepoEntry {
+                    id: safe_id,
+                    name: m.name,
+                    version: m.version,
+                    lang: if m.lang.is_empty() {
+                        "all".to_string()
+                    } else {
+                        m.lang
+                    },
+                    icon_url: m.icon_url,
+                    source_code_url: m.source_code_url,
+                    base_url: m.base_url,
+                    is_nsfw: m.is_nsfw,
+                    has_cloudflare: m.has_cloudflare,
+                    kind: EXT_KIND_MANGAYOMI.to_string(),
+                    description: String::new(),
+                    supported_types: Vec::new(),
+                });
+            }
+            Ok(ParsedRepoManifest {
+                repo_name: None,
+                entries,
+            })
+        }
+        Value::Object(ref obj) => {
+            if let Some(scrapers) = obj.get("scrapers").and_then(Value::as_array) {
+                let repo_name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let base_url = reqwest::Url::parse(repo_url).ok();
+                let mut entries = Vec::new();
+                for scraper in scrapers {
+                    let Some(s_obj) = scraper.as_object() else {
+                        continue;
+                    };
+                    let raw_id = match s_obj.get("id") {
+                        Some(Value::String(s)) => s.trim().to_string(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    let Ok(safe_id) = build_nuvio_ext_id(&raw_id) else {
+                        continue;
+                    };
+                    let raw_path = s_obj
+                        .get("filename")
+                        .or_else(|| s_obj.get("sourceCodeUrl"))
+                        .or_else(|| s_obj.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let Some(script_url) = resolve_repo_relative_url(base_url.as_ref(), raw_path)
+                    else {
+                        continue;
+                    };
+                    let name = s_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&raw_id)
+                        .to_string();
+                    let version = s_obj
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("1.0.0")
+                        .to_string();
+                    let description = s_obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .chars()
+                        .take(240)
+                        .collect();
+                    let raw_logo = s_obj
+                        .get("logo")
+                        .or_else(|| s_obj.get("iconUrl"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let icon_url =
+                        resolve_repo_relative_url(base_url.as_ref(), raw_logo).unwrap_or_default();
+                    let lang = format_nuvio_languages(s_obj.get("contentLanguage"));
+                    let supported_types: Vec<String> = s_obj
+                        .get("supportedTypes")
+                        .or_else(|| s_obj.get("types"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .take(6)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let is_nsfw = s_obj
+                        .get("isNsfw")
+                        .or_else(|| s_obj.get("nsfw"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    entries.push(ParsedRepoEntry {
+                        id: safe_id,
+                        name,
+                        version,
+                        lang,
+                        icon_url,
+                        source_code_url: script_url,
+                        base_url: String::new(),
+                        is_nsfw,
+                        has_cloudflare: false,
+                        kind: EXT_KIND_NUVIO.to_string(),
+                        description,
+                        supported_types,
+                    });
+                }
+                if entries.is_empty() {
+                    return Err("Nuvio manifest contains no valid JavaScript scrapers".to_string());
+                }
+                return Ok(ParsedRepoManifest { repo_name, entries });
+            }
+
+            if obj.contains_key("pluginLists") || obj.contains_key("manifestVersion") {
+                return Err("This is a CloudStream Android repository (.cs3/.dex bytecode), which cannot run in WinStream's JS extension sandbox. Use Mangayomi (anime_index.json) or Nuvio (manifest.json) JS repositories here.".to_string());
+            }
+            if obj.contains_key("resources") || obj.contains_key("catalogs") {
+                return Err("This is a Stremio addon manifest. Add it in Plugins / Repos -> Add Repository instead.".to_string());
+            }
+            Err("Invalid extension repository manifest (expected Mangayomi anime_index.json array or Nuvio manifest.json with scrapers)".to_string())
+        }
+        _ => Err("Invalid extension repository manifest (expected Mangayomi anime_index.json array or Nuvio manifest.json with scrapers)".to_string()),
+    }
+}
+
+fn parse_numeric_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let stripped = v.trim().trim_start_matches(['v', 'V']);
+    let core = stripped.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_catalog_update_available(
+    installed_version: &str,
+    catalog_version: &str,
+    same_repo: bool,
+) -> bool {
+    if compare_semver(installed_version, catalog_version) {
+        return true;
+    }
+    if parse_numeric_semver(installed_version).is_some()
+        && parse_numeric_semver(catalog_version).is_some()
+    {
+        return false;
+    }
+    same_repo && !catalog_version.trim().is_empty() && installed_version.trim() != catalog_version.trim()
+}
+
+pub struct NuvioStreamsOutcome {
+    pub streams: Vec<ExtVideoSource>,
+    pub non_http_count: usize,
+    pub telemetry: ExtHttpTelemetry,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NuvioPluginHealth {
+    pub successes: u32,
+    pub consecutive_failures: u32,
+    pub attempts: u32,
+    pub last_status: Option<String>,
+    pub updated_at: i64,
+}
 
 pub struct ExtensionManager {
     base_dir: PathBuf,
     repos_file: PathBuf,
     installed_file: PathBuf,
     catalog_cache_file: PathBuf,
+    domain_overrides_file: PathBuf,
     scripts_dir: PathBuf,
     prefs_dir: PathBuf,
     cookies_dir: PathBuf,
     http: Client,
+    probe_http: Client,
     ext_clients: Mutex<HashMap<String, Client>>,
     catalog_cache: Mutex<Vec<ExtCatalogEntry>>,
     search_cache: Mutex<HashMap<String, (Instant, ExtSearchPage)>>,
     detail_cache: Mutex<HashMap<String, (Instant, ExtDetail)>>,
+    nuvio_stream_cache: Mutex<HashMap<String, (Instant, Vec<ExtVideoSource>)>>,
+    nuvio_health: Mutex<HashMap<String, NuvioPluginHealth>>,
+    dead_stream_hosts: Mutex<HashMap<String, Instant>>,
+    domain_overrides: Mutex<ExtDomainOverrides>,
+    db: Mutex<Option<crate::storage::Database>>,
 }
 
 impl ExtensionManager {
@@ -58,26 +338,80 @@ impl ExtensionManager {
             .build()
             .map_err(|e| format!("Failed initializing extension manager HTTP client: {e}"))?;
 
+        let probe_http = Client::builder()
+            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(3))
+            .redirect(crate::providers::native::public_redirect_policy(4))
+            .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .map_err(|e| format!("Failed initializing extension stream probe client: {e}"))?;
+
         let catalog_cache_file = base_dir.join("catalog_cache.json");
         let disk_cache = fs::read_to_string(&catalog_cache_file)
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<ExtCatalogEntry>>(&raw).ok())
             .unwrap_or_default();
 
+        let domain_overrides_file = base_dir.join("domain_overrides.json");
+        let disk_overrides = fs::read_to_string(&domain_overrides_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ExtDomainOverrides>(&raw).ok())
+            .unwrap_or_default();
+
         Ok(Self {
             repos_file: base_dir.join("repos.json"),
             installed_file: base_dir.join("installed.json"),
             catalog_cache_file,
+            domain_overrides_file,
             base_dir,
             scripts_dir,
             prefs_dir,
             cookies_dir,
             http,
+            probe_http,
             ext_clients: Mutex::new(HashMap::new()),
             catalog_cache: Mutex::new(disk_cache),
             search_cache: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
+            nuvio_stream_cache: Mutex::new(HashMap::new()),
+            nuvio_health: Mutex::new(HashMap::new()),
+            dead_stream_hosts: Mutex::new(HashMap::new()),
+            domain_overrides: Mutex::new(disk_overrides),
+            db: Mutex::new(None),
         })
+    }
+
+    pub fn attach_database(&self, db: crate::storage::Database) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(rows) = db.load_nuvio_plugin_health() {
+            if let Ok(mut guard) = self.nuvio_health.lock() {
+                for (id, row) in rows {
+                    let decayed_failures = if now_ms.saturating_sub(row.updated_at) > NUVIO_HEALTH_DECAY_MS {
+                        0
+                    } else {
+                        row.consecutive_failures
+                    };
+                    guard.insert(
+                        id,
+                        NuvioPluginHealth {
+                            successes: row.successes,
+                            consecutive_failures: decayed_failures,
+                            attempts: row.attempts,
+                            last_status: row.last_status,
+                            updated_at: row.updated_at,
+                        },
+                    );
+                }
+            }
+        }
+        if let Ok(mut g) = self.db.lock() {
+            *g = Some(db);
+        }
+    }
+
+    fn db_handle(&self) -> Option<crate::storage::Database> {
+        self.db.lock().ok().and_then(|g| g.clone())
     }
 
     fn invalidate_runtime_caches(&self, safe_id: &str) {
@@ -88,6 +422,177 @@ impl ExtensionManager {
         if let Ok(mut dc) = self.detail_cache.lock() {
             dc.retain(|k, _| !k.starts_with(&prefix));
         }
+        if let Ok(mut nc) = self.nuvio_stream_cache.lock() {
+            nc.retain(|k, _| !k.starts_with(&prefix));
+        }
+        if let Ok(mut nh) = self.nuvio_health.lock() {
+            nh.remove(safe_id);
+        }
+        if let Some(db) = self.db_handle() {
+            let _ = db.delete_nuvio_plugin_health(safe_id);
+        }
+    }
+
+    pub fn get_nuvio_health_snapshot(&self) -> HashMap<String, NuvioPluginHealth> {
+        self.nuvio_health
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn list_nuvio_health_entries(&self) -> Vec<NuvioPluginHealthEntry> {
+        let Ok(guard) = self.nuvio_health.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .map(|(id, h)| NuvioPluginHealthEntry {
+                id: id.clone(),
+                successes: h.successes,
+                consecutive_failures: h.consecutive_failures,
+                attempts: h.attempts,
+                last_status: h.last_status.clone(),
+                updated_at: h.updated_at,
+            })
+            .collect()
+    }
+
+    pub fn reset_all_nuvio_health(&self) {
+        if let Ok(mut guard) = self.nuvio_health.lock() {
+            guard.clear();
+        }
+        if let Ok(mut hosts) = self.dead_stream_hosts.lock() {
+            hosts.clear();
+        }
+        if let Ok(mut cache) = self.nuvio_stream_cache.lock() {
+            cache.clear();
+        }
+        if let Some(db) = self.db_handle() {
+            let _ = db.clear_all_nuvio_plugin_health();
+        }
+    }
+
+    pub fn record_nuvio_outcome_with_status(
+        &self,
+        extension_id: &str,
+        stream_count: usize,
+        failed: bool,
+        status_label: Option<&str>,
+    ) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let persisted = if let Ok(mut guard) = self.nuvio_health.lock() {
+            let entry = guard.entry(extension_id.to_string()).or_default();
+            entry.attempts = entry.attempts.saturating_add(1);
+            if stream_count > 0 {
+                entry.successes = entry.successes.saturating_add(1);
+                entry.consecutive_failures = 0;
+            } else if failed {
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            }
+            if let Some(st) = status_label.map(str::trim).filter(|s| !s.is_empty()) {
+                entry.last_status = Some(st.to_string());
+            }
+            entry.updated_at = now_ms;
+            Some(entry.clone())
+        } else {
+            None
+        };
+        if let (Some(db), Some(h)) = (self.db_handle(), persisted) {
+            let _ = db.upsert_nuvio_plugin_health(
+                extension_id,
+                h.successes,
+                h.consecutive_failures,
+                h.attempts,
+                h.last_status.as_deref(),
+            );
+        }
+    }
+
+    pub fn probe_http_client(&self) -> Client {
+        self.probe_http.clone()
+    }
+
+    pub fn is_stream_host_blocked(&self, host_key: &str) -> bool {
+        let Ok(guard) = self.dead_stream_hosts.lock() else {
+            return false;
+        };
+        guard
+            .get(host_key)
+            .is_some_and(|at| at.elapsed() < DEAD_STREAM_HOST_TTL)
+    }
+
+    pub fn mark_stream_host_blocked(&self, host_key: &str) {
+        let Ok(mut guard) = self.dead_stream_hosts.lock() else {
+            return;
+        };
+        if guard.len() >= MAX_DEAD_HOST_ENTRIES && !guard.contains_key(host_key) {
+            guard.retain(|_, at| at.elapsed() < DEAD_STREAM_HOST_TTL);
+            if guard.len() >= MAX_DEAD_HOST_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(host_key.to_string(), Instant::now());
+    }
+
+    pub fn demote_nuvio_plugin_by_name(&self, plugin_name: &str) {
+        let needle = plugin_name.trim();
+        if needle.is_empty() {
+            return;
+        }
+        let matching_ids: Vec<String> = self
+            .list_installed()
+            .into_iter()
+            .filter(|e| e.is_nuvio() && e.name.trim().eq_ignore_ascii_case(needle))
+            .map(|e| e.id)
+            .collect();
+        if matching_ids.is_empty() {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let updates: Vec<(String, NuvioPluginHealth)> = if let Ok(mut guard) = self.nuvio_health.lock() {
+            matching_ids
+                .into_iter()
+                .map(|id| {
+                    let entry = guard.entry(id.clone()).or_default();
+                    entry.attempts = entry.attempts.saturating_add(1);
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.last_status = Some("blocked".to_string());
+                    entry.updated_at = now_ms;
+                    (id, entry.clone())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(db) = self.db_handle() {
+            for (id, h) in updates {
+                let _ = db.upsert_nuvio_plugin_health(
+                    &id,
+                    h.successes,
+                    h.consecutive_failures,
+                    h.attempts,
+                    h.last_status.as_deref(),
+                );
+            }
+        }
+    }
+
+    pub fn clear_nuvio_stream_cache(&self) {
+        if let Ok(mut guard) = self.nuvio_stream_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn clear_dead_stream_hosts(&self) {
+        if let Ok(mut guard) = self.dead_stream_hosts.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn has_enabled_nuvio(&self) -> bool {
+        self.list_installed()
+            .iter()
+            .any(|e| e.enabled && e.is_nuvio())
     }
 
     fn write_bytes_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -151,7 +656,7 @@ impl ExtensionManager {
         "Extension Repository".to_string()
     }
 
-    async fn fetch_repo_manifests(&self, url: &str) -> Result<Vec<ExtManifest>, String> {
+    async fn fetch_repo_manifests(&self, url: &str) -> Result<ParsedRepoManifest, String> {
         let valid_url = validate_public_http_url(url, "repository url")?;
         let resp = self
             .http
@@ -167,30 +672,33 @@ impl ExtensionManager {
             .text()
             .await
             .map_err(|e| format!("Failed reading repo manifest: {e}"))?;
-        let parsed: Vec<ExtManifest> = serde_json::from_str(&text)
-            .map_err(|e| format!("Invalid anime_index.json manifest: {e}"))?;
-        Ok(parsed)
+        parse_repo_manifest_json(&valid_url, &text)
     }
 
     pub async fn add_repo(&self, url: String) -> Result<ExtRepo, String> {
         let valid_url = validate_public_http_url(url.trim(), "repository url")?;
-        let manifests = self.fetch_repo_manifests(&valid_url).await?;
+        let parsed = self.fetch_repo_manifests(&valid_url).await?;
         let _ = self.base_dir.exists();
         let mut repos = self.list_repos();
         let repo = ExtRepo {
-            name: Self::derive_repo_name(&valid_url),
+            name: parsed
+                .repo_name
+                .unwrap_or_else(|| Self::derive_repo_name(&valid_url)),
             url: valid_url.clone(),
             added_at: chrono::Utc::now().timestamp_millis(),
             last_fetched_at: Some(chrono::Utc::now().timestamp_millis()),
             last_error: None,
-            extension_count: manifests.len(),
+            extension_count: parsed.entries.len(),
         };
         repos.retain(|r| r.url != valid_url);
         repos.push(repo.clone());
         self.write_json_atomic(&self.repos_file, &repos)?;
         log_info(
             "ext",
-            format!("Added extension repo '{}' ({} entries)", repo.name, manifests.len()),
+            format!(
+                "Added extension repo '{}' ({} entries)",
+                repo.name, repo.extension_count
+            ),
         );
         Ok(repo)
     }
@@ -199,12 +707,12 @@ impl ExtensionManager {
         let started = Instant::now();
         let clean = url.trim().to_string();
         match self.fetch_repo_manifests(&clean).await {
-            Ok(manifests) => Ok(ExtRepoTestResult {
+            Ok(parsed) => Ok(ExtRepoTestResult {
                 ok: true,
                 url: clean,
-                extension_count: manifests.len(),
+                extension_count: parsed.entries.len(),
                 latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("Reachable — {} entries found", manifests.len()),
+                message: format!("Reachable — {} entries found", parsed.entries.len()),
             }),
             Err(err) => Ok(ExtRepoTestResult {
                 ok: false,
@@ -226,6 +734,66 @@ impl ExtensionManager {
             let _ = self.write_json_atomic(&self.catalog_cache_file, &*cache);
         }
         Ok(())
+    }
+
+    pub(crate) fn merge_catalog_slots_deterministic(
+        repos: &mut [ExtRepo],
+        slot_results: Vec<Option<Result<ParsedRepoManifest, String>>>,
+        installed_map: &HashMap<String, ExtInstalledEntry>,
+        now_ms: i64,
+    ) -> (HashMap<String, ExtCatalogEntry>, Vec<String>) {
+        let mut merged: HashMap<String, ExtCatalogEntry> = HashMap::new();
+        let mut errors: Vec<String> = Vec::new();
+        // Merge strictly in repo list order so earlier repos deterministically win ID collisions.
+        for (idx, maybe_res) in slot_results.into_iter().enumerate() {
+            let Some(res) = maybe_res else {
+                continue;
+            };
+            let repo_url = repos[idx].url.clone();
+            let repo_name = repos[idx].name.clone();
+            match res {
+                Ok(parsed) => {
+                    repos[idx].last_fetched_at = Some(now_ms);
+                    repos[idx].last_error = None;
+                    repos[idx].extension_count = parsed.entries.len();
+                    if let Some(rn) = parsed.repo_name {
+                        repos[idx].name = rn;
+                    }
+                    for m in parsed.entries {
+                        let installed_entry = installed_map.get(&m.id);
+                        let same_repo =
+                            installed_entry.is_some_and(|inst| inst.repo_url == repo_url);
+                        let update_available = installed_entry.is_some_and(|inst| {
+                            is_catalog_update_available(&inst.version, &m.version, same_repo)
+                        });
+                        merged.entry(m.id.clone()).or_insert(ExtCatalogEntry {
+                            id: m.id,
+                            name: m.name,
+                            version: m.version,
+                            lang: m.lang,
+                            icon_url: m.icon_url,
+                            source_code_url: m.source_code_url,
+                            base_url: m.base_url,
+                            is_nsfw: m.is_nsfw,
+                            has_cloudflare: m.has_cloudflare,
+                            repo_url: repo_url.clone(),
+                            installed: installed_entry.is_some(),
+                            installed_version: installed_entry.map(|i| i.version.clone()),
+                            update_available,
+                            kind: m.kind,
+                            description: m.description,
+                            supported_types: m.supported_types,
+                        });
+                    }
+                }
+                Err(err) => {
+                    repos[idx].last_fetched_at = Some(now_ms);
+                    repos[idx].last_error = Some(err.clone());
+                    errors.push(format!("{repo_name}: {err}"));
+                }
+            }
+        }
+        (merged, errors)
     }
 
     pub async fn fetch_catalog(&self) -> Result<Vec<ExtCatalogEntry>, String> {
@@ -263,71 +831,28 @@ impl ExtensionManager {
                         .text()
                         .await
                         .map_err(|e| format!("Failed reading repo manifest: {e}"))?;
-                    serde_json::from_str::<Vec<ExtManifest>>(&text)
-                        .map_err(|e| format!("Invalid anime_index.json manifest: {e}"))
+                    parse_repo_manifest_json(&valid_url, &text)
                 }
                 .await;
                 (idx, res)
             });
         }
 
-        let mut merged: HashMap<String, ExtCatalogEntry> = HashMap::new();
-        let mut errors: Vec<String> = Vec::new();
+        let mut slot_results: Vec<Option<Result<ParsedRepoManifest, String>>> =
+            (0..repos.len()).map(|_| None).collect();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         while let Some(joined) = join_set.join_next().await {
             let Ok((idx, res)) = joined else {
                 continue;
             };
-            let repo_url = repos[idx].url.clone();
-            let repo_name = repos[idx].name.clone();
-            match res {
-                Ok(manifests) => {
-                    repos[idx].last_fetched_at = Some(now_ms);
-                    repos[idx].last_error = None;
-                    repos[idx].extension_count = manifests.len();
-                    for m in manifests {
-                        let is_js = m.source_code_language.unwrap_or(1) == 1
-                            || m.source_code_url.to_ascii_lowercase().ends_with(".js");
-                        if m.is_manga || !is_js || m.source_code_url.trim().is_empty() {
-                            continue;
-                        }
-                        let Ok(safe_id) = sanitize_ext_id(&m.id) else {
-                            continue;
-                        };
-                        let installed_entry = installed_map.get(&safe_id);
-                        let update_available = installed_entry.is_some_and(|inst| {
-                            compare_semver(&inst.version, &m.version)
-                                || (!m.version.is_empty() && inst.version != m.version)
-                        });
-                        merged.entry(safe_id.clone()).or_insert(ExtCatalogEntry {
-                            id: safe_id,
-                            name: m.name,
-                            version: m.version,
-                            lang: if m.lang.is_empty() {
-                                "all".to_string()
-                            } else {
-                                m.lang
-                            },
-                            icon_url: m.icon_url,
-                            source_code_url: m.source_code_url,
-                            base_url: m.base_url,
-                            is_nsfw: m.is_nsfw,
-                            has_cloudflare: m.has_cloudflare,
-                            repo_url: repo_url.clone(),
-                            installed: installed_entry.is_some(),
-                            installed_version: installed_entry.map(|i| i.version.clone()),
-                            update_available,
-                        });
-                    }
-                }
-                Err(err) => {
-                    repos[idx].last_fetched_at = Some(now_ms);
-                    repos[idx].last_error = Some(err.clone());
-                    errors.push(format!("{repo_name}: {err}"));
-                }
+            if let Some(slot) = slot_results.get_mut(idx) {
+                *slot = Some(res);
             }
         }
+
+        let (merged, errors) =
+            Self::merge_catalog_slots_deterministic(&mut repos, slot_results, &installed_map, now_ms);
         let _ = self.write_json_atomic(&self.repos_file, &repos);
 
         if merged.is_empty() && !errors.is_empty() {
@@ -420,6 +945,9 @@ impl ExtensionManager {
             enabled: prev_enabled,
             sha256: Some(sha256_hex),
             has_backup,
+            kind: target.kind,
+            description: target.description,
+            supported_types: target.supported_types,
         };
 
         let mut list = self.list_installed();
@@ -572,6 +1100,98 @@ impl ExtensionManager {
         Ok(())
     }
 
+    fn domain_overrides_arc(&self) -> Arc<HashMap<String, String>> {
+        let map = self
+            .domain_overrides
+            .lock()
+            .map(|g| g.domains.clone())
+            .unwrap_or_default();
+        Arc::new(map)
+    }
+
+    pub fn get_domain_overrides(&self) -> ExtDomainOverrides {
+        self.domain_overrides
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn apply_domain_overrides_record(
+        &self,
+        next: ExtDomainOverrides,
+    ) -> Result<ExtDomainOverrides, String> {
+        let bytes = serde_json::to_vec_pretty(&next)
+            .map_err(|e| format!("Failed serializing domain overrides: {e}"))?;
+        self.write_bytes_atomic(&self.domain_overrides_file, &bytes)?;
+        if let Ok(mut guard) = self.domain_overrides.lock() {
+            *guard = next.clone();
+        }
+        if let Ok(mut sc) = self.search_cache.lock() {
+            sc.clear();
+        }
+        if let Ok(mut dc) = self.detail_cache.lock() {
+            dc.clear();
+        }
+        self.reset_all_nuvio_health();
+        Ok(next)
+    }
+
+    pub fn save_domain_overrides(
+        &self,
+        raw_text: &str,
+        source_url: Option<String>,
+    ) -> Result<ExtDomainOverrides, String> {
+        let domains = parse_domain_overrides_input(raw_text)?;
+        let clean_source = source_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let next = ExtDomainOverrides {
+            source_url: clean_source,
+            domains,
+            updated_at: Some(chrono::Utc::now().timestamp_millis()),
+        };
+        self.apply_domain_overrides_record(next)
+    }
+
+    pub async fn import_domain_overrides_from_url(
+        &self,
+        url: String,
+    ) -> Result<ExtDomainOverrides, String> {
+        const MAX_DOMAIN_MAP_BYTES: usize = 512 * 1024;
+        let valid_url = validate_public_http_url(&url, "domain overrides url")?;
+        let resp = self
+            .http
+            .get(&valid_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed fetching domain overrides: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Domain overrides URL returned HTTP {}",
+                resp.status()
+            ));
+        }
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_DOMAIN_MAP_BYTES {
+                return Err("Domain overrides file exceeds 512 KB limit".to_string());
+            }
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading domain overrides body: {e}"))?;
+        if bytes.len() > MAX_DOMAIN_MAP_BYTES {
+            return Err("Domain overrides file exceeds 512 KB limit".to_string());
+        }
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|_| "Domain overrides response is not valid UTF-8".to_string())?;
+        self.save_domain_overrides(&text, Some(valid_url))
+    }
+
+    pub fn clear_domain_overrides(&self) -> Result<ExtDomainOverrides, String> {
+        self.apply_domain_overrides_record(ExtDomainOverrides::default())
+    }
+
     pub fn export_repo_urls(&self) -> Vec<String> {
         self.list_repos().into_iter().map(|r| r.url).collect()
     }
@@ -667,6 +1287,12 @@ impl ExtensionManager {
         page: u32,
     ) -> Result<ExtSearchPage, String> {
         let (entry, script, prefs_path) = self.load_installed_and_script(&extension_id)?;
+        if entry.is_nuvio() {
+            return Err(format!(
+                "'{}' is a Nuvio stream resolver plugin and is used automatically when opening titles.",
+                entry.name
+            ));
+        }
         let client = self.get_or_create_client(&entry.id)?;
         let page_num = page.max(1);
         let trimmed = query.trim();
@@ -684,7 +1310,15 @@ impl ExtensionManager {
             let q_json = serde_json::to_string(trimmed).unwrap_or_else(|_| "\"\"".to_string());
             format!("__ext.search({q_json}, {page_num}, [])")
         };
-        let raw = run_extension_call(client, script, entry, prefs_path, call_expr).await?;
+        let raw = run_extension_call(
+            client,
+            script,
+            entry,
+            prefs_path,
+            call_expr,
+            self.domain_overrides_arc(),
+        )
+        .await?;
         let normalized = normalize_search_page(&raw);
         if let Ok(mut guard) = self.search_cache.lock() {
             if guard.len() >= MAX_CACHE_ENTRIES {
@@ -697,6 +1331,12 @@ impl ExtensionManager {
 
     pub async fn latest(&self, extension_id: String, page: u32) -> Result<ExtSearchPage, String> {
         let (entry, script, prefs_path) = self.load_installed_and_script(&extension_id)?;
+        if entry.is_nuvio() {
+            return Err(format!(
+                "'{}' is a Nuvio stream resolver plugin and is used automatically when opening titles.",
+                entry.name
+            ));
+        }
         let client = self.get_or_create_client(&entry.id)?;
         let page_num = page.max(1);
         let cache_key = format!("{}:latest:{page_num}", entry.id);
@@ -713,6 +1353,7 @@ impl ExtensionManager {
             entry,
             prefs_path,
             format!("__ext.getLatestUpdates({page_num})"),
+            self.domain_overrides_arc(),
         )
         .await?;
         let normalized = normalize_search_page(&raw);
@@ -727,6 +1368,9 @@ impl ExtensionManager {
 
     pub async fn get_preferences(&self, extension_id: String) -> Result<Vec<ExtPrefEntry>, String> {
         let (entry, script, prefs_path) = self.load_installed_and_script(&extension_id)?;
+        if entry.is_nuvio() {
+            return Ok(Vec::new());
+        }
         let client = self.get_or_create_client(&entry.id)?;
         let saved = load_prefs_public(&prefs_path);
         let raw = run_extension_call(
@@ -735,6 +1379,7 @@ impl ExtensionManager {
             entry,
             prefs_path,
             "__ext.getSourcePreferences()".to_string(),
+            self.domain_overrides_arc(),
         )
         .await?;
         Ok(normalize_preferences(&raw, &saved))
@@ -765,6 +1410,12 @@ impl ExtensionManager {
         url: String,
     ) -> Result<ExtDetail, String> {
         let (entry, script, prefs_path) = self.load_installed_and_script(&extension_id)?;
+        if entry.is_nuvio() {
+            return Err(format!(
+                "'{}' is a Nuvio stream resolver plugin and is used automatically when opening titles.",
+                entry.name
+            ));
+        }
         let client = self.get_or_create_client(&entry.id)?;
         let cache_key = format!("{}:detail:{url}", entry.id);
         if let Ok(guard) = self.detail_cache.lock() {
@@ -781,6 +1432,7 @@ impl ExtensionManager {
             entry,
             prefs_path,
             format!("__ext.getDetail({url_json})"),
+            self.domain_overrides_arc(),
         )
         .await?;
         let normalized = normalize_detail(&raw, &url);
@@ -799,6 +1451,12 @@ impl ExtensionManager {
         episode_url: String,
     ) -> Result<Vec<ExtVideoSource>, String> {
         let (entry, script, prefs_path) = self.load_installed_and_script(&extension_id)?;
+        if entry.is_nuvio() {
+            return Err(format!(
+                "'{}' is a Nuvio stream resolver plugin and is used automatically when opening titles.",
+                entry.name
+            ));
+        }
         let client = self.get_or_create_client(&entry.id)?;
         let url_json =
             serde_json::to_string(&episode_url).unwrap_or_else(|_| "\"\"".to_string());
@@ -808,9 +1466,89 @@ impl ExtensionManager {
             entry,
             prefs_path,
             format!("__ext.getVideoList({url_json})"),
+            self.domain_overrides_arc(),
         )
         .await?;
         Ok(normalize_video_list(&raw))
+    }
+
+    pub async fn get_nuvio_streams_detailed(
+        &self,
+        extension_id: String,
+        tmdb_id: String,
+        media_type: String,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<NuvioStreamsOutcome, String> {
+        let (entry, script, prefs_path) = self.load_installed_and_script(&extension_id)?;
+        if !entry.enabled || !entry.is_nuvio() {
+            return Ok(NuvioStreamsOutcome {
+                streams: Vec::new(),
+                non_http_count: 0,
+                telemetry: ExtHttpTelemetry::default(),
+            });
+        }
+        let cache_key = format!(
+            "{}:{}:{}:{}:{}",
+            entry.id,
+            tmdb_id,
+            media_type,
+            season.unwrap_or(0),
+            episode.unwrap_or(0)
+        );
+        if let Ok(guard) = self.nuvio_stream_cache.lock() {
+            if let Some((at, cached)) = guard.get(&cache_key) {
+                if at.elapsed() < NUVIO_STREAM_CACHE_TTL {
+                    return Ok(NuvioStreamsOutcome {
+                        streams: cached.clone(),
+                        non_http_count: 0,
+                        telemetry: ExtHttpTelemetry::default(),
+                    });
+                }
+            }
+        }
+        let client = self.get_or_create_client(&entry.id)?;
+        let report = run_nuvio_get_streams_with_telemetry(
+            client,
+            script,
+            entry,
+            prefs_path,
+            tmdb_id,
+            media_type,
+            season,
+            episode,
+            self.domain_overrides_arc(),
+        )
+        .await?;
+        let non_http_count = count_non_http_nuvio_entries(&report.value);
+        let streams = normalize_nuvio_streams(&report.value);
+        if !streams.is_empty() {
+            if let Ok(mut guard) = self.nuvio_stream_cache.lock() {
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(cache_key, (Instant::now(), streams.clone()));
+            }
+        }
+        Ok(NuvioStreamsOutcome {
+            streams,
+            non_http_count,
+            telemetry: report.telemetry,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_nuvio_streams(
+        &self,
+        extension_id: String,
+        tmdb_id: String,
+        media_type: String,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Vec<ExtVideoSource>, String> {
+        self.get_nuvio_streams_detailed(extension_id, tmdb_id, media_type, season, episode)
+            .await
+            .map(|out| out.streams)
     }
 }
 
@@ -932,5 +1670,167 @@ mod tests {
         assert_eq!(added_again, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_nuvio_mangayomi_and_rejects_cloudstream_or_stremio_manifests() {
+        let nuvio_json = r#"{
+            "name": "Sample Nuvio Repo",
+            "version": "1.0.0",
+            "scrapers": [
+                {
+                    "id": "My.Scraper 1",
+                    "name": "My Scraper",
+                    "description": "Resolves HLS links",
+                    "version": "1.2.0",
+                    "supportedTypes": ["movie", "tv"],
+                    "filename": "providers/my-scraper.js",
+                    "logo": "assets/icon.png",
+                    "contentLanguage": ["en", "hi"]
+                },
+                {
+                    "id": "ssrf-bad",
+                    "name": "Bad Local",
+                    "filename": "http://127.0.0.1/evil.js"
+                }
+            ]
+        }"#;
+        let parsed = parse_repo_manifest_json(
+            "https://example.com/repo/manifest.json",
+            nuvio_json,
+        )
+        .expect("parse nuvio");
+        assert_eq!(parsed.repo_name.as_deref(), Some("Sample Nuvio Repo"));
+        assert_eq!(parsed.entries.len(), 1);
+        let entry = &parsed.entries[0];
+        assert_eq!(entry.id, "nuvio-my-scraper-1");
+        assert_eq!(entry.kind, EXT_KIND_NUVIO);
+        assert_eq!(
+            entry.source_code_url,
+            "https://example.com/repo/providers/my-scraper.js"
+        );
+        assert_eq!(entry.icon_url, "https://example.com/repo/assets/icon.png");
+        assert_eq!(entry.lang, "en/hi");
+        assert_eq!(entry.supported_types, vec!["movie", "tv"]);
+        assert_eq!(entry.description, "Resolves HLS links");
+
+        let mangayomi_json = r#"[{
+            "id": 12345,
+            "name": "AnimeSrc",
+            "version": "0.1.0",
+            "lang": "en",
+            "sourceCodeUrl": "https://example.com/src.js",
+            "baseUrl": "https://anime.example.com"
+        }]"#;
+        let mp = parse_repo_manifest_json(
+            "https://example.com/anime_index.json",
+            mangayomi_json,
+        )
+        .expect("parse mangayomi");
+        assert_eq!(mp.entries.len(), 1);
+        assert_eq!(mp.entries[0].kind, EXT_KIND_MANGAYOMI);
+
+        let cs_err = parse_repo_manifest_json(
+            "https://example.com/repo.json",
+            r#"{"name":"CS","pluginLists":["https://example.com/plugins.json"]}"#,
+        )
+        .expect_err("reject cloudstream");
+        assert!(cs_err.contains("CloudStream"));
+
+        let stremio_err = parse_repo_manifest_json(
+            "https://example.com/manifest.json",
+            r#"{"id":"org.test","name":"Test","version":"1.0","resources":["stream"]}"#,
+        )
+        .expect_err("reject stremio");
+        assert!(stremio_err.contains("Stremio"));
+
+        // Backward-compatible deserialization of legacy installed.json entry without kind/description/supportedTypes
+        let legacy: ExtInstalledEntry = serde_json::from_str(
+            r#"{
+                "id": "999",
+                "name": "Legacy",
+                "version": "1.0.0",
+                "lang": "en",
+                "iconUrl": "",
+                "sourceCodeUrl": "https://example.com/a.js",
+                "baseUrl": "https://example.com",
+                "isNsfw": false,
+                "hasCloudflare": false,
+                "repoUrl": "https://example.com/index.json",
+                "installedAt": 1
+            }"#,
+        )
+        .expect("legacy deserialize");
+        assert_eq!(legacy.kind, EXT_KIND_MANGAYOMI);
+        assert!(!legacy.is_nuvio());
+        assert!(legacy.supported_types.is_empty());
+    }
+
+    #[test]
+    fn catalog_update_check_prevents_cross_repo_downgrades_and_normalizes_semver() {
+        assert!(is_catalog_update_available("1.0.1", "1.0.3", false));
+        assert!(is_catalog_update_available("1.0.1", "2.0", false));
+        assert!(!is_catalog_update_available("1.0.3", "1.0.1", false));
+        assert!(!is_catalog_update_available("1.0.3", "1.0.1", true));
+        assert!(!is_catalog_update_available("1.0", "1.0.0", true));
+        assert!(!is_catalog_update_available("1.0", "1.0.0", false));
+        assert!(is_catalog_update_available("nightly-a", "nightly-b", true));
+        assert!(!is_catalog_update_available("nightly-a", "nightly-b", false));
+    }
+
+    #[test]
+    fn merge_catalog_slots_prefers_earlier_repo_deterministically() {
+        let mut repos = vec![
+            ExtRepo {
+                url: "https://primary.example/manifest.json".to_string(),
+                name: "Primary".to_string(),
+                added_at: 1,
+                last_fetched_at: None,
+                last_error: None,
+                extension_count: 0,
+            },
+            ExtRepo {
+                url: "https://secondary.example/manifest.json".to_string(),
+                name: "Secondary".to_string(),
+                added_at: 2,
+                last_fetched_at: None,
+                last_error: None,
+                extension_count: 0,
+            },
+        ];
+        let mk_entry = |ver: &str, url: &str| ParsedRepoEntry {
+            id: "nuvio-demo".to_string(),
+            name: "Demo".to_string(),
+            version: ver.to_string(),
+            lang: "en".to_string(),
+            icon_url: String::new(),
+            source_code_url: url.to_string(),
+            base_url: String::new(),
+            is_nsfw: false,
+            has_cloudflare: false,
+            kind: EXT_KIND_NUVIO.to_string(),
+            description: String::new(),
+            supported_types: vec!["movie".to_string()],
+        };
+        let slots = vec![
+            Some(Ok(ParsedRepoManifest {
+                repo_name: Some("Primary Repo".to_string()),
+                entries: vec![mk_entry("1.0.3", "https://primary.example/demo.js")],
+            })),
+            Some(Ok(ParsedRepoManifest {
+                repo_name: Some("Secondary Repo".to_string()),
+                entries: vec![mk_entry("1.0.1", "https://secondary.example/demo.js")],
+            })),
+        ];
+        let (merged, errors) = ExtensionManager::merge_catalog_slots_deterministic(
+            &mut repos,
+            slots,
+            &HashMap::new(),
+            1234,
+        );
+        assert!(errors.is_empty());
+        let picked = merged.get("nuvio-demo").expect("merged entry");
+        assert_eq!(picked.version, "1.0.3");
+        assert_eq!(picked.repo_url, "https://primary.example/manifest.json");
     }
 }

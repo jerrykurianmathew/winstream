@@ -1,5 +1,5 @@
-use aes::cipher::block_padding::Pkcs7;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::block_padding::{NoPadding, Pkcs7};
+use aes::cipher::{BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -8,6 +8,8 @@ use sha2::Sha256;
 
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+type Aes192CbcDec = cbc::Decryptor<aes::Aes192>;
+type Aes192CbcEnc = cbc::Encryptor<aes::Aes192>;
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type HmacSha256 = Hmac<Sha256>;
@@ -185,7 +187,7 @@ pub fn sha256_hex(input: &str) -> String {
 }
 
 pub fn hmac_sha256_hex(key: &str, message: &str) -> String {
-    let Ok(mut mac) = HmacSha256::new_from_slice(key.as_bytes()) else {
+    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) else {
         return String::new();
     };
     mac.update(message.as_bytes());
@@ -325,6 +327,255 @@ pub fn encrypt_aes_cbc(plaintext: &str, key_str: &str, iv_str: &str) -> String {
     }
 }
 
+pub fn md5_raw_hex(data_hex: &str) -> String {
+    let Ok(bytes) = hex::decode(data_hex.trim()) else {
+        return String::new();
+    };
+    let mut hasher = Md5::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn sha256_raw_hex(data_hex: &str) -> String {
+    let Ok(bytes) = hex::decode(data_hex.trim()) else {
+        return String::new();
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn hmac_sha256_raw_hex(key_hex: &str, msg_hex: &str) -> String {
+    let (Ok(key), Ok(msg)) = (hex::decode(key_hex.trim()), hex::decode(msg_hex.trim())) else {
+        return String::new();
+    };
+    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(&key) else {
+        return String::new();
+    };
+    mac.update(&msg);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn pkcs7_unpad_bytes(data: &[u8]) -> Option<&[u8]> {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return None;
+    }
+    let pad = *data.last()? as usize;
+    if pad == 0 || pad > 16 || pad > data.len() {
+        return None;
+    }
+    if data[data.len() - pad..].iter().all(|&b| b as usize == pad) {
+        Some(&data[..data.len() - pad])
+    } else {
+        None
+    }
+}
+
+fn pkcs7_pad_bytes(plain: &[u8]) -> Vec<u8> {
+    let pad = 16 - (plain.len() % 16);
+    let mut out = Vec::with_capacity(plain.len() + pad);
+    out.extend_from_slice(plain);
+    out.resize(plain.len() + pad, pad as u8);
+    out
+}
+
+pub fn decrypt_aes_raw_hex(
+    ct_hex: &str,
+    key_hex: &str,
+    iv_hex: &str,
+    mode: &str,
+    nopad: bool,
+) -> String {
+    let (Ok(mut data), Ok(kb)) = (hex::decode(ct_hex.trim()), hex::decode(key_hex.trim())) else {
+        return String::new();
+    };
+    if data.is_empty() || data.len() % 16 != 0 {
+        return String::new();
+    }
+    let iv_bytes = hex::decode(iv_hex.trim()).unwrap_or_default();
+    let mut iv = [0u8; 16];
+    let copy_iv = iv_bytes.len().min(16);
+    iv[..copy_iv].copy_from_slice(&iv_bytes[..copy_iv]);
+
+    if mode.trim().eq_ignore_ascii_case("ECB") {
+        if kb.len() <= 16 {
+            let mut key = [0u8; 16];
+            key[..kb.len()].copy_from_slice(&kb);
+            let cipher = aes::Aes128::new_from_slice(&key).expect("16-byte key");
+            for chunk in data.as_chunks_mut::<16>().0 {
+                cipher.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
+            }
+        } else if kb.len() <= 24 {
+            let mut key = [0u8; 24];
+            key[..kb.len()].copy_from_slice(&kb);
+            let cipher = aes::Aes192::new_from_slice(&key).expect("24-byte key");
+            for chunk in data.as_chunks_mut::<16>().0 {
+                cipher.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
+            }
+        } else {
+            let mut key = [0u8; 32];
+            let copy_k = kb.len().min(32);
+            key[..copy_k].copy_from_slice(&kb[..copy_k]);
+            let cipher = aes::Aes256::new_from_slice(&key).expect("32-byte key");
+            for chunk in data.as_chunks_mut::<16>().0 {
+                cipher.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
+            }
+        }
+        if nopad {
+            hex::encode(&data)
+        } else {
+            pkcs7_unpad_bytes(&data).map(hex::encode).unwrap_or_default()
+        }
+    } else if kb.len() <= 16 {
+        let mut key = [0u8; 16];
+        key[..kb.len()].copy_from_slice(&kb);
+        let Ok(dec) = Aes128CbcDec::new_from_slices(&key, &iv) else {
+            return String::new();
+        };
+        let res = if nopad {
+            dec.decrypt_padded_mut::<NoPadding>(&mut data)
+        } else {
+            dec.decrypt_padded_mut::<Pkcs7>(&mut data)
+        };
+        res.map(hex::encode).unwrap_or_default()
+    } else if kb.len() <= 24 {
+        let mut key = [0u8; 24];
+        key[..kb.len()].copy_from_slice(&kb);
+        let Ok(dec) = Aes192CbcDec::new_from_slices(&key, &iv) else {
+            return String::new();
+        };
+        let res = if nopad {
+            dec.decrypt_padded_mut::<NoPadding>(&mut data)
+        } else {
+            dec.decrypt_padded_mut::<Pkcs7>(&mut data)
+        };
+        res.map(hex::encode).unwrap_or_default()
+    } else {
+        let mut key = [0u8; 32];
+        let copy_k = kb.len().min(32);
+        key[..copy_k].copy_from_slice(&kb[..copy_k]);
+        let Ok(dec) = Aes256CbcDec::new_from_slices(&key, &iv) else {
+            return String::new();
+        };
+        let res = if nopad {
+            dec.decrypt_padded_mut::<NoPadding>(&mut data)
+        } else {
+            dec.decrypt_padded_mut::<Pkcs7>(&mut data)
+        };
+        res.map(hex::encode).unwrap_or_default()
+    }
+}
+
+pub fn encrypt_aes_raw_hex(
+    pt_hex: &str,
+    key_hex: &str,
+    iv_hex: &str,
+    mode: &str,
+    nopad: bool,
+) -> String {
+    let (Ok(plain_bytes), Ok(kb)) = (hex::decode(pt_hex.trim()), hex::decode(key_hex.trim())) else {
+        return String::new();
+    };
+    if nopad && plain_bytes.len() % 16 != 0 {
+        return String::new();
+    }
+    let iv_bytes = hex::decode(iv_hex.trim()).unwrap_or_default();
+    let mut iv = [0u8; 16];
+    let copy_iv = iv_bytes.len().min(16);
+    iv[..copy_iv].copy_from_slice(&iv_bytes[..copy_iv]);
+
+    if mode.trim().eq_ignore_ascii_case("ECB") {
+        let mut buf = if nopad {
+            plain_bytes.clone()
+        } else {
+            pkcs7_pad_bytes(&plain_bytes)
+        };
+        if kb.len() <= 16 {
+            let mut key = [0u8; 16];
+            key[..kb.len()].copy_from_slice(&kb);
+            let cipher = aes::Aes128::new_from_slice(&key).expect("16-byte key");
+            for chunk in buf.as_chunks_mut::<16>().0 {
+                cipher.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
+            }
+        } else if kb.len() <= 24 {
+            let mut key = [0u8; 24];
+            key[..kb.len()].copy_from_slice(&kb);
+            let cipher = aes::Aes192::new_from_slice(&key).expect("24-byte key");
+            for chunk in buf.as_chunks_mut::<16>().0 {
+                cipher.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
+            }
+        } else {
+            let mut key = [0u8; 32];
+            let copy_k = kb.len().min(32);
+            key[..copy_k].copy_from_slice(&kb[..copy_k]);
+            let cipher = aes::Aes256::new_from_slice(&key).expect("32-byte key");
+            for chunk in buf.as_chunks_mut::<16>().0 {
+                cipher.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
+            }
+        }
+        return hex::encode(buf);
+    }
+
+    let mut buf = if nopad {
+        plain_bytes.clone()
+    } else {
+        let mut b = vec![0u8; plain_bytes.len() + 16];
+        b[..plain_bytes.len()].copy_from_slice(&plain_bytes);
+        b
+    };
+
+    if kb.len() <= 16 {
+        let mut key = [0u8; 16];
+        key[..kb.len()].copy_from_slice(&kb);
+        let Ok(enc) = Aes128CbcEnc::new_from_slices(&key, &iv) else {
+            return String::new();
+        };
+        let res = if nopad {
+            enc.encrypt_padded_mut::<NoPadding>(&mut buf, plain_bytes.len())
+        } else {
+            enc.encrypt_padded_mut::<Pkcs7>(&mut buf, plain_bytes.len())
+        };
+        res.map(hex::encode).unwrap_or_default()
+    } else if kb.len() <= 24 {
+        let mut key = [0u8; 24];
+        key[..kb.len()].copy_from_slice(&kb);
+        let Ok(enc) = Aes192CbcEnc::new_from_slices(&key, &iv) else {
+            return String::new();
+        };
+        let res = if nopad {
+            enc.encrypt_padded_mut::<NoPadding>(&mut buf, plain_bytes.len())
+        } else {
+            enc.encrypt_padded_mut::<Pkcs7>(&mut buf, plain_bytes.len())
+        };
+        res.map(hex::encode).unwrap_or_default()
+    } else {
+        let mut key = [0u8; 32];
+        let copy_k = kb.len().min(32);
+        key[..copy_k].copy_from_slice(&kb[..copy_k]);
+        let Ok(enc) = Aes256CbcEnc::new_from_slices(&key, &iv) else {
+            return String::new();
+        };
+        let res = if nopad {
+            enc.encrypt_padded_mut::<NoPadding>(&mut buf, plain_bytes.len())
+        } else {
+            enc.encrypt_padded_mut::<Pkcs7>(&mut buf, plain_bytes.len())
+        };
+        res.map(hex::encode).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +610,40 @@ mod tests {
             decrypt_aes_cbc(&raw_ct, "i?LMTAx0Q6,:}50U", "W0;27ToaUpl_P%'c"),
             "hello aes"
         );
+    }
+
+    #[test]
+    fn raw_hex_crypto_and_aes_preserve_non_utf8_binary_bytes() {
+        let bin_msg_hex = "00ff80a50102030405060708090a0b0c";
+        assert_eq!(md5_raw_hex(&hex::encode("abc")), md5_hex("abc"));
+        assert_eq!(sha256_raw_hex(&hex::encode("abc")), sha256_hex("abc"));
+        assert_eq!(
+            hmac_sha256_raw_hex(&hex::encode("key"), &hex::encode("msg")),
+            hmac_sha256_hex("key", "msg")
+        );
+
+        // Non-UTF8 keys/IVs containing bytes 0x80..=0xFF
+        let key128 = "8081828384858687fffe001122334455";
+        let key192 = "8081828384858687fffe0011223344559091929394959697";
+        let key256 = "8081828384858687fffe0011223344559091929394959697a0a1a2a3a4a5a6a7";
+        let iv_hex = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+
+        for key in [key128, key192, key256] {
+            let ct = encrypt_aes_raw_hex(bin_msg_hex, key, iv_hex, "CBC", false);
+            assert!(!ct.is_empty());
+            assert_eq!(decrypt_aes_raw_hex(&ct, key, iv_hex, "CBC", false), bin_msg_hex);
+        }
+
+        let ecb_ct = encrypt_aes_raw_hex(bin_msg_hex, key128, "", "ECB", false);
+        assert!(!ecb_ct.is_empty());
+        assert_eq!(decrypt_aes_raw_hex(&ecb_ct, key128, "", "ECB", false), bin_msg_hex);
+
+        let ecb_nopad = encrypt_aes_raw_hex(bin_msg_hex, key128, "", "ECB", true);
+        assert_eq!(ecb_nopad.len(), bin_msg_hex.len());
+        assert_eq!(decrypt_aes_raw_hex(&ecb_nopad, key128, "", "ECB", true), bin_msg_hex);
+
+        // Empty or non-block-aligned ciphertext fails cleanly
+        assert_eq!(decrypt_aes_raw_hex("", key128, iv_hex, "CBC", false), "");
+        assert_eq!(decrypt_aes_raw_hex("aabb", key128, iv_hex, "CBC", false), "");
     }
 }

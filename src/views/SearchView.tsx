@@ -30,11 +30,14 @@ import {
   type ProviderInfo,
   type ProviderMediaItem,
 } from "../lib/tauriApi";
+import { searchStremioCatalogs } from "../lib/tauri";
+import type { CatalogItem } from "../types/media";
 import {
   EXTENSIONS_UPDATED_EVENT,
   extLatest,
   extListInstalled,
   extSearch,
+  isNuvioExtension,
   type ExtInstalledEntry,
   type ExtSearchItem,
 } from "../types/extensions";
@@ -147,6 +150,8 @@ export function SearchView() {
   const [rawGlobalExtResults, setRawGlobalExtResults] = useState<
     Array<{ ext: ExtInstalledEntry; items: ExtSearchItem[]; error: string | null; loading: boolean }>
   >([]);
+  const [liveCatalogItems, setLiveCatalogItems] = useState<CatalogItem[]>([]);
+  const [liveCatalogLoading, setLiveCatalogLoading] = useState(false);
   const [selectedGlobalExtDetail, setSelectedGlobalExtDetail] = useState<{
     ext: ExtInstalledEntry;
     item: ExtSearchItem;
@@ -217,7 +222,9 @@ export function SearchView() {
 
   const loadExtensions = useCallback(async () => {
     try {
-      const list = (await extListInstalled()).filter((e) => e.enabled !== false);
+      const list = (await extListInstalled()).filter(
+        (e) => e.enabled !== false && !isNuvioExtension(e)
+      );
       const enabledIds = new Set(list.map((e) => e.id));
       setExtensions(list);
       setRawGlobalExtResults((cur) =>
@@ -521,6 +528,54 @@ export function SearchView() {
     [globalProviderResults]
   );
 
+  // Live Stremio/Cinemeta catalog search so any title is discoverable beyond cached Home items
+  useEffect(() => {
+    const trimmed = debouncedQuery.trim();
+    if (selectedProviderId !== "catalog" || trimmed.length < 2) {
+      setLiveCatalogItems([]);
+      setLiveCatalogLoading(false);
+      return;
+    }
+    let active = true;
+    setLiveCatalogLoading(true);
+    void searchStremioCatalogs(trimmed, categoryFilter, 36)
+      .then((items) => {
+        if (active) setLiveCatalogItems(items);
+      })
+      .catch(() => {
+        if (active) setLiveCatalogItems([]);
+      })
+      .finally(() => {
+        if (active) setLiveCatalogLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedProviderId, debouncedQuery, categoryFilter]);
+
+  const mergedCatalog = useMemo(() => {
+    if (!debouncedQuery.trim() || liveCatalogItems.length === 0) {
+      return catalog;
+    }
+    const seen = new Set<string>();
+    const out: CatalogItem[] = [];
+    for (const item of catalog) {
+      const key = `${item.pluginId}:${item.itemId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(item);
+      }
+    }
+    for (const item of liveCatalogItems) {
+      const key = `${item.pluginId}:${item.itemId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [catalog, liveCatalogItems, debouncedQuery]);
+
   const failedGlobalSources = useMemo(() => {
     const out: Array<{
       key: string;
@@ -570,7 +625,7 @@ export function SearchView() {
               ? extItems.length
               : activeProvider
                 ? providerItems.length
-                : catalog.length + globalProviderTotal + globalExtTotal}
+                : mergedCatalog.length + globalProviderTotal + globalExtTotal}
           </span>
         </div>
 
@@ -822,6 +877,32 @@ export function SearchView() {
 
           <LanguageFilterBanner />
 
+          {/* Catalog & Cinemeta Results (shown FIRST so movie/series hits appear above anime extensions) */}
+          {debouncedQuery.trim().length >= 2 && liveCatalogLoading && (
+            <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+              <span>Searching Cinemeta &amp; catalogs...</span>
+            </div>
+          )}
+
+          {bootstrapping || catalogLoading ? (
+            <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
+          ) : mergedCatalog.length > 0 ? (
+            <div className="space-y-3">
+              {(globalProviderTotal > 0 || globalExtTotal > 0 || liveCatalogItems.length > 0) && (
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[14px] font-semibold text-[#fafafa]">
+                    Catalog &amp; Cinemeta
+                  </h2>
+                  <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                    {mergedCatalog.length}
+                  </span>
+                </div>
+              )}
+              <MediaGrid items={mergedCatalog} />
+            </div>
+          ) : null}
+
           {/* Unified Provider Results */}
           {debouncedQuery.trim() && globalProvidersLoading && (
             <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
@@ -936,14 +1017,14 @@ export function SearchView() {
             </div>
           )}
 
-          {/* Local Catalog Results */}
-          {bootstrapping || catalogLoading ? (
-            <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
-          ) : catalog.length === 0 ? (
+          {!bootstrapping &&
+            !catalogLoading &&
+            !liveCatalogLoading &&
+            mergedCatalog.length === 0 &&
             globalProviderTotal === 0 &&
             globalExtTotal === 0 &&
             !globalProvidersLoading &&
-            !globalExtLoading ? (
+            !globalExtLoading && (
               <EmptyState
                 icon={Search}
                 title="No matching streams"
@@ -957,20 +1038,7 @@ export function SearchView() {
                   }
                 }}
               />
-            ) : null
-          ) : (
-            <div className="space-y-3">
-              {(globalProviderTotal > 0 || globalExtTotal > 0) && (
-                <div className="flex items-center gap-2">
-                  <h2 className="text-[14px] font-semibold text-[#fafafa]">Local Catalog</h2>
-                  <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-                    {catalog.length}
-                  </span>
-                </div>
-              )}
-              <MediaGrid items={catalog} />
-            </div>
-          )}
+            )}
         </div>
       ) : (
         <div className="space-y-4">

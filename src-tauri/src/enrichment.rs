@@ -1,23 +1,59 @@
 use crate::commands::AppState;
-use crate::diagnostics::log_warn;
+use crate::diagnostics::{log_warn, redact_secrets};
+use crate::models::{
+    AspectRatio, EpisodeDetail, ExternalIds, MediaCategory, MediaItem, QualityBadge, SeasonDetail,
+    StreamType,
+};
 use crate::repo::{sanitize_headers, validate_http_url};
+use crate::secrets::{SecretStore, TMDB_API_KEY_SECRET};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::State;
 
 const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
+const TMDB_API_BASE: &str = "https://api.themoviedb.org/3";
+const TMDB_IMG_POSTER: &str = "https://image.tmdb.org/t/p/w500";
+const TMDB_IMG_BACKDROP: &str = "https://image.tmdb.org/t/p/w1280";
+const TMDB_ENV_VAR: &str = "WINSTREAM_TMDB_API_KEY";
 const ANISKIP_BASE: &str = "https://api.aniskip.com/v2/skip-times";
 const METADATA_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const TMDB_CACHE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbConfigStatus {
+    pub configured: bool,
+    pub source: String,
+    pub auth_kind: String,
+    pub masked_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TmdbFullDetail {
+    pub enriched: EnrichedMetadata,
+    pub poster_url: Option<String>,
+    pub seasons: Vec<SeasonDetail>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrichedMetadata {
     pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
     pub rating: Option<String>,
     pub runtime: Option<String>,
     pub backdrop_url: Option<String>,
@@ -169,6 +205,15 @@ fn extract_string_vec(val: Option<&Value>, limit: usize) -> Vec<String> {
 }
 
 fn parse_cinemeta_detail(meta: &Value, imdb_id: String) -> EnrichedMetadata {
+    let tmdb_id = meta
+        .get("moviedb_id")
+        .or_else(|| meta.get("tmdb_id"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .filter(|&n| n > 0);
     let rating = meta
         .get("imdbRating")
         .and_then(|v| match v {
@@ -229,6 +274,7 @@ fn parse_cinemeta_detail(meta: &Value, imdb_id: String) -> EnrichedMetadata {
 
     EnrichedMetadata {
         imdb_id: Some(imdb_id),
+        tmdb_id,
         rating,
         runtime,
         backdrop_url,
@@ -422,6 +468,861 @@ pub async fn resolve_metadata_for_title(
     Some(detail)
 }
 
+pub fn normalize_cinemeta_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tv" | "series" | "anime" | "show" => "series",
+        _ => "movie",
+    }
+}
+
+pub fn cache_tmdb_id(
+    db: &crate::storage::Database,
+    stremio_type: &str,
+    imdb_id: &str,
+    tmdb_id: u64,
+) {
+    let tt = imdb_id.trim();
+    if !tt.starts_with("tt") || tmdb_id == 0 {
+        return;
+    }
+    let key = format!("tmdb:{}:{tt}", normalize_cinemeta_type(stremio_type));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let _ = db.set_external_cache(&key, &tmdb_id.to_string(), now_ms);
+}
+
+fn parse_tmdb_from_item_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 5 || !trimmed[..5].eq_ignore_ascii_case("tmdb:") {
+        return None;
+    }
+    trimmed[5..]
+        .split(':')
+        .next()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
+pub fn validate_tmdb_credential(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("TMDB API key cannot be empty".to_string());
+    }
+    if trimmed.len() < 16 || trimmed.len() > 1024 {
+        return Err("TMDB credential length looks invalid (expected 16–1024 chars)".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("TMDB credential must not contain spaces or control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn detect_tmdb_auth_kind(cred: &str) -> &'static str {
+    if cred.starts_with("eyJ") || cred.len() > 64 || cred.contains('.') {
+        "v4_bearer"
+    } else {
+        "v3_key"
+    }
+}
+
+pub fn mask_tmdb_credential(cred: &str) -> String {
+    let chars: Vec<char> = cred.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+pub fn load_tmdb_credential(secrets: &Arc<dyn SecretStore>) -> (Option<String>, &'static str) {
+    if let Ok(Some(val)) = secrets.get_secret(TMDB_API_KEY_SECRET) {
+        if let Ok(valid) = validate_tmdb_credential(&val) {
+            return (Some(valid), "secretStore");
+        }
+    }
+    if let Ok(env_val) = std::env::var(TMDB_ENV_VAR) {
+        if let Ok(valid) = validate_tmdb_credential(&env_val) {
+            return (Some(valid), "env");
+        }
+    }
+    (None, "none")
+}
+
+async fn tmdb_get_json(
+    client: &Client,
+    cred: &str,
+    path: &str,
+    query_pairs: &[(&str, String)],
+) -> Result<Value, String> {
+    let mut url = url::Url::parse(&format!("{TMDB_API_BASE}{path}"))
+        .map_err(|e| format!("Invalid TMDB request URL: {e}"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in query_pairs {
+            qp.append_pair(k, v);
+        }
+        if detect_tmdb_auth_kind(cred) == "v3_key" {
+            qp.append_pair("api_key", cred);
+        }
+    }
+    let mut req = client.get(url).timeout(Duration::from_secs(6));
+    if detect_tmdb_auth_kind(cred) == "v4_bearer" {
+        req = req.bearer_auth(cred);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| redact_secrets(&format!("TMDB request failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("TMDB returned HTTP {}", status.as_u16()));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| redact_secrets(&format!("TMDB JSON decode failed: {e}")))
+}
+
+fn tmdb_image_url(base: &str, path: Option<&str>) -> Option<String> {
+    let p = path?.trim();
+    if p.is_empty() || !p.starts_with('/') {
+        return None;
+    }
+    Some(format!("{base}{p}"))
+}
+
+pub fn parse_tmdb_detail_json(body: &Value, media_type: &str) -> TmdbFullDetail {
+    let is_tv = matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "tv" | "series" | "anime" | "show"
+    );
+    let tmdb_id = body.get("id").and_then(Value::as_u64).filter(|&n| n > 0);
+    let imdb_id = body
+        .get("external_ids")
+        .and_then(|e| e.get("imdb_id"))
+        .or_else(|| body.get("imdb_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"))
+        .map(ToString::to_string);
+    let rating = body
+        .get("vote_average")
+        .and_then(Value::as_f64)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| format!("{v:.1}"));
+    let runtime_mins = body
+        .get("runtime")
+        .and_then(Value::as_u64)
+        .filter(|&m| m > 0)
+        .or_else(|| {
+            body.get("episode_run_time")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(Value::as_u64))
+                .filter(|&m| m > 0)
+        });
+    let runtime = runtime_mins.map(|m| format!("{m} min"));
+    let poster_url = tmdb_image_url(TMDB_IMG_POSTER, body.get("poster_path").and_then(Value::as_str));
+    let backdrop_url = tmdb_image_url(
+        TMDB_IMG_BACKDROP,
+        body.get("backdrop_path").and_then(Value::as_str),
+    );
+    let description = body
+        .get("overview")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let year = extract_year_from_release(
+        body.get("release_date")
+            .or_else(|| body.get("first_air_date"))
+            .and_then(Value::as_str),
+    );
+    let genres: Vec<String> = body
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    let country = body
+        .get("origin_country")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first().and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|code| {
+            if code.eq_ignore_ascii_case("JP") {
+                "Japan".to_string()
+            } else {
+                code.to_string()
+            }
+        })
+        .or_else(|| {
+            body.get("production_countries")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("name").and_then(Value::as_str))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let is_anime = is_japanese_animation(&genres, country.as_deref());
+    let cast: Vec<String> = body
+        .get("credits")
+        .and_then(|c| c.get("cast"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("name").and_then(Value::as_str))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let directors: Vec<String> = if is_tv {
+        body.get("created_by")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.get("name").and_then(Value::as_str))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        body.get("credits")
+            .and_then(|c| c.get("crew"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|p| {
+                        p.get("job")
+                            .and_then(Value::as_str)
+                            .is_some_and(|j| j.eq_ignore_ascii_case("Director"))
+                    })
+                    .filter_map(|p| p.get("name").and_then(Value::as_str))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let trailer_url = body
+        .get("videos")
+        .and_then(|v| v.get("results"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            let pick = arr
+                .iter()
+                .find(|v| {
+                    v.get("site").and_then(Value::as_str) == Some("YouTube")
+                        && v.get("type").and_then(Value::as_str) == Some("Trailer")
+                        && v.get("official").and_then(Value::as_bool) == Some(true)
+                })
+                .or_else(|| {
+                    arr.iter().find(|v| {
+                        v.get("site").and_then(Value::as_str) == Some("YouTube")
+                            && matches!(
+                                v.get("type").and_then(Value::as_str),
+                                Some("Trailer" | "Teaser")
+                            )
+                    })
+                })?;
+            let key = pick.get("key").and_then(Value::as_str)?.trim();
+            if !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                Some(format!("https://www.youtube.com/watch?v={key}"))
+            } else {
+                None
+            }
+        });
+
+    let mut seasons = Vec::new();
+    if is_tv {
+        let video_base = imdb_id
+            .clone()
+            .or_else(|| tmdb_id.map(|id| format!("tmdb:{id}")));
+        if let (Some(base), Some(raw_seasons)) = (
+            video_base,
+            body.get("seasons").and_then(Value::as_array),
+        ) {
+            for s in raw_seasons {
+                let s_num = s.get("season_number").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let ep_count = s
+                    .get("episode_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(200) as u32;
+                if s_num == 0 || ep_count == 0 {
+                    continue;
+                }
+                let s_title = s
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| Some(format!("Season {s_num}")));
+                let episodes: Vec<EpisodeDetail> = (1..=ep_count)
+                    .map(|ep| EpisodeDetail {
+                        season_number: s_num,
+                        episode_number: ep,
+                        episode_key: format!("S{s_num:02}E{ep:02}"),
+                        title: format!("Episode {ep}"),
+                        duration_label: None,
+                        sources: Vec::new(),
+                        position_secs: 0.0,
+                        duration_secs: 0.0,
+                        completed: false,
+                        stremio_video_id: Some(format!("{base}:{s_num}:{ep}")),
+                    })
+                    .collect();
+                seasons.push(SeasonDetail {
+                    season_number: s_num,
+                    title: s_title,
+                    episodes,
+                });
+            }
+            seasons.sort_by_key(|s| s.season_number);
+        }
+    }
+
+    TmdbFullDetail {
+        enriched: EnrichedMetadata {
+            imdb_id,
+            tmdb_id,
+            rating,
+            runtime,
+            backdrop_url,
+            description,
+            year,
+            genres,
+            country,
+            is_anime,
+            cast,
+            directors,
+            trailer_url,
+        },
+        poster_url,
+        seasons,
+    }
+}
+
+pub fn parse_tmdb_search_item(item: &Value, fallback_type: &str) -> Option<MediaItem> {
+    let media_type = item
+        .get("media_type")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_type)
+        .trim()
+        .to_ascii_lowercase();
+    if media_type == "person" {
+        return None;
+    }
+    let is_tv = matches!(media_type.as_str(), "tv" | "series");
+    let id = item.get("id").and_then(Value::as_u64).filter(|&n| n > 0)?;
+    let title = item
+        .get("title")
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let poster_url = tmdb_image_url(TMDB_IMG_POSTER, item.get("poster_path").and_then(Value::as_str));
+    let backdrop_url = tmdb_image_url(
+        TMDB_IMG_BACKDROP,
+        item.get("backdrop_path").and_then(Value::as_str),
+    );
+    let year = extract_year_from_release(
+        item.get("release_date")
+            .or_else(|| item.get("first_air_date"))
+            .and_then(Value::as_str),
+    );
+    let rating = item
+        .get("vote_average")
+        .and_then(Value::as_f64)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| format!("{v:.1}"));
+    let description = item
+        .get("overview")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(1000).collect());
+
+    let category = if is_tv {
+        MediaCategory::Series
+    } else {
+        MediaCategory::Movies
+    };
+    let stremio_type = if is_tv { "series" } else { "movie" };
+
+    Some(MediaItem {
+        id: format!("tmdb:{id}"),
+        title: title.to_string(),
+        category,
+        stream_url: None,
+        stream_type: Some(StreamType::Hls),
+        quality: QualityBadge::Hls,
+        sources: None,
+        seasons: None,
+        poster_url,
+        aspect_ratio: AspectRatio::Poster,
+        description,
+        year,
+        duration_label: None,
+        external_ids: Some(ExternalIds {
+            tmdb_id: Some(id),
+            ..Default::default()
+        }),
+        section: Some(crate::storage::SEARCH_CACHE_SECTION.to_string()),
+        backdrop_url,
+        rating,
+        genres: Vec::new(),
+        audio_languages: Vec::new(),
+        stremio_type: Some(stremio_type.to_string()),
+    })
+}
+
+async fn find_tmdb_id_via_api(
+    client: &Client,
+    cred: &str,
+    imdb_id: Option<&str>,
+    title: &str,
+    year: Option<i32>,
+    is_tv: bool,
+) -> Option<u64> {
+    if let Some(tt) = imdb_id.map(str::trim).filter(|s| s.starts_with("tt")) {
+        let path = format!("/find/{tt}");
+        if let Ok(body) = tmdb_get_json(
+            client,
+            cred,
+            &path,
+            &[("external_source", "imdb_id".to_string())],
+        )
+        .await
+        {
+            let first_key = if is_tv { "tv_results" } else { "movie_results" };
+            let second_key = if is_tv { "movie_results" } else { "tv_results" };
+            let found = body
+                .get(first_key)
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .or_else(|| {
+                    body.get(second_key)
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                })
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0);
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+
+    let norm_title = normalize_title_for_match(title);
+    if norm_title.len() < 2 {
+        return None;
+    }
+    let endpoint = if is_tv { "/search/tv" } else { "/search/movie" };
+    let mut qp = vec![("query", title.trim().to_string())];
+    if let Some(y) = year {
+        qp.push((if is_tv { "first_air_date_year" } else { "year" }, y.to_string()));
+    }
+    let body = tmdb_get_json(client, cred, endpoint, &qp).await.ok()?;
+    let results = body.get("results").and_then(Value::as_array)?;
+    results
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(Value::as_u64).filter(|&n| n > 0)?;
+            let name = m.get("title").or_else(|| m.get("name")).and_then(Value::as_str)?;
+            let norm_name = normalize_title_for_match(name);
+            let m_year = extract_year_from_release(
+                m.get("release_date")
+                    .or_else(|| m.get("first_air_date"))
+                    .and_then(Value::as_str),
+            );
+            let mut score = 0i32;
+            if norm_name == norm_title {
+                score += 100;
+            } else if norm_name.starts_with(&norm_title) || norm_title.starts_with(&norm_name) {
+                score += 60;
+            } else if norm_name.contains(&norm_title) {
+                score += 30;
+            } else {
+                return None;
+            }
+            if let (Some(want), Some(got)) = (year, m_year) {
+                if want == got {
+                    score += 40;
+                } else if (want - got).abs() == 1 {
+                    score += 15;
+                }
+            }
+            Some((score, id))
+        })
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, id)| id)
+}
+
+pub async fn fetch_tmdb_detail_for_item(
+    db: &crate::storage::Database,
+    secrets: &Arc<dyn SecretStore>,
+    tmdb_id: Option<u64>,
+    imdb_id: Option<&str>,
+    title: &str,
+    year: Option<i32>,
+    category: MediaCategory,
+) -> Option<TmdbFullDetail> {
+    if category == MediaCategory::Live {
+        return None;
+    }
+    let (Some(cred), _) = load_tmdb_credential(secrets) else {
+        return None;
+    };
+    let client = shared_client().ok()?;
+    let is_tv = matches!(category, MediaCategory::Series | MediaCategory::Anime);
+    let resolved_id = match tmdb_id.filter(|&n| n > 0) {
+        Some(id) => id,
+        None => find_tmdb_id_via_api(client, &cred, imdb_id, title, year, is_tv).await?,
+    };
+    let path = if is_tv {
+        format!("/tv/{resolved_id}")
+    } else {
+        format!("/movie/{resolved_id}")
+    };
+    let body = tmdb_get_json(
+        client,
+        &cred,
+        &path,
+        &[(
+            "append_to_response",
+            "credits,videos,external_ids".to_string(),
+        )],
+    )
+    .await
+    .ok()?;
+    let detail = parse_tmdb_detail_json(&body, if is_tv { "tv" } else { "movie" });
+    if let (Some(tid), Some(tt)) = (detail.enriched.tmdb_id, detail.enriched.imdb_id.as_deref().or(imdb_id)) {
+        cache_tmdb_id(db, if is_tv { "series" } else { "movie" }, tt, tid);
+    }
+    Some(detail)
+}
+
+pub async fn search_tmdb_catalog(
+    secrets: &Arc<dyn SecretStore>,
+    query: &str,
+    category: &str,
+    limit: usize,
+) -> Vec<MediaItem> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 || category.eq_ignore_ascii_case("live") {
+        return Vec::new();
+    }
+    let (Some(cred), _) = load_tmdb_credential(secrets) else {
+        return Vec::new();
+    };
+    let Ok(client) = shared_client() else {
+        return Vec::new();
+    };
+    let (path, fallback_type) = match category.trim().to_ascii_lowercase().as_str() {
+        "movies" => ("/search/movie", "movie"),
+        "series" => ("/search/tv", "tv"),
+        _ => ("/search/multi", "movie"),
+    };
+    let Ok(body) = tmdb_get_json(
+        client,
+        &cred,
+        path,
+        &[
+            ("query", trimmed.to_string()),
+            ("include_adult", "false".to_string()),
+        ],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let Some(results) = body.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|item| parse_tmdb_search_item(item, fallback_type))
+        .take(limit.clamp(1, 30))
+        .collect()
+}
+
+pub async fn resolve_metadata_for_title_with_tmdb(
+    db: &crate::storage::Database,
+    secrets: &Arc<dyn SecretStore>,
+    title: &str,
+    year: Option<i32>,
+    media_type: &str,
+) -> Option<EnrichedMetadata> {
+    let norm_title = normalize_title_for_match(title);
+    if norm_title.len() < 2 {
+        return None;
+    }
+    let is_tv = matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "tv" | "series" | "anime" | "show"
+    );
+    let kind_label = if is_tv { "tv" } else { "movie" };
+    if let (Some(cred), _) = load_tmdb_credential(secrets) {
+        let cache_key = format!("tmdb_meta:{kind_label}:{norm_title}:{}", year.unwrap_or(0));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(Some((cached_json, updated_at))) = db.get_external_cache(&cache_key) {
+            if now_ms - updated_at < METADATA_CACHE_TTL_MS && cached_json != "null" {
+                if let Ok(parsed) = serde_json::from_str::<EnrichedMetadata>(&cached_json) {
+                    return Some(parsed);
+                }
+            }
+        }
+        if let Ok(client) = shared_client() {
+            if let Some(tid) = find_tmdb_id_via_api(client, &cred, None, title, year, is_tv).await {
+                let path = format!("/{kind_label}/{tid}");
+                if let Ok(body) = tmdb_get_json(
+                    client,
+                    &cred,
+                    &path,
+                    &[(
+                        "append_to_response",
+                        "credits,videos,external_ids".to_string(),
+                    )],
+                )
+                .await
+                {
+                    let full = parse_tmdb_detail_json(&body, kind_label);
+                    if let Ok(raw) = serde_json::to_string(&full.enriched) {
+                        let _ = db.set_external_cache(&cache_key, &raw, now_ms);
+                    }
+                    if let Some(ref tt) = full.enriched.imdb_id {
+                        let _ = db.update_anime_flag_by_imdb(tt, full.enriched.is_anime);
+                    }
+                    return Some(full.enriched);
+                }
+            }
+        }
+    }
+    resolve_metadata_for_title(db, title, year, media_type).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_tmdb_id(
+    db: &crate::storage::Database,
+    secrets: Option<&Arc<dyn SecretStore>>,
+    existing_tmdb_id: Option<u64>,
+    imdb_id: Option<&str>,
+    item_id: &str,
+    title: &str,
+    year: Option<i32>,
+    category: crate::models::MediaCategory,
+) -> Option<u64> {
+    if let Some(id) = existing_tmdb_id.filter(|&n| n > 0) {
+        return Some(id);
+    }
+    if let Some(id) = parse_tmdb_from_item_id(item_id) {
+        return Some(id);
+    }
+
+    let stremio_type = match category {
+        crate::models::MediaCategory::Series | crate::models::MediaCategory::Anime => "series",
+        _ => "movie",
+    };
+
+    let tt_id = imdb_id
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"))
+        .map(|s| s.split(':').next().unwrap_or(s).to_string())
+        .or_else(|| {
+            let trimmed = item_id.trim();
+            if trimmed.starts_with("tt") {
+                Some(trimmed.split(':').next().unwrap_or(trimmed).to_string())
+            } else {
+                None
+            }
+        });
+
+    if let Some(tt) = tt_id {
+        let cache_key = format!("tmdb:{stremio_type}:{tt}");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(Some((cached, updated_at))) = db.get_external_cache(&cache_key) {
+            if now_ms - updated_at < TMDB_CACHE_TTL_MS {
+                if cached == "null" {
+                    return None;
+                }
+                if let Ok(id) = cached.trim().parse::<u64>() {
+                    if id > 0 {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+
+        if let Ok(client) = shared_client() {
+            let url = format!("{CINEMETA_BASE}/meta/{stremio_type}/{tt}.json");
+            if let Ok(resp) = client
+                .get(&url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        let parsed = body
+                            .get("meta")
+                            .and_then(|m| {
+                                m.get("moviedb_id")
+                                    .or_else(|| m.get("tmdb_id"))
+                                    .and_then(|v| {
+                                        v.as_u64()
+                                            .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n as u64))
+                                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                                    })
+                            })
+                            .filter(|&n| n > 0);
+                        if let Some(id) = parsed {
+                            let _ = db.set_external_cache(&cache_key, &id.to_string(), now_ms);
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        let is_tv = matches!(category, MediaCategory::Series | MediaCategory::Anime);
+        if let Some(sec) = secrets {
+            if let (Some(cred), _) = load_tmdb_credential(sec) {
+                if let Ok(client) = shared_client() {
+                    if let Some(found) =
+                        find_tmdb_id_via_api(client, &cred, Some(&tt), title, year, is_tv).await
+                    {
+                        let _ = db.set_external_cache(&cache_key, &found.to_string(), now_ms);
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        let _ = db.set_external_cache(&cache_key, "null", now_ms);
+        return None;
+    }
+
+    if let Some(sec) = secrets {
+        if let Some(id) = resolve_metadata_for_title_with_tmdb(db, sec, title, year, stremio_type)
+            .await
+            .and_then(|m| m.tmdb_id)
+        {
+            return Some(id);
+        }
+    }
+
+    resolve_metadata_for_title(db, title, year, stremio_type)
+        .await
+        .and_then(|m| m.tmdb_id)
+}
+
+#[tauri::command]
+pub fn get_tmdb_config_status(state: State<'_, AppState>) -> Result<TmdbConfigStatus, String> {
+    let (cred_opt, source) = load_tmdb_credential(&state.secrets);
+    Ok(match cred_opt {
+        Some(cred) => TmdbConfigStatus {
+            configured: true,
+            source: source.to_string(),
+            auth_kind: detect_tmdb_auth_kind(&cred).to_string(),
+            masked_key: Some(mask_tmdb_credential(&cred)),
+        },
+        None => TmdbConfigStatus {
+            configured: false,
+            source: "none".to_string(),
+            auth_kind: "none".to_string(),
+            masked_key: None,
+        },
+    })
+}
+
+#[tauri::command]
+pub fn save_tmdb_api_key(
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<TmdbConfigStatus, String> {
+    let valid = validate_tmdb_credential(&api_key)?;
+    state
+        .secrets
+        .set_secret(TMDB_API_KEY_SECRET, &valid)
+        .map_err(|e| format!("Failed saving TMDB key: {e}"))?;
+    state.detail_cache.clear();
+    Ok(TmdbConfigStatus {
+        configured: true,
+        source: "secretStore".to_string(),
+        auth_kind: detect_tmdb_auth_kind(&valid).to_string(),
+        masked_key: Some(mask_tmdb_credential(&valid)),
+    })
+}
+
+#[tauri::command]
+pub fn clear_tmdb_api_key(state: State<'_, AppState>) -> Result<TmdbConfigStatus, String> {
+    state
+        .secrets
+        .delete_secret(TMDB_API_KEY_SECRET)
+        .map_err(|e| format!("Failed clearing TMDB key: {e}"))?;
+    state.detail_cache.clear();
+    get_tmdb_config_status(state)
+}
+
+#[tauri::command]
+pub async fn test_tmdb_api_key(
+    state: State<'_, AppState>,
+    api_key: Option<String>,
+) -> Result<TmdbTestResult, String> {
+    let cred = match api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_tmdb_credential(raw)?,
+        None => match load_tmdb_credential(&state.secrets).0 {
+            Some(existing) => existing,
+            None => {
+                return Ok(TmdbTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    message: "No TMDB API key entered or saved".to_string(),
+                });
+            }
+        },
+    };
+    let client = shared_client()?;
+    let started = Instant::now();
+    match tmdb_get_json(client, &cred, "/configuration", &[]).await {
+        Ok(_) => Ok(TmdbTestResult {
+            ok: true,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: format!(
+                "TMDB connection successful ({})",
+                if detect_tmdb_auth_kind(&cred) == "v4_bearer" {
+                    "v4 Bearer Token"
+                } else {
+                    "v3 API Key"
+                }
+            ),
+        }),
+        Err(err) => Ok(TmdbTestResult {
+            ok: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: err,
+        }),
+    }
+}
+
 #[tauri::command]
 pub async fn enrich_title_metadata(
     state: State<'_, AppState>,
@@ -429,7 +1330,10 @@ pub async fn enrich_title_metadata(
     year: Option<i32>,
     media_type: String,
 ) -> Result<Option<EnrichedMetadata>, String> {
-    Ok(resolve_metadata_for_title(&state.db, &title, year, &media_type).await)
+    Ok(
+        resolve_metadata_for_title_with_tmdb(&state.db, &state.secrets, &title, year, &media_type)
+            .await,
+    )
 }
 
 #[tauri::command]
@@ -602,5 +1506,123 @@ mod tests {
             Some("United States")
         ));
         assert!(!is_japanese_animation(&["Drama".to_string()], Some("Japan")));
+    }
+
+    #[test]
+    fn extracts_moviedb_id_from_cinemeta_detail() {
+        let meta = serde_json::json!({
+            "name": "Inception",
+            "moviedb_id": 27205,
+            "imdbRating": "8.8"
+        });
+        let detail = parse_cinemeta_detail(&meta, "tt1375666".to_string());
+        assert_eq!(detail.tmdb_id, Some(27205));
+        assert_eq!(detail.imdb_id.as_deref(), Some("tt1375666"));
+
+        let meta_str = serde_json::json!({
+            "name": "Breaking Bad",
+            "moviedb_id": "1396"
+        });
+        assert_eq!(
+            parse_cinemeta_detail(&meta_str, "tt0903747".to_string()).tmdb_id,
+            Some(1396)
+        );
+    }
+
+    #[test]
+    fn validates_detects_and_masks_tmdb_credentials() {
+        assert!(validate_tmdb_credential("").is_err());
+        assert!(validate_tmdb_credential("short").is_err());
+        assert!(validate_tmdb_credential("has spaces in key 123456").is_err());
+
+        let v3 = "1234567890abcdef1234567890abcdef";
+        assert_eq!(validate_tmdb_credential(v3).unwrap(), v3);
+        assert_eq!(detect_tmdb_auth_kind(v3), "v3_key");
+        assert_eq!(mask_tmdb_credential(v3), "1234••••cdef");
+
+        let v4 = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhYmNkZWYxMjM0NTYifQ.sig1234567890";
+        assert_eq!(detect_tmdb_auth_kind(v4), "v4_bearer");
+        assert_eq!(mask_tmdb_credential(v4), "eyJh••••7890");
+    }
+
+    #[test]
+    fn parses_tmdb_movie_and_tv_details_and_search_items() {
+        let movie = serde_json::json!({
+            "id": 27205,
+            "vote_average": 8.43,
+            "runtime": 148,
+            "poster_path": "/p.jpg",
+            "backdrop_path": "/b.jpg",
+            "overview": "Dream heist.",
+            "release_date": "2010-07-16",
+            "genres": [{ "name": "Action" }, { "name": "Sci-Fi" }],
+            "production_countries": [{ "name": "United States of America" }],
+            "external_ids": { "imdb_id": "tt1375666" },
+            "credits": {
+                "cast": [{ "name": "Leonardo DiCaprio" }],
+                "crew": [{ "job": "Director", "name": "Christopher Nolan" }]
+            },
+            "videos": {
+                "results": [{ "site": "YouTube", "type": "Trailer", "official": true, "key": "YoHD9XEInc0" }]
+            }
+        });
+        let md = parse_tmdb_detail_json(&movie, "movie");
+        assert_eq!(md.enriched.tmdb_id, Some(27205));
+        assert_eq!(md.enriched.imdb_id.as_deref(), Some("tt1375666"));
+        assert_eq!(md.enriched.rating.as_deref(), Some("8.4"));
+        assert_eq!(md.enriched.runtime.as_deref(), Some("148 min"));
+        assert_eq!(md.poster_url.as_deref(), Some("https://image.tmdb.org/t/p/w500/p.jpg"));
+        assert_eq!(md.enriched.backdrop_url.as_deref(), Some("https://image.tmdb.org/t/p/w1280/b.jpg"));
+        assert_eq!(md.enriched.directors, vec!["Christopher Nolan"]);
+        assert_eq!(md.enriched.trailer_url.as_deref(), Some("https://www.youtube.com/watch?v=YoHD9XEInc0"));
+        assert!(md.seasons.is_empty());
+
+        let tv = serde_json::json!({
+            "id": 1396,
+            "first_air_date": "2008-01-20",
+            "external_ids": { "imdb_id": "tt0903747" },
+            "seasons": [
+                { "season_number": 0, "episode_count": 5, "name": "Specials" },
+                { "season_number": 1, "episode_count": 2, "name": "Season 1" }
+            ]
+        });
+        let td = parse_tmdb_detail_json(&tv, "tv");
+        assert_eq!(td.seasons.len(), 1);
+        assert_eq!(td.seasons[0].episodes.len(), 2);
+        assert_eq!(
+            td.seasons[0].episodes[1].stremio_video_id.as_deref(),
+            Some("tt0903747:1:2")
+        );
+
+        let search_person = serde_json::json!({ "id": 9, "media_type": "person", "name": "Brad Pitt" });
+        assert!(parse_tmdb_search_item(&search_person, "movie").is_none());
+
+        let search_movie = serde_json::json!({
+            "id": 297,
+            "media_type": "movie",
+            "title": "Meet Joe Black",
+            "release_date": "1998-11-13",
+            "vote_average": 7.3,
+            "poster_path": "/mjb.jpg"
+        });
+        let item = parse_tmdb_search_item(&search_movie, "movie").expect("movie item");
+        assert_eq!(item.id, "tmdb:297");
+        assert_eq!(item.year, Some(1998));
+        assert_eq!(item.external_ids.and_then(|e| e.tmdb_id), Some(297));
+    }
+
+    #[test]
+    fn tmdb_secret_round_trips_in_secret_store() {
+        let dir = std::env::temp_dir().join(format!("ws_tmdb_sec_{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn SecretStore> =
+            Arc::new(crate::secrets::AppPrivateFileSecretStore::new(&dir));
+        store
+            .set_secret(TMDB_API_KEY_SECRET, "abcdef1234567890abcdef1234567890")
+            .expect("save");
+        let (cred, src) = load_tmdb_credential(&store);
+        assert_eq!(src, "secretStore");
+        assert_eq!(cred.as_deref(), Some("abcdef1234567890abcdef1234567890"));
+        store.delete_secret(TMDB_API_KEY_SECRET).expect("delete");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

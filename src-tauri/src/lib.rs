@@ -40,6 +40,9 @@ pub fn run() {
                 .map_err(|e| format!("Failed to resolve app_data_dir: {e}"))?;
             let db = Database::open(&app_data_dir)
                 .map_err(|e| format!("Failed to open WinStream database: {e}"))?;
+            if let Ok(settings) = db.get_settings() {
+                providers::native::set_global_dns_mode(settings.dns_mode);
+            }
             let secrets: Arc<dyn SecretStore> = create_secret_store(&app_data_dir);
             let player = Arc::new(WindowsMpvPlayer);
             let embedded = Arc::new(EmbeddedMpvManager::new());
@@ -57,6 +60,7 @@ pub fn run() {
                 extensions::SharedExtensionManager::new(&app_data_dir)
                     .map_err(|e| format!("Failed to initialize WinStream extensions: {e}"))?,
             );
+            extensions.attach_database(db.clone());
             let downloads = downloads::DownloadManager::new();
             downloads::recover_interrupted_downloads(&db);
             diagnostics::log_info("startup", format!("WinStream v{} initialized", env!("CARGO_PKG_VERSION")));
@@ -129,6 +133,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
             commands::query_catalog,
+            commands::search_stremio_catalogs,
             commands::get_media_detail,
             commands::resolve_media_streams,
             commands::add_repo_from_url,
@@ -144,6 +149,7 @@ pub fn run() {
             commands::remove_history_entry,
             commands::clear_watch_history,
             commands::update_settings,
+            commands::test_dns_mode,
             commands::get_library_snapshot,
             commands::simkl_start_pin_auth,
             commands::simkl_poll_pin_auth,
@@ -191,6 +197,10 @@ pub fn run() {
             diagnostics::test_provider_health,
             diagnostics::check_for_updates,
             enrichment::enrich_title_metadata,
+            enrichment::get_tmdb_config_status,
+            enrichment::save_tmdb_api_key,
+            enrichment::clear_tmdb_api_key,
+            enrichment::test_tmdb_api_key,
             enrichment::fetch_skip_times,
             enrichment::probe_stream_health,
             downloads::list_downloads,
@@ -228,7 +238,14 @@ pub fn run() {
             extensions::ext_rollback,
             extensions::ext_get_network_overrides,
             extensions::ext_set_network_overrides,
+            extensions::ext_get_domain_overrides,
+            extensions::ext_save_domain_overrides,
+            extensions::ext_import_domain_overrides_url,
+            extensions::ext_clear_domain_overrides,
             extensions::ext_merge_sync_repos,
+            extensions::ext_list_nuvio_health,
+            extensions::ext_reset_nuvio_health,
+            extensions::ext_test_nuvio_plugins,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WinStream");

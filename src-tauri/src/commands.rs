@@ -1,11 +1,12 @@
 use crate::error::AppError;
 use crate::m3u::{is_m3u_content, parse_m3u_to_repository};
 use crate::models::{
-    AppSettings, AppSettingsPatch, BootstrapState, CatalogPage, EmbeddedMpvCommand,
+    AppSettings, AppSettingsPatch, BootstrapState, CatalogItem, CatalogPage, EmbeddedMpvCommand,
     EmbeddedMpvSnapshot, EmbeddedMpvStartPayload, ExternalIds, LanguageScanProgressEvent,
     LanguageScanSummary, LaunchResult, LibrarySnapshot, MediaCategory, MediaDetail, MpvStatus,
     PlayRequest, PlaybackProgressReport, PluginRepository, RepositorySummary, ResolvedStreamsResult,
-    SimklAuthPollResult, SimklPinChallenge, SimklStatus, SimklSyncSummary, WatchHistoryEntry,
+    SimklAuthPollResult, SimklPinChallenge, SimklStatus, SimklSyncSummary, StreamSource,
+    WatchHistoryEntry,
 };
 use crate::player::embedded::EmbeddedMpvManager;
 use crate::player::stream_dispatch::dispatch_play_stream;
@@ -96,6 +97,18 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
             guard.clear();
         }
     }
+
+    pub fn remove(&self, key: &K) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.remove(key);
+        }
+    }
+
+    pub fn retain<F: FnMut(&K, &V) -> bool>(&self, mut f: F) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|k, entry| f(k, &entry.value));
+        }
+    }
 }
 
 pub struct AppState {
@@ -116,6 +129,32 @@ impl AppState {
     pub fn clear_media_caches(&self) {
         self.detail_cache.clear();
         self.stream_cache.clear();
+    }
+
+    pub fn record_stream_playback_failure(
+        &self,
+        plugin_id: &str,
+        item_id: &str,
+        stream_url: &str,
+        headers: Option<&HashMap<String, String>>,
+        source_label: Option<&str>,
+    ) {
+        if let Some((host, host_key)) =
+            crate::stream_fallback::stream_host_probe_key(stream_url, headers)
+        {
+            if !crate::stream_fallback::is_shared_multi_file_host(&host) {
+                self.extensions.mark_stream_host_blocked(&host_key);
+            }
+        }
+        if let Some(prefix) = source_label
+            .and_then(crate::stream_fallback::extract_plugin_prefix_from_source_label)
+        {
+            self.extensions.demote_nuvio_plugin_by_name(prefix);
+        }
+        self.detail_cache
+            .remove(&(plugin_id.to_string(), item_id.to_string()));
+        self.stream_cache
+            .retain(|(p, i, _), _| !(p == plugin_id && i == item_id));
     }
 }
 
@@ -161,6 +200,75 @@ pub fn query_catalog(
 }
 
 #[tauri::command]
+pub async fn search_stremio_catalogs(
+    state: State<'_, AppState>,
+    query: String,
+    category: String,
+    limit: Option<usize>,
+) -> Result<Vec<CatalogItem>, AppError> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let cap = limit.unwrap_or(36);
+    let addons = state.db.list_enabled_stremio_manifests()?;
+    let (mut found, tmdb_hits) = tokio::join!(
+        async {
+            if addons.is_empty() {
+                Vec::new()
+            } else {
+                crate::stremio::search_stremio_addons(&addons, trimmed, &category, cap).await
+            }
+        },
+        crate::enrichment::search_tmdb_catalog(&state.secrets, trimmed, &category, cap.min(18))
+    );
+
+    if !tmdb_hits.is_empty() {
+        let primary_repo = addons
+            .iter()
+            .find(|(id, url, _)| {
+                url.to_ascii_lowercase().contains("v3-cinemeta.strem.io")
+                    || id.to_ascii_lowercase().contains("cinemeta")
+            })
+            .or_else(|| addons.first());
+        if let Some((repo_id, source_url, _)) = primary_repo {
+            let repo_name = if source_url.to_ascii_lowercase().contains("cinemeta") {
+                "TMDB / Cinemeta".to_string()
+            } else {
+                "TMDB".to_string()
+            };
+            let mut seen_tmdb: std::collections::HashSet<u64> = found
+                .iter()
+                .filter_map(|(_, _, item)| item.external_ids.as_ref().and_then(|e| e.tmdb_id))
+                .collect();
+            let mut seen_title_year: std::collections::HashSet<(String, Option<i32>)> = found
+                .iter()
+                .map(|(_, _, item)| (item.title.trim().to_ascii_lowercase(), item.year))
+                .collect();
+            for item in tmdb_hits {
+                let tid = item.external_ids.as_ref().and_then(|e| e.tmdb_id);
+                let ty_key = (item.title.trim().to_ascii_lowercase(), item.year);
+                if tid.is_some_and(|id| seen_tmdb.contains(&id))
+                    || seen_title_year.contains(&ty_key)
+                {
+                    continue;
+                }
+                if let Some(id) = tid {
+                    seen_tmdb.insert(id);
+                }
+                seen_title_year.insert(ty_key);
+                found.push((repo_id.clone(), repo_name.clone(), item));
+            }
+        }
+    }
+
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    state.db.upsert_search_catalog_items(&found)
+}
+
+#[tauri::command]
 pub async fn get_media_detail(
     state: State<'_, AppState>,
     plugin_id: String,
@@ -193,6 +301,7 @@ pub async fn get_media_detail(
     let source_type = state.db.get_repo_source_type(&plugin_id)?;
     let stremio_addons = state.db.list_enabled_stremio_manifests()?;
     let has_stream_addon = any_addon_declares_stream_resource(&stremio_addons);
+    let has_nuvio_ext = state.extensions.has_enabled_nuvio();
     let mut discovered_audio = extract_audio_languages_from_title_or_label(&detail.item.title);
 
     if source_type.as_deref() == Some("stremio") && !stremio_addons.is_empty() {
@@ -264,6 +373,21 @@ pub async fn get_media_detail(
             if detail.item.external_ids.imdb_id.is_none() && meta.imdb_id.is_some() {
                 detail.item.external_ids.imdb_id = meta.imdb_id;
             }
+            if detail.item.external_ids.tmdb_id.is_none() && meta.tmdb_id.is_some() {
+                detail.item.external_ids.tmdb_id = meta.tmdb_id;
+            }
+            if let Some(tmdb_id) = detail.item.external_ids.tmdb_id {
+                if let Some(tt_id) = detail
+                    .item
+                    .external_ids
+                    .imdb_id
+                    .as_deref()
+                    .filter(|s| s.starts_with("tt"))
+                    .or_else(|| item_id.starts_with("tt").then_some(item_id.as_str()))
+                {
+                    crate::enrichment::cache_tmdb_id(&state.db, &effective_type, tt_id, tmdb_id);
+                }
+            }
             discovered_audio.extend(meta.audio_languages);
             single_video_id = meta.single_video_id;
 
@@ -290,6 +414,66 @@ pub async fn get_media_detail(
 
         detail.stremio_type = Some(effective_type.clone());
 
+        let is_tmdb_item = item_id.len() > 5 && item_id[..5].eq_ignore_ascii_case("tmdb:");
+        let needs_tmdb_enrichment = is_tmdb_item
+            || detail.item.description.is_none()
+            || detail.item.backdrop_url.is_none()
+            || detail.item.poster_url.is_none()
+            || detail.item.rating.is_none()
+            || detail.item.external_ids.tmdb_id.is_none();
+        if needs_tmdb_enrichment {
+            if let Some(tmdb_detail) = crate::enrichment::fetch_tmdb_detail_for_item(
+                &state.db,
+                &state.secrets,
+                detail.item.external_ids.tmdb_id,
+                detail.item.external_ids.imdb_id.as_deref(),
+                &detail.item.title,
+                detail.item.year,
+                detail.item.category,
+            )
+            .await
+            {
+                if detail.item.description.is_none() {
+                    detail.item.description = tmdb_detail.enriched.description;
+                }
+                if detail.item.backdrop_url.is_none() {
+                    detail.item.backdrop_url = tmdb_detail.enriched.backdrop_url;
+                }
+                if detail.item.poster_url.is_none() {
+                    detail.item.poster_url = tmdb_detail.poster_url;
+                }
+                if detail.item.rating.is_none() {
+                    detail.item.rating = tmdb_detail.enriched.rating;
+                }
+                if detail.item.year.is_none() {
+                    detail.item.year = tmdb_detail.enriched.year;
+                }
+                if detail.item.genres.is_empty() && !tmdb_detail.enriched.genres.is_empty() {
+                    detail.item.genres = tmdb_detail.enriched.genres;
+                }
+                if detail.item.external_ids.tmdb_id.is_none() {
+                    detail.item.external_ids.tmdb_id = tmdb_detail.enriched.tmdb_id;
+                }
+                if detail.item.external_ids.imdb_id.is_none() {
+                    detail.item.external_ids.imdb_id = tmdb_detail.enriched.imdb_id;
+                }
+                if detail.seasons.is_empty() && !tmdb_detail.seasons.is_empty() {
+                    let progress_map = state.db.get_episode_progress_map(&plugin_id, &item_id)?;
+                    let mut seasons = tmdb_detail.seasons;
+                    for s in &mut seasons {
+                        for ep in &mut s.episodes {
+                            if let Some(&(pos, dur, comp)) = progress_map.get(&ep.episode_key) {
+                                ep.position_secs = pos;
+                                ep.duration_secs = dur;
+                                ep.completed = comp;
+                            }
+                        }
+                    }
+                    detail.seasons = seasons;
+                }
+            }
+        }
+
         if detail.seasons.is_empty() && detail.sources.is_empty() {
             if has_stream_addon && initial_sources.is_empty() {
                 let target_id = single_video_id.as_deref().unwrap_or(&item_id);
@@ -306,7 +490,7 @@ pub async fn get_media_detail(
                     initial_sources = found;
                     skipped_p2p_count = found_skipped;
                 }
-                if initial_sources.is_empty() && skipped_p2p_count == 0 {
+                if initial_sources.is_empty() {
                     if let Some(tt_id) = detail
                         .item
                         .external_ids
@@ -323,19 +507,65 @@ pub async fn get_media_detail(
                                 10,
                             )
                             .await;
-                        initial_sources = imdb_sources;
-                        skipped_p2p_count = imdb_skipped;
+                        if !imdb_sources.is_empty() {
+                            initial_sources = imdb_sources;
+                            skipped_p2p_count = imdb_skipped;
+                        } else {
+                            skipped_p2p_count += imdb_skipped;
+                        }
                     }
                 }
             }
-            detail.sources = initial_sources;
+            detail.sources = if initial_sources.is_empty() {
+                initial_sources
+            } else {
+                let empty_excluded = std::collections::HashSet::new();
+                crate::stream_fallback::verify_and_rank_sources(
+                    initial_sources,
+                    &state.extensions,
+                    &empty_excluded,
+                    detail.item.external_ids.tmdb_id,
+                    detail.item.external_ids.imdb_id.as_deref(),
+                    &detail.item.title,
+                    detail.item.year,
+                    detail.item.category == MediaCategory::Movies,
+                )
+                .await
+            };
             detail.skipped_p2p_count = skipped_p2p_count;
+        }
+    }
+
+    if has_nuvio_ext
+        && detail.seasons.is_empty()
+        && detail.item.stream_url.is_none()
+        && detail.item.category != MediaCategory::Series
+        && detail.item.category != MediaCategory::Live
+    {
+        let empty_excluded = std::collections::HashSet::new();
+        let nuvio_sources = crate::stream_fallback::resolve_nuvio_streams(
+            &state.db,
+            &state.secrets,
+            &state.extensions,
+            detail.item.external_ids.tmdb_id,
+            detail.item.external_ids.imdb_id.as_deref(),
+            &item_id,
+            &detail.item.title,
+            detail.item.year,
+            detail.item.category,
+            None,
+            18,
+            &empty_excluded,
+        )
+        .await;
+        if !nuvio_sources.is_empty() {
+            crate::stream_fallback::append_dedup_sources(&mut detail.sources, nuvio_sources);
+            detail.skipped_p2p_count = 0;
         }
     }
 
     if detail.seasons.is_empty()
         && detail.sources.is_empty()
-        && detail.skipped_p2p_count == 0
         && detail.item.stream_url.is_none()
         && detail.item.category != MediaCategory::Series
         && detail.item.category != MediaCategory::Live
@@ -348,19 +578,34 @@ pub async fn get_media_detail(
             detail.item.year,
             detail.item.category,
             None,
-            10,
+            15,
         )
         .await;
-        if !fallback_sources.is_empty() {
-            detail.sources = fallback_sources;
-        }
+        let verified_fallback = if fallback_sources.is_empty() {
+            fallback_sources
+        } else {
+            let empty_excluded = std::collections::HashSet::new();
+            crate::stream_fallback::verify_and_rank_sources(
+                fallback_sources,
+                &state.extensions,
+                &empty_excluded,
+                detail.item.external_ids.tmdb_id,
+                detail.item.external_ids.imdb_id.as_deref(),
+                &detail.item.title,
+                detail.item.year,
+                detail.item.category == MediaCategory::Movies,
+            )
+            .await
+        };
+        merge_fallback_sources(&mut detail.sources, &mut detail.skipped_p2p_count, verified_fallback);
     }
 
     detail.no_stream_addons_installed = source_type.as_deref() == Some("stremio")
         && detail.sources.is_empty()
         && detail.skipped_p2p_count == 0
         && detail.item.stream_url.is_none()
-        && !has_stream_addon;
+        && !has_stream_addon
+        && !has_nuvio_ext;
 
     for src in &detail.sources {
         discovered_audio.extend(extract_audio_languages_from_source_label(&src.label));
@@ -383,6 +628,7 @@ pub async fn get_media_detail(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_media_streams(
     state: State<'_, AppState>,
     plugin_id: String,
@@ -390,9 +636,46 @@ pub async fn resolve_media_streams(
     category: MediaCategory,
     stremio_video_id: Option<String>,
     stremio_type: Option<String>,
+    force_refresh: Option<bool>,
+    exclude_hosts: Option<Vec<String>>,
+    failed_source_labels: Option<Vec<String>>,
 ) -> Result<ResolvedStreamsResult, AppError> {
+    let force = force_refresh.unwrap_or(false);
+    let excluded_host_set: std::collections::HashSet<String> = exclude_hosts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+
+    if force {
+        state.extensions.clear_nuvio_stream_cache();
+        state
+            .detail_cache
+            .remove(&(plugin_id.clone(), item_id.clone()));
+        state
+            .stream_cache
+            .retain(|(p, i, _), _| !(p == &plugin_id && i == &item_id));
+        for host in &excluded_host_set {
+            state
+                .extensions
+                .mark_stream_host_blocked(&format!("{host}|"));
+        }
+        for label in failed_source_labels.unwrap_or_default() {
+            if let Some(prefix) =
+                crate::stream_fallback::extract_plugin_prefix_from_source_label(&label)
+            {
+                state.extensions.demote_nuvio_plugin_by_name(prefix);
+            }
+        }
+    }
+
     let detail = state.db.get_media_detail(&plugin_id, &item_id)?;
-    if stremio_video_id.is_none() && category != MediaCategory::Series && !detail.sources.is_empty() {
+    if !force
+        && stremio_video_id.is_none()
+        && category != MediaCategory::Series
+        && !detail.sources.is_empty()
+    {
         return Ok(ResolvedStreamsResult {
             sources: detail.sources,
             skipped_p2p_count: 0,
@@ -402,45 +685,98 @@ pub async fn resolve_media_streams(
 
     let addons = state.db.list_enabled_stremio_manifests()?;
     let has_stream_addon = any_addon_declares_stream_resource(&addons);
+    let has_nuvio_ext = state.extensions.has_enabled_nuvio();
 
     let target_id = stremio_video_id.as_deref().unwrap_or(&item_id);
     let stream_cache_key = (plugin_id.clone(), item_id.clone(), target_id.to_string());
-    if let Some(cached_streams) = state.stream_cache.get(&stream_cache_key) {
-        if !cached_streams.sources.is_empty() {
-            return Ok(cached_streams);
+    if !force {
+        if let Some(cached_streams) = state.stream_cache.get(&stream_cache_key) {
+            if !cached_streams.sources.is_empty() {
+                return Ok(cached_streams);
+            }
         }
     }
 
-    let (mut sources, mut skipped_p2p_count) = if !addons.is_empty() && has_stream_addon {
-        let primary_type = stremio_type
-            .as_deref()
-            .or(detail.item.stremio_type.as_deref())
-            .unwrap_or_else(|| map_category_to_stremio_type(category));
-
-        let (mut stremio_sources, mut stremio_skipped) =
-            resolve_stremio_streams_with_fallback(&addons, primary_type, target_id).await;
-
-        if stremio_video_id.is_none() && stremio_sources.is_empty() && stremio_skipped == 0 {
-            if let Some(tt_id) = detail
-                .item
-                .external_ids
-                .imdb_id
+    let stremio_fut = async {
+        if !addons.is_empty() && has_stream_addon {
+            let primary_type = stremio_type
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| s.starts_with("tt") && *s != target_id)
-            {
-                let (imdb_sources, imdb_skipped) =
-                    resolve_stremio_streams_with_fallback(&addons, primary_type, tt_id).await;
-                stremio_sources = imdb_sources;
-                stremio_skipped = imdb_skipped;
+                .or(detail.item.stremio_type.as_deref())
+                .unwrap_or_else(|| map_category_to_stremio_type(category));
+
+            let (mut stremio_sources, mut stremio_skipped) =
+                resolve_stremio_streams_with_fallback(&addons, primary_type, target_id).await;
+
+            if stremio_video_id.is_none() && stremio_sources.is_empty() {
+                if let Some(tt_id) = detail
+                    .item
+                    .external_ids
+                    .imdb_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("tt") && *s != target_id)
+                {
+                    let (imdb_sources, imdb_skipped) =
+                        resolve_stremio_streams_with_fallback(&addons, primary_type, tt_id).await;
+                    if !imdb_sources.is_empty() {
+                        stremio_sources = imdb_sources;
+                        stremio_skipped = imdb_skipped;
+                    } else {
+                        stremio_skipped += imdb_skipped;
+                    }
+                }
             }
+            (stremio_sources, stremio_skipped)
+        } else {
+            (Vec::new(), 0)
         }
-        (stremio_sources, stremio_skipped)
-    } else {
-        (Vec::new(), 0)
     };
 
-    if sources.is_empty() && skipped_p2p_count == 0 {
+    let nuvio_fut = async {
+        if has_nuvio_ext {
+            crate::stream_fallback::resolve_nuvio_streams(
+                &state.db,
+                &state.secrets,
+                &state.extensions,
+                detail.item.external_ids.tmdb_id,
+                detail.item.external_ids.imdb_id.as_deref(),
+                &item_id,
+                &detail.item.title,
+                detail.item.year,
+                category,
+                stremio_video_id.as_deref(),
+                if force { 26 } else { 20 },
+                &excluded_host_set,
+            )
+            .await
+        } else {
+            Vec::new()
+        }
+    };
+
+    let ((stremio_raw_sources, mut skipped_p2p_count), nuvio_sources) =
+        tokio::join!(stremio_fut, nuvio_fut);
+    let mut sources = if stremio_raw_sources.is_empty() {
+        stremio_raw_sources
+    } else {
+        crate::stream_fallback::verify_and_rank_sources(
+            stremio_raw_sources,
+            &state.extensions,
+            &excluded_host_set,
+            detail.item.external_ids.tmdb_id,
+            detail.item.external_ids.imdb_id.as_deref(),
+            &detail.item.title,
+            detail.item.year,
+            category == MediaCategory::Movies,
+        )
+        .await
+    };
+    if !nuvio_sources.is_empty() {
+        crate::stream_fallback::append_dedup_sources(&mut sources, nuvio_sources);
+        skipped_p2p_count = 0;
+    }
+
+    if sources.is_empty() {
         let fallback_sources = fallback_resolve_streams(
             &state.providers,
             &state.extensions,
@@ -452,14 +788,35 @@ pub async fn resolve_media_streams(
             12,
         )
         .await;
-        if !fallback_sources.is_empty() {
-            sources = fallback_sources;
-            skipped_p2p_count = 0;
-        }
+        let verified_fallback = if fallback_sources.is_empty() {
+            fallback_sources
+        } else {
+            crate::stream_fallback::verify_and_rank_sources(
+                fallback_sources,
+                &state.extensions,
+                &excluded_host_set,
+                detail.item.external_ids.tmdb_id,
+                detail.item.external_ids.imdb_id.as_deref(),
+                &detail.item.title,
+                detail.item.year,
+                category == MediaCategory::Movies,
+            )
+            .await
+        };
+        merge_fallback_sources(&mut sources, &mut skipped_p2p_count, verified_fallback);
+    }
+
+    if !excluded_host_set.is_empty() {
+        sources.retain(|src| {
+            reqwest::Url::parse(&src.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .is_none_or(|h| !excluded_host_set.contains(&h))
+        });
     }
 
     let no_stream_addons_installed =
-        sources.is_empty() && skipped_p2p_count == 0 && !has_stream_addon;
+        sources.is_empty() && skipped_p2p_count == 0 && !has_stream_addon && !has_nuvio_ext;
 
     let result = ResolvedStreamsResult {
         sources,
@@ -470,6 +827,17 @@ pub async fn resolve_media_streams(
         state.stream_cache.insert(stream_cache_key, result.clone());
     }
     Ok(result)
+}
+
+pub(crate) fn merge_fallback_sources(
+    sources: &mut Vec<StreamSource>,
+    skipped_p2p_count: &mut usize,
+    fallback_sources: Vec<StreamSource>,
+) {
+    if !fallback_sources.is_empty() {
+        *sources = fallback_sources;
+        *skipped_p2p_count = 0;
+    }
 }
 
 pub(crate) fn should_prune_stremio_items(
@@ -788,7 +1156,32 @@ pub fn update_settings(
     state: State<'_, AppState>,
     patch: AppSettingsPatch,
 ) -> Result<AppSettings, AppError> {
-    state.db.update_settings(patch)
+    let dns_changed = patch.dns_mode.is_some();
+    let updated = state.db.update_settings(patch)?;
+    if dns_changed {
+        crate::providers::native::set_global_dns_mode(updated.dns_mode);
+        state.clear_media_caches();
+        state.extensions.clear_nuvio_stream_cache();
+        state.extensions.clear_dead_stream_hosts();
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn test_dns_mode(dns_mode: crate::models::DnsMode) -> Result<String, AppError> {
+    let label = match dns_mode {
+        crate::models::DnsMode::System => "System DNS",
+        crate::models::DnsMode::Cloudflare => "Cloudflare DoH (1.1.1.1)",
+        crate::models::DnsMode::Google => "Google DoH (8.8.8.8)",
+    };
+    let (ips, ms) = crate::providers::native::test_doh_resolver(dns_mode)
+        .await
+        .map_err(|message| AppError::StorageError { message })?;
+    let first_ip = ips
+        .first()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "ok".to_string());
+    Ok(format!("{label} OK — example.com -> {first_ip} ({ms} ms)"))
 }
 
 #[tauri::command]
@@ -992,16 +1385,50 @@ pub fn report_playback_progress(
     Ok(completed)
 }
 
+async fn maybe_proxy_for_doh_mpv(state: &AppState, request: &PlayRequest) -> Option<String> {
+    if crate::providers::native::get_global_dns_mode() == crate::models::DnsMode::System {
+        return None;
+    }
+    let parsed = url::Url::parse(request.stream_url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let bdix_allowlist = state.providers.enabled_bdix_allowlist();
+    if crate::proxy::match_bdix_allowlist(&request.stream_url, &bdix_allowlist).is_some() {
+        return None;
+    }
+    // Route all non-BDIX domain streams through the local DoH-backed StreamProxy so
+    // ISP public-IP DNS sinkholes (e.g. 218.248.112.60) and blocked HLS segments are bypassed.
+    state
+        .proxy
+        .register_stream_with_bdix_allowlist(
+            &request.stream_url,
+            request.headers.as_ref(),
+            false,
+            &bdix_allowlist,
+        )
+        .await
+        .ok()
+}
+
 #[tauri::command]
 pub async fn embedded_mpv_start(
     app: AppHandle,
     state: State<'_, AppState>,
     payload: EmbeddedMpvStartPayload,
 ) -> Result<EmbeddedMpvSnapshot, AppError> {
+    let mpv_url_override = maybe_proxy_for_doh_mpv(&state, &payload.request).await;
     let tracker: Arc<dyn TrackerProvider> = state.simkl.clone();
     state
         .embedded
-        .start(app, payload, state.db.clone(), tracker)
+        .start(app, payload, state.db.clone(), tracker, mpv_url_override)
         .await
 }
 
@@ -1732,5 +2159,31 @@ mod tests {
             0,
             &[mk_repo(DEFAULT_CATALOG_REPO_ID, None)]
         ));
+    }
+
+    #[test]
+    fn merge_fallback_sources_clears_or_preserves_skipped_p2p_count() {
+        use crate::models::{QualityBadge, StreamType};
+        // Fallback succeeds -> replaces empty sources and clears skipped P2P count
+        let mut sources = Vec::new();
+        let mut skipped = 105usize;
+        let fallback = vec![StreamSource {
+            label: "Fallback 1080p".to_string(),
+            url: "https://cdn.example.com/movie.m3u8".to_string(),
+            stream_type: StreamType::Hls,
+            quality: QualityBadge::Fhd1080p,
+            headers: None,
+            subtitles: None,
+        }];
+        merge_fallback_sources(&mut sources, &mut skipped, fallback);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(skipped, 0);
+
+        // Fallback returns nothing -> preserves skipped P2P count for UI banner
+        let mut empty_sources = Vec::new();
+        let mut preserved_skipped = 105usize;
+        merge_fallback_sources(&mut empty_sources, &mut preserved_skipped, Vec::new());
+        assert!(empty_sources.is_empty());
+        assert_eq!(preserved_skipped, 105);
     }
 }

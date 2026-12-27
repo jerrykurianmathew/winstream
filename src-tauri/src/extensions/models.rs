@@ -13,8 +13,15 @@ where
     }
 }
 
+pub const EXT_KIND_MANGAYOMI: &str = "mangayomi";
+pub const EXT_KIND_NUVIO: &str = "nuvio";
+
 fn default_true() -> bool {
     true
+}
+
+fn default_ext_kind() -> String {
+    EXT_KIND_MANGAYOMI.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +80,12 @@ pub struct ExtCatalogEntry {
     pub installed: bool,
     pub installed_version: Option<String>,
     pub update_available: bool,
+    #[serde(default = "default_ext_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub supported_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +108,18 @@ pub struct ExtInstalledEntry {
     pub sha256: Option<String>,
     #[serde(default)]
     pub has_backup: bool,
+    #[serde(default = "default_ext_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub supported_types: Vec<String>,
+}
+
+impl ExtInstalledEntry {
+    pub fn is_nuvio(&self) -> bool {
+        self.kind.eq_ignore_ascii_case(EXT_KIND_NUVIO)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +139,42 @@ pub struct ExtNetworkOverrides {
     pub cookie: String,
     #[serde(default)]
     pub user_agent: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDomainOverrides {
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub domains: HashMap<String, String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NuvioPluginHealthEntry {
+    pub id: String,
+    pub successes: u32,
+    pub consecutive_failures: u32,
+    pub attempts: u32,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NuvioPluginTestResult {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub playable_count: usize,
+    pub blocked_count: usize,
+    pub latency_ms: u64,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,4 +256,31 @@ pub fn sanitize_ext_id(raw: &str) -> Result<String, String> {
         return Err("Extension id contains invalid characters".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+pub fn build_nuvio_ext_id(raw_id: &str) -> Result<String, String> {
+    let mut slug = String::with_capacity(raw_id.len());
+    let mut last_dash = false;
+    for ch in raw_id.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' {
+            slug.push(lower);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let clean = slug.trim_matches(['-', '_']);
+    if clean.is_empty() {
+        return Err("Invalid Nuvio scraper id".to_string());
+    }
+    let prefixed = if clean.starts_with("nuvio-") {
+        clean.to_string()
+    } else {
+        format!("nuvio-{clean}")
+    };
+    let truncated: String = prefixed.chars().take(80).collect();
+    let final_id = truncated.trim_end_matches('-');
+    sanitize_ext_id(final_id)
 }

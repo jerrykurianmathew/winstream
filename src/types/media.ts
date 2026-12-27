@@ -14,6 +14,7 @@ export type QualityBadge = "4K" | "1080p" | "720p" | "SD" | "HLS";
 export type AspectRatio = "16:9" | "2:3";
 export type PlayerMode = "builtin" | "mpv";
 export type AudioPreference = "sub" | "dub";
+export type DnsMode = "system" | "cloudflare" | "google";
 export type SimklStatus = "watching" | "plantowatch" | "completed" | "hold" | "dropped";
 
 export interface ExternalIds {
@@ -222,6 +223,7 @@ export interface AppSettings {
   preferredSubtitleLang: string;
   preferredQuality: string;
   autoSkipIntro: boolean;
+  dnsMode: DnsMode;
 }
 
 export type AppSettingsPatch = Partial<AppSettings>;

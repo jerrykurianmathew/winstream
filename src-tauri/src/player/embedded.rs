@@ -88,6 +88,7 @@ impl EmbeddedMpvManager {
         payload: EmbeddedMpvStartPayload,
         db: Database,
         tracker: Arc<dyn TrackerProvider>,
+        mpv_stream_url_override: Option<String>,
     ) -> Result<EmbeddedMpvSnapshot, AppError> {
         let settings = db.get_settings()?;
         let custom_opt = if settings.custom_mpv_path.trim().is_empty() {
@@ -181,10 +182,15 @@ impl EmbeddedMpvManager {
 
         let session_id = Uuid::new_v4().simple().to_string();
         let pipe_name = format!(r"\\.\pipe\winstream-embedded-{session_id}");
+        let mut spawn_request = payload.request.clone();
+        if let Some(proxy_url) = mpv_stream_url_override {
+            spawn_request.stream_url = proxy_url;
+            spawn_request.headers = None;
+        }
         let (args, temp_files) = prepare_embedded_spawn_args(
             &exe_path,
             host_hwnd,
-            &payload.request,
+            &spawn_request,
             &pipe_name,
             &session_id,
             &settings,
@@ -547,6 +553,7 @@ impl EmbeddedMpvManager {
         _payload: EmbeddedMpvStartPayload,
         _db: Database,
         _tracker: Arc<dyn TrackerProvider>,
+        _mpv_stream_url_override: Option<String>,
     ) -> Result<EmbeddedMpvSnapshot, AppError> {
         Err(AppError::MpvNotFound {
             install_command: INSTALL_COMMAND.to_string(),
@@ -991,6 +998,167 @@ pub fn parse_mpv_tracks(
     (audio, subs)
 }
 
+fn redact_http_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let http_pos = rest.find("http://");
+        let https_pos = rest.find("https://");
+        let next = match (http_pos, https_pos) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(start) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_utf8(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", s[..idx].trim_end()),
+        None => s.to_string(),
+    }
+}
+
+fn extract_http_status_detail(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["http error ", "server returned "] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = text[pos + marker.len()..].trim();
+            let mut parts = tail.split_whitespace();
+            let code_tok = parts.next().unwrap_or("");
+            let code_digits: String = code_tok.chars().take_while(char::is_ascii_digit).collect();
+            if code_digits.len() == 3 {
+                if let Ok(code) = code_digits.parse::<u16>() {
+                    if (400..=599).contains(&code) {
+                        let reason_tokens: Vec<&str> = parts
+                            .take(4)
+                            .take_while(|t| !t.starts_with("http://") && !t.starts_with("https://"))
+                            .map(|t| t.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';')))
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        if reason_tokens.is_empty() {
+                            return Some(format!("HTTP {code}"));
+                        }
+                        return Some(truncate_utf8(
+                            &format!("HTTP {code} {}", reason_tokens.join(" ")),
+                            120,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_mpv_error_detail(prefix: &str, level: &str, text: &str) -> Option<String> {
+    let norm_level = level.trim().to_ascii_lowercase();
+    let norm_prefix = prefix.trim().to_ascii_lowercase();
+    let is_severe = matches!(norm_level.as_str(), "error" | "fatal");
+    let is_media_warn = norm_level == "warn"
+        && matches!(
+            norm_prefix.as_str(),
+            "ffmpeg" | "lavf" | "stream" | "demux" | "cplayer" | "ytdl_hook"
+        );
+    if !is_severe && !is_media_warn {
+        return None;
+    }
+
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if let Some(http_detail) = extract_http_status_detail(&cleaned) {
+        return Some(http_detail);
+    }
+
+    let redacted = redact_http_urls(&cleaned);
+    let redacted = redacted
+        .trim_matches(|c: char| matches!(c, ':' | '-' | ' '))
+        .trim();
+    if redacted.is_empty() {
+        return None;
+    }
+
+    let lower = redacted.to_ascii_lowercase();
+    if lower == "failed to open" || lower == "failed to open." || lower == "loading failed" {
+        return None;
+    }
+
+    const RECOGNIZED_PATTERNS: &[&str] = &[
+        "timed out",
+        "name or service not known",
+        "failed to resolve",
+        "connection refused",
+        "connection reset",
+        "tls",
+        "ssl",
+        "failed to recognize file format",
+        "invalid data found",
+        "end of file",
+    ];
+    if RECOGNIZED_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return Some(truncate_utf8(redacted, 120));
+    }
+
+    None
+}
+
+pub(crate) fn is_premature_eof(
+    duration: f64,
+    max_observed_pos: f64,
+    initial_pos: f64,
+    had_playback_restart: bool,
+) -> bool {
+    if duration <= 15.0 || !duration.is_finite() {
+        return false;
+    }
+    if !had_playback_restart {
+        return true;
+    }
+    let advanced = (max_observed_pos - initial_pos).max(0.0);
+    advanced < 2.0 && max_observed_pos < duration - 15.0
+}
+
+pub(crate) fn is_hard_stream_http_error(detail: &str) -> bool {
+    let Some(rest) = detail.trim().strip_prefix("HTTP ") else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() != 3 {
+        return false;
+    }
+    digits
+        .parse::<u16>()
+        .is_ok_and(|code| matches!(code, 401 | 403 | 404 | 410 | 429 | 451 | 500..=599))
+}
+
+pub(crate) fn format_embedded_mpv_error(file_error: &str, last_detail: Option<&str>) -> String {
+    let chosen = last_detail
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(file_error))
+        .unwrap_or_else(|| file_error.trim());
+    let chosen = if chosen.is_empty() {
+        "stream failed to load"
+    } else {
+        chosen
+    };
+    format!("mpv failed to open stream ({chosen}). Try another source or Pop-out to external mpv.")
+}
+
 #[cfg(desktop)]
 fn emit_state(app: &AppHandle, snapshot: &EmbeddedMpvSnapshot) {
     let _ = app.emit(EVENT_EMBEDDED_STATE, snapshot);
@@ -1059,6 +1227,8 @@ async fn run_embedded_pipe_loop(
 
     let (reader, mut writer) = tokio::io::split(pipe);
     let observe_cmds = concat!(
+        r#"{"command":["request_log_messages","warn"]}"#,
+        "\n",
         r#"{"command":["observe_property",1,"time-pos"]}"#,
         "\n",
         r#"{"command":["observe_property",2,"duration"]}"#,
@@ -1120,6 +1290,10 @@ async fn run_embedded_pipe_loop(
     let mut saved_audio_langs: Vec<String> = Vec::new();
     let mut applied_initial_sub_pref = false;
     let mut scrobbled_completed = false;
+    let mut last_error_detail: Option<String> = None;
+    let initial_start_pos = request.resume_secs.filter(|&s| s >= 10.0).unwrap_or(0.0);
+    let mut max_observed_time_pos = initial_start_pos;
+    let mut had_playback_restart = false;
 
     loop {
         tokio::select! {
@@ -1156,9 +1330,30 @@ async fn run_embedded_pipe_loop(
                     force_time_emit = true;
                     continue;
                 }
+                if event == "start-file" {
+                    last_error_detail = None;
+                    continue;
+                }
+                if event == "log-message" {
+                    let prefix = msg.get("prefix").and_then(Value::as_str).unwrap_or("");
+                    let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
+                    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                    if let Some(detail) = extract_mpv_error_detail(prefix, level, text) {
+                        let keep_existing_http = last_error_detail
+                            .as_deref()
+                            .is_some_and(|prev| prev.starts_with("HTTP "))
+                            && !detail.starts_with("HTTP ");
+                        if !keep_existing_http {
+                            last_error_detail = Some(detail);
+                        }
+                    }
+                    continue;
+                }
                 if event == "playback-restart" {
                     force_time_emit = true;
                     core_idle = false;
+                    had_playback_restart = true;
+                    last_error_detail = None;
                     let snap_opt = inner.lock().ok().and_then(|mut g| {
                         if g.generation != my_generation {
                             return None;
@@ -1184,19 +1379,38 @@ async fn run_embedded_pipe_loop(
                             .get("file_error")
                             .and_then(Value::as_str)
                             .unwrap_or("stream failed to load");
+                        let formatted_err =
+                            format_embedded_mpv_error(file_err, last_error_detail.as_deref());
+                        let is_hard_http = last_error_detail
+                            .as_deref()
+                            .is_some_and(is_hard_stream_http_error);
+                        let mut matched_source_label: Option<String> = None;
                         let snap_opt = inner.lock().ok().and_then(|mut g| {
                             if g.generation != my_generation {
                                 return None;
                             }
                             if let Some(snap) = g.snapshot.as_mut() {
+                                matched_source_label = snap
+                                    .sources
+                                    .iter()
+                                    .find(|s| s.url == request.stream_url)
+                                    .map(|s| s.label.clone());
                                 snap.buffering = false;
                                 snap.playing = false;
-                                snap.error_msg = Some(format!(
-                                    "mpv failed to open stream ({file_err}). Try another source or Pop-out to external mpv."
-                                ));
+                                snap.error_msg = Some(formatted_err.clone());
                             }
                             g.snapshot.clone()
                         });
+                        if is_hard_http {
+                            let state = app.state::<crate::commands::AppState>();
+                            state.record_stream_playback_failure(
+                                &request.plugin_id,
+                                &request.item_id,
+                                &request.stream_url,
+                                request.headers.as_ref(),
+                                matched_source_label.as_deref(),
+                            );
+                        }
                         if let Some(snap) = snap_opt {
                             emit_state(&app, &snap);
                         }
@@ -1214,6 +1428,7 @@ async fn run_embedded_pipe_loop(
                 let mut pause_scrobble: Option<(bool, f64, f64)> = None;
                 let mut pending_audio_langs: Option<Vec<String>> = None;
                 let mut pending_initial_sub_id: Option<i64> = None;
+                let mut premature_eof_failure: Option<Option<String>> = None;
 
                 let updated_snapshot = inner.lock().ok().and_then(|mut g| {
                     if g.generation != my_generation {
@@ -1227,6 +1442,9 @@ async fn run_embedded_pipe_loop(
                         "time-pos" => {
                             if let Some(pos) = data.and_then(Value::as_f64) {
                                 let clamped = pos.max(0.0);
+                                if clamped > max_observed_time_pos {
+                                    max_observed_time_pos = clamped;
+                                }
                                 if clamped > snap.current_time && snap.playing && !paused_for_cache && !eof_reached {
                                     core_idle = false;
                                 }
@@ -1354,14 +1572,36 @@ async fn run_embedded_pipe_loop(
                         }
                         "eof-reached" => {
                             if data.and_then(Value::as_bool) == Some(true) {
-                                eof_reached = true;
-                                if snap.duration > 0.0 {
-                                    snap.current_time = snap.duration;
+                                if is_premature_eof(
+                                    snap.duration,
+                                    max_observed_time_pos,
+                                    initial_start_pos,
+                                    had_playback_restart,
+                                ) {
+                                    eof_reached = true;
+                                    snap.buffering = false;
+                                    snap.playing = false;
+                                    snap.error_msg = Some(format_embedded_mpv_error(
+                                        "stream ended before playback started",
+                                        last_error_detail.as_deref(),
+                                    ));
+                                    premature_eof_failure = Some(
+                                        snap.sources
+                                            .iter()
+                                            .find(|s| s.url == request.stream_url)
+                                            .map(|s| s.label.clone()),
+                                    );
+                                    immediate_emit = true;
+                                } else {
+                                    eof_reached = true;
+                                    if snap.duration > 0.0 {
+                                        snap.current_time = snap.duration;
+                                    }
+                                    snap.playing = false;
+                                    completed = true;
+                                    immediate_emit = true;
+                                    significant_flush = true;
                                 }
-                                snap.playing = false;
-                                completed = true;
-                                immediate_emit = true;
-                                significant_flush = true;
                             } else {
                                 eof_reached = false;
                             }
@@ -1440,6 +1680,17 @@ async fn run_embedded_pipe_loop(
 
                     Some(snap.clone())
                 });
+
+                if let Some(matched_label) = premature_eof_failure {
+                    let state = app.state::<crate::commands::AppState>();
+                    state.record_stream_playback_failure(
+                        &request.plugin_id,
+                        &request.item_id,
+                        &request.stream_url,
+                        request.headers.as_ref(),
+                        matched_label.as_deref(),
+                    );
+                }
 
                 if let Some(sub_id) = pending_initial_sub_id {
                     let cmd_line =
@@ -2021,5 +2272,85 @@ mod tests {
         for (sub, expected) in subs.iter().zip(titles.iter()) {
             assert_eq!(sub.title.as_deref(), Some(*expected));
         }
+    }
+
+    #[test]
+    fn extracts_http_error_and_redacts_urls_from_mpv_logs() {
+        assert_eq!(
+            extract_mpv_error_detail("ffmpeg", "error", "https: HTTP error 403 Forbidden\n").as_deref(),
+            Some("HTTP 403 Forbidden")
+        );
+        assert_eq!(
+            extract_mpv_error_detail("ffmpeg", "warn", "Server returned 404 Not Found").as_deref(),
+            Some("HTTP 404 Not Found")
+        );
+        assert_eq!(
+            extract_mpv_error_detail("ffmpeg", "error", "HTTP error 503").as_deref(),
+            Some("HTTP 503")
+        );
+        assert_eq!(
+            extract_mpv_error_detail(
+                "stream",
+                "error",
+                "Connection timed out reading https://cdn.example.com/secret?token=xyz"
+            )
+            .as_deref(),
+            Some("Connection timed out reading")
+        );
+        assert_eq!(
+            extract_mpv_error_detail(
+                "cplayer",
+                "error",
+                "Failed to open https://cdn.example.com/secret?token=xyz"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_mpv_error_detail("osc", "warn", "Some unrelated UI warning"),
+            None
+        );
+        assert_eq!(
+            extract_mpv_error_detail("ffmpeg", "info", "HTTP error 403 Forbidden"),
+            None
+        );
+        assert_eq!(
+            extract_mpv_error_detail("demux", "error", "Failed to recognize file format.").as_deref(),
+            Some("Failed to recognize file format.")
+        );
+
+        assert_eq!(
+            format_embedded_mpv_error("loading failed", Some("HTTP 403 Forbidden")),
+            "mpv failed to open stream (HTTP 403 Forbidden). Try another source or Pop-out to external mpv."
+        );
+        assert_eq!(
+            format_embedded_mpv_error("loading failed", None),
+            "mpv failed to open stream (loading failed). Try another source or Pop-out to external mpv."
+        );
+        assert_eq!(
+            format_embedded_mpv_error("loading failed", Some("loading failed")),
+            "mpv failed to open stream (loading failed). Try another source or Pop-out to external mpv."
+        );
+
+        assert!(is_hard_stream_http_error("HTTP 403 Forbidden"));
+        assert!(is_hard_stream_http_error("HTTP 429 Too Many Requests"));
+        assert!(is_hard_stream_http_error("HTTP 404 Not Found"));
+        assert!(is_hard_stream_http_error("HTTP 503"));
+        assert!(!is_hard_stream_http_error("HTTP 405 Method Not Allowed"));
+        assert!(!is_hard_stream_http_error("HTTP 416 Range Not Satisfiable"));
+        assert!(!is_hard_stream_http_error("Connection timed out"));
+    }
+
+    #[test]
+    fn detects_premature_eof_without_marking_watched() {
+        // Breaking Bad S00E01 (58:20 = 3500s) ended before playback started
+        assert!(is_premature_eof(3500.0, 0.0, 0.0, false));
+        // Resumed at 120s and barely moved before EOF
+        assert!(is_premature_eof(3500.0, 120.5, 120.0, true));
+        // Normal playback reached the end
+        assert!(!is_premature_eof(3500.0, 3498.0, 0.0, true));
+        // Resumed near the end (95%+) and finished naturally
+        assert!(!is_premature_eof(3500.0, 3490.5, 3490.0, true));
+        // Short clip <= 15s is never treated as premature EOF
+        assert!(!is_premature_eof(10.0, 0.0, 0.0, false));
     }
 }

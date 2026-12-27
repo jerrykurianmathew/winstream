@@ -100,6 +100,35 @@ export interface UpdateCheckResult {
   error?: string | null;
 }
 
+export interface TmdbConfigStatus {
+  configured: boolean;
+  source: "secretStore" | "env" | "none" | string;
+  authKind: "v3_key" | "v4_bearer" | "none" | string;
+  maskedKey?: string | null;
+}
+
+export interface TmdbTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export function getTmdbConfigStatus(): Promise<TmdbConfigStatus> {
+  return invoke<TmdbConfigStatus>("get_tmdb_config_status");
+}
+
+export function saveTmdbApiKey(apiKey: string): Promise<TmdbConfigStatus> {
+  return invoke<TmdbConfigStatus>("save_tmdb_api_key", { apiKey });
+}
+
+export function clearTmdbApiKey(): Promise<TmdbConfigStatus> {
+  return invoke<TmdbConfigStatus>("clear_tmdb_api_key");
+}
+
+export function testTmdbApiKey(apiKey?: string): Promise<TmdbTestResult> {
+  return invoke<TmdbTestResult>("test_tmdb_api_key", { apiKey: apiKey ?? null });
+}
+
 export function enrichTitleMetadata(
   title: string,
   year: number | null | undefined,

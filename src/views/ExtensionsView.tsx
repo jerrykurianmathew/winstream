@@ -1,5 +1,6 @@
 import {
   Download,
+  Globe,
   Loader2,
   Plus,
   Power,
@@ -12,29 +13,48 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
+import {
+  areAllVisibleSelected,
+  areSomeVisibleSelected,
+  pruneSelection,
+  toggleRangeSelection,
+  toggleSelectAllVisible,
+  toggleSelection,
+} from "../lib/selection";
 import { useAppStore } from "../store/useAppStore";
 import {
   extAddRepo,
+  extClearDomainOverrides,
   extFetchCatalog,
+  extGetDomainOverrides,
   extGetNetworkOverrides,
   extGetPreferences,
+  extImportDomainOverridesUrl,
   extInstall,
   extListInstalled,
+  extListNuvioHealth,
   extListRepos,
   extRemoveRepo,
+  extResetNuvioHealth,
   extRollback,
+  extSaveDomainOverrides,
   extSetNetworkOverrides,
   extSetPreference,
+  extTestNuvioPlugins,
   extTestRepo,
   extToggleEnabled,
   extUninstall,
+  isNuvioExtension,
   notifyExtensionsUpdated,
   type ExtCatalogEntry,
+  type ExtDomainOverrides,
   type ExtInstalledEntry,
   type ExtPrefEntry,
   type ExtRepo,
+  type NuvioPluginHealthEntry,
+  type NuvioPluginTestResult,
 } from "../types/extensions";
 
 function ExtensionIcon({ src }: { src: string }) {
@@ -66,6 +86,17 @@ export function ExtensionsView() {
   const [catalog, setCatalog] = useState<ExtCatalogEntry[]>([]);
   const [repoInput, setRepoInput] = useState("");
   const [hideNsfw, setHideNsfw] = useState(true);
+  const [catalogQuery, setCatalogQuery] = useState("");
+  const [installedQuery, setInstalledQuery] = useState("");
+  const [catalogKindFilter, setCatalogKindFilter] = useState<"all" | "mangayomi" | "nuvio">("all");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const lastAnchorIdRef = useRef<string | null>(null);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const [bulkProgress, setBulkProgress] = useState<{
+    action: string;
+    done: number;
+    total: number;
+  } | null>(null);
   const [addingRepo, setAddingRepo] = useState(false);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [updatingAll, setUpdatingAll] = useState(false);
@@ -81,12 +112,31 @@ export function ExtensionsView() {
   const [savingNet, setSavingNet] = useState(false);
   const [testingRepoUrl, setTestingRepoUrl] = useState<string | null>(null);
   const [repoTestBadge, setRepoTestBadge] = useState<Record<string, { ok: boolean; label: string }>>({});
+  const [nuvioHealthMap, setNuvioHealthMap] = useState<Record<string, NuvioPluginHealthEntry>>({});
+  const [testingNuvio, setTestingNuvio] = useState(false);
+  const [nuvioTestResults, setNuvioTestResults] = useState<Record<string, NuvioPluginTestResult>>({});
+  const [domainOverrides, setDomainOverrides] = useState<ExtDomainOverrides>({ domains: {} });
+  const [domainsPanelOpen, setDomainsPanelOpen] = useState(false);
+  const [domainUrlInput, setDomainUrlInput] = useState("");
+  const [domainTextInput, setDomainTextInput] = useState("");
+  const [savingDomains, setSavingDomains] = useState(false);
 
   const loadLocal = useCallback(async () => {
     try {
-      const [repoList, instList] = await Promise.all([extListRepos(), extListInstalled()]);
+      const [repoList, instList, healthList, overrides] = await Promise.all([
+        extListRepos(),
+        extListInstalled(),
+        extListNuvioHealth().catch(() => [] as NuvioPluginHealthEntry[]),
+        extGetDomainOverrides().catch(() => ({ domains: {} }) as ExtDomainOverrides),
+      ]);
       setRepos(repoList);
       setInstalled(instList);
+      const nextHealth: Record<string, NuvioPluginHealthEntry> = {};
+      for (const h of healthList) {
+        nextHealth[h.id] = h;
+      }
+      setNuvioHealthMap(nextHealth);
+      setDomainOverrides(overrides);
       return { repoList, instList };
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -120,10 +170,544 @@ export function ExtensionsView() {
     [catalog]
   );
 
-  const visibleCatalog = useMemo(
-    () => (hideNsfw ? catalog.filter((entry) => !entry.isNsfw) : catalog),
-    [catalog, hideNsfw]
+  const hasBothCatalogKinds = useMemo(() => {
+    let hasNuvio = false;
+    let hasMangayomi = false;
+    for (const entry of catalog) {
+      if (isNuvioExtension(entry)) hasNuvio = true;
+      else hasMangayomi = true;
+      if (hasNuvio && hasMangayomi) return true;
+    }
+    return false;
+  }, [catalog]);
+
+  const visibleCatalog = useMemo(() => {
+    const q = catalogQuery.trim().toLowerCase();
+    return catalog.filter((entry) => {
+      if (hideNsfw && entry.isNsfw) return false;
+      if (catalogKindFilter === "nuvio" && !isNuvioExtension(entry)) return false;
+      if (catalogKindFilter === "mangayomi" && isNuvioExtension(entry)) return false;
+      if (!q) return true;
+      return (
+        entry.name.toLowerCase().includes(q) ||
+        entry.lang.toLowerCase().includes(q) ||
+        (entry.description ?? "").toLowerCase().includes(q) ||
+        (entry.baseUrl ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [catalog, hideNsfw, catalogKindFilter, catalogQuery]);
+
+  const visibleInstalled = useMemo(() => {
+    const q = installedQuery.trim().toLowerCase();
+    if (!q) return installed;
+    return installed.filter(
+      (entry) =>
+        entry.name.toLowerCase().includes(q) ||
+        entry.lang.toLowerCase().includes(q) ||
+        (entry.description ?? "").toLowerCase().includes(q) ||
+        (entry.baseUrl ?? "").toLowerCase().includes(q)
+    );
+  }, [installed, installedQuery]);
+
+  const enabledNuvioCount = useMemo(
+    () => installed.filter((e) => e.enabled !== false && isNuvioExtension(e)).length,
+    [installed]
   );
+
+  const installedNuvioCount = useMemo(
+    () => installed.filter((e) => isNuvioExtension(e)).length,
+    [installed]
+  );
+
+  const disabledNuvioEntries = useMemo(
+    () => installed.filter((e) => e.enabled === false && isNuvioExtension(e)),
+    [installed]
+  );
+
+  const nuvioHealthCounts = useMemo(() => {
+    let working = 0;
+    let failing = 0;
+    for (const ext of installed) {
+      if (!isNuvioExtension(ext)) continue;
+      const live = nuvioTestResults[ext.id];
+      const persisted = nuvioHealthMap[ext.id];
+      if (live) {
+        if (live.status === "working") working += 1;
+        else if (
+          live.status === "blocked" ||
+          live.status === "error" ||
+          live.status === "timeout" ||
+          live.status === "mismatch"
+        ) {
+          failing += 1;
+        }
+      } else if (persisted) {
+        if (persisted.successes > 0 && persisted.consecutiveFailures === 0) working += 1;
+        else if (persisted.consecutiveFailures > 0) failing += 1;
+      }
+    }
+    return { working, failing };
+  }, [installed, nuvioHealthMap, nuvioTestResults]);
+
+  const failingEnabledNuvioEntries = useMemo(
+    () =>
+      installed.filter((ext) => {
+        if (ext.enabled === false || !isNuvioExtension(ext)) return false;
+        const live = nuvioTestResults[ext.id];
+        if (live) {
+          return (
+            live.status === "blocked" ||
+            live.status === "error" ||
+            live.status === "timeout" ||
+            live.status === "mismatch"
+          );
+        }
+        const persisted = nuvioHealthMap[ext.id];
+        return Boolean(persisted && persisted.consecutiveFailures > 0);
+      }),
+    [installed, nuvioHealthMap, nuvioTestResults]
+  );
+
+  const emptyEnabledNuvioEntries = useMemo(
+    () =>
+      installed.filter((ext) => {
+        if (ext.enabled === false || !isNuvioExtension(ext)) return false;
+        const live = nuvioTestResults[ext.id];
+        if (live) {
+          return live.status === "empty";
+        }
+        const persisted = nuvioHealthMap[ext.id];
+        return Boolean(
+          persisted &&
+            persisted.successes === 0 &&
+            persisted.attempts >= 3 &&
+            persisted.consecutiveFailures === 0 &&
+            persisted.lastStatus === "empty"
+        );
+      }),
+    [installed, nuvioHealthMap, nuvioTestResults]
+  );
+
+  const handleDisableEmptyNuvio = useCallback(async () => {
+    if (emptyEnabledNuvioEntries.length === 0 || bulkProgress || testingNuvio) return;
+    setBulkProgress({
+      action: "Disabling empty",
+      done: 0,
+      total: emptyEnabledNuvioEntries.length,
+    });
+    let disabledCount = 0;
+    try {
+      for (let i = 0; i < emptyEnabledNuvioEntries.length; i++) {
+        const entry = emptyEnabledNuvioEntries[i];
+        if (!entry) continue;
+        try {
+          await extToggleEnabled(entry.id, false);
+          disabledCount += 1;
+        } catch {
+          // Continue disabling remaining empty plugins
+        }
+        setBulkProgress({
+          action: "Disabling empty",
+          done: i + 1,
+          total: emptyEnabledNuvioEntries.length,
+        });
+      }
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("success", `Disabled ${disabledCount} empty Nuvio plugin(s)`);
+    } finally {
+      setBulkProgress(null);
+    }
+  }, [bulkProgress, emptyEnabledNuvioEntries, loadLocal, pushToast, testingNuvio]);
+
+  const handleTestNuvioPlugins = useCallback(async () => {
+    if (testingNuvio || bulkProgress) return;
+    setTestingNuvio(true);
+    setErrorMsg(null);
+    try {
+      const results = await extTestNuvioPlugins();
+      const map: Record<string, NuvioPluginTestResult> = {};
+      let working = 0;
+      let blocked = 0;
+      let empty = 0;
+      for (const r of results) {
+        map[r.id] = r;
+        if (r.status === "working") working += 1;
+        else if (r.status === "empty") empty += 1;
+        else blocked += 1;
+      }
+      setNuvioTestResults(map);
+      await loadLocal();
+      pushToast(
+        working > 0 ? "success" : "info",
+        `Tested ${results.length} Nuvio plugin(s)`,
+        `${working} working · ${blocked} failing/blocked · ${empty} empty`
+      );
+    } catch (err: unknown) {
+      pushToast("error", "Plugin test failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingNuvio(false);
+    }
+  }, [bulkProgress, loadLocal, pushToast, testingNuvio]);
+
+  const handleDisableFailingNuvio = useCallback(async () => {
+    if (failingEnabledNuvioEntries.length === 0 || bulkProgress || testingNuvio) return;
+    setBulkProgress({
+      action: "Disabling failing",
+      done: 0,
+      total: failingEnabledNuvioEntries.length,
+    });
+    let disabledCount = 0;
+    try {
+      for (let i = 0; i < failingEnabledNuvioEntries.length; i++) {
+        const entry = failingEnabledNuvioEntries[i];
+        if (!entry) continue;
+        try {
+          await extToggleEnabled(entry.id, false);
+          disabledCount += 1;
+        } catch {
+          // Continue disabling remaining failing plugins
+        }
+        setBulkProgress({
+          action: "Disabling failing",
+          done: i + 1,
+          total: failingEnabledNuvioEntries.length,
+        });
+      }
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("success", `Disabled ${disabledCount} failing Nuvio plugin(s)`);
+    } finally {
+      setBulkProgress(null);
+    }
+  }, [bulkProgress, failingEnabledNuvioEntries, loadLocal, pushToast, testingNuvio]);
+
+  const domainOverrideCount = useMemo(
+    () => Object.keys(domainOverrides.domains ?? {}).length,
+    [domainOverrides]
+  );
+
+  const handleToggleDomainsPanel = () => {
+    setDomainsPanelOpen((prev) => {
+      const nextOpen = !prev;
+      if (nextOpen) {
+        setDomainUrlInput(domainOverrides.sourceUrl ?? "");
+        const count = Object.keys(domainOverrides.domains ?? {}).length;
+        setDomainTextInput(
+          count > 0 ? JSON.stringify(domainOverrides.domains, null, 2) : ""
+        );
+      }
+      return nextOpen;
+    });
+  };
+
+  const handleSaveDomainOverrides = async () => {
+    if (savingDomains) return;
+    setSavingDomains(true);
+    setErrorMsg(null);
+    try {
+      const saved = await extSaveDomainOverrides(
+        domainTextInput,
+        domainUrlInput.trim() || null
+      );
+      const count = Object.keys(saved.domains ?? {}).length;
+      setDomainOverrides(saved);
+      setDomainTextInput(count > 0 ? JSON.stringify(saved.domains, null, 2) : "");
+      setNuvioTestResults({});
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("success", `Applied ${count} domain override(s) — health reset`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+      pushToast("error", "Failed to save domain overrides", msg);
+    } finally {
+      setSavingDomains(false);
+    }
+  };
+
+  const handleImportDomainOverridesUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = domainUrlInput.trim();
+    if (!url || savingDomains) return;
+    setSavingDomains(true);
+    setErrorMsg(null);
+    try {
+      const saved = await extImportDomainOverridesUrl(url);
+      const count = Object.keys(saved.domains ?? {}).length;
+      setDomainOverrides(saved);
+      setDomainUrlInput(saved.sourceUrl ?? url);
+      setDomainTextInput(count > 0 ? JSON.stringify(saved.domains, null, 2) : "");
+      setNuvioTestResults({});
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("success", `Applied ${count} domain override(s) — health reset`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+      pushToast("error", "Failed to import domains", msg);
+    } finally {
+      setSavingDomains(false);
+    }
+  };
+
+  const handleClearDomainOverrides = async () => {
+    if (savingDomains) return;
+    setSavingDomains(true);
+    setErrorMsg(null);
+    try {
+      const cleared = await extClearDomainOverrides();
+      setDomainOverrides(cleared);
+      setDomainUrlInput("");
+      setDomainTextInput("");
+      setNuvioTestResults({});
+      await loadLocal();
+      notifyExtensionsUpdated();
+      pushToast("info", "Cleared all domain overrides");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+      pushToast("error", "Failed to clear domain overrides", msg);
+    } finally {
+      setSavingDomains(false);
+    }
+  };
+
+  const handleResetNuvioHealth = useCallback(async () => {
+    try {
+      await extResetNuvioHealth();
+      setNuvioTestResults({});
+      setNuvioHealthMap({});
+      pushToast("success", "Nuvio plugin health history reset");
+    } catch (err: unknown) {
+      pushToast("error", "Reset failed", err instanceof Error ? err.message : String(err));
+    }
+  }, [pushToast]);
+
+  const activeValidIds = useMemo(
+    () => (tab === "available" ? catalog.map((e) => e.id) : installed.map((e) => e.id)),
+    [tab, catalog, installed]
+  );
+
+  const effectiveSelectedIds = useMemo(
+    () => pruneSelection(selectedIds, activeValidIds),
+    [selectedIds, activeValidIds]
+  );
+
+  const activeVisibleIds = useMemo(
+    () =>
+      tab === "available"
+        ? visibleCatalog.map((e) => e.id)
+        : visibleInstalled.map((e) => e.id),
+    [tab, visibleCatalog, visibleInstalled]
+  );
+
+  const allVisibleSelected = useMemo(
+    () => areAllVisibleSelected(effectiveSelectedIds, activeVisibleIds),
+    [effectiveSelectedIds, activeVisibleIds]
+  );
+  const someVisibleSelected = useMemo(
+    () => areSomeVisibleSelected(effectiveSelectedIds, activeVisibleIds),
+    [effectiveSelectedIds, activeVisibleIds]
+  );
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const switchTab = (next: "installed" | "available") => {
+    if (next !== tab) {
+      setTab(next);
+      setSelectedIds(new Set());
+      lastAnchorIdRef.current = null;
+    }
+  };
+
+  const handleToggleItemSelect = (id: string, shiftKey: boolean) => {
+    setSelectedIds((prev) => {
+      const clean = pruneSelection(prev, activeValidIds);
+      return shiftKey
+        ? toggleRangeSelection(clean, activeVisibleIds, lastAnchorIdRef.current, id)
+        : toggleSelection(clean, id);
+    });
+    lastAnchorIdRef.current = id;
+  };
+
+  const handleToggleSelectAll = () => {
+    setSelectedIds((prev) =>
+      toggleSelectAllVisible(pruneSelection(prev, activeValidIds), activeVisibleIds)
+    );
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    lastAnchorIdRef.current = null;
+  };
+
+  const selectedCatalogEntries = useMemo(
+    () =>
+      tab === "available"
+        ? catalog.filter((entry) => effectiveSelectedIds.has(entry.id))
+        : [],
+    [tab, catalog, effectiveSelectedIds]
+  );
+
+  const selectedInstallableCatalog = useMemo(
+    () => selectedCatalogEntries.filter((entry) => !entry.installed || entry.updateAvailable),
+    [selectedCatalogEntries]
+  );
+  const selectedHasUpdatesCatalog = useMemo(
+    () => selectedInstallableCatalog.some((entry) => entry.updateAvailable),
+    [selectedInstallableCatalog]
+  );
+  const selectedInstalledCatalog = useMemo(
+    () => selectedCatalogEntries.filter((entry) => entry.installed),
+    [selectedCatalogEntries]
+  );
+
+  const selectedInstalledEntries = useMemo(
+    () =>
+      tab === "installed"
+        ? installed.filter((entry) => effectiveSelectedIds.has(entry.id))
+        : [],
+    [tab, installed, effectiveSelectedIds]
+  );
+  const selectedDisabledEntries = useMemo(
+    () => selectedInstalledEntries.filter((entry) => entry.enabled === false),
+    [selectedInstalledEntries]
+  );
+  const selectedEnabledEntries = useMemo(
+    () => selectedInstalledEntries.filter((entry) => entry.enabled !== false),
+    [selectedInstalledEntries]
+  );
+  const selectedUpdatableEntries = useMemo(
+    () =>
+      selectedInstalledEntries.filter((ext) =>
+        catalog.some((c) => c.id === ext.id && c.updateAvailable)
+      ),
+    [selectedInstalledEntries, catalog]
+  );
+
+  const isBulkBusy = bulkProgress !== null || updatingAll;
+
+  const handleBulkInstall = async (targets: Array<{ id: string; name: string }>, verb = "Installing") => {
+    if (targets.length === 0 || isBulkBusy) return;
+    setErrorMsg(null);
+    setBulkProgress({ action: verb, done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    const succeededIds = new Set<string>();
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      try {
+        await extInstall(target.id);
+        succeededIds.add(target.id);
+        okCount += 1;
+      } catch {
+        failCount += 1;
+      }
+      setBulkProgress({ action: verb, done: i + 1, total: targets.length });
+    }
+    await loadLocal();
+    if (succeededIds.size > 0) {
+      setCatalog((prev) =>
+        prev.map((item) =>
+          succeededIds.has(item.id)
+            ? {
+                ...item,
+                installed: true,
+                installedVersion: item.version,
+                updateAvailable: false,
+              }
+            : item
+        )
+      );
+      notifyExtensionsUpdated();
+    }
+    setBulkProgress(null);
+    clearSelection();
+    pushToast(
+      failCount === 0 ? "success" : okCount > 0 ? "info" : "error",
+      `${verb === "Updating" ? "Updated" : "Installed"} ${okCount}/${targets.length} plugin(s)`,
+      failCount > 0 ? `${failCount} failed.` : undefined
+    );
+  };
+
+  const handleBulkUninstall = async (targets: Array<{ id: string; name: string }>) => {
+    if (targets.length === 0 || isBulkBusy) return;
+    setErrorMsg(null);
+    setBulkProgress({ action: "Uninstalling", done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    const removedIds = new Set<string>();
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      try {
+        await extUninstall(target.id);
+        removedIds.add(target.id);
+        okCount += 1;
+      } catch {
+        failCount += 1;
+      }
+      setBulkProgress({ action: "Uninstalling", done: i + 1, total: targets.length });
+    }
+    await loadLocal();
+    if (removedIds.size > 0) {
+      setCatalog((prev) =>
+        prev.map((item) =>
+          removedIds.has(item.id)
+            ? { ...item, installed: false, installedVersion: null, updateAvailable: false }
+            : item
+        )
+      );
+      notifyExtensionsUpdated();
+    }
+    setBulkProgress(null);
+    clearSelection();
+    pushToast(
+      failCount === 0 ? "info" : "error",
+      `Uninstalled ${okCount}/${targets.length} plugin(s)`,
+      failCount > 0 ? `${failCount} failed.` : undefined
+    );
+  };
+
+  const handleBulkToggleEnabled = async (
+    targets: ExtInstalledEntry[],
+    nextEnabled: boolean
+  ) => {
+    if (targets.length === 0 || isBulkBusy) return;
+    const verb = nextEnabled ? "Enabling" : "Disabling";
+    setErrorMsg(null);
+    setBulkProgress({ action: verb, done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      try {
+        await extToggleEnabled(target.id, nextEnabled);
+        okCount += 1;
+      } catch {
+        failCount += 1;
+      }
+      setBulkProgress({ action: verb, done: i + 1, total: targets.length });
+    }
+    await loadLocal();
+    if (okCount > 0) {
+      notifyExtensionsUpdated();
+    }
+    setBulkProgress(null);
+    clearSelection();
+    pushToast(
+      failCount === 0 ? "success" : "error",
+      `${nextEnabled ? "Enabled" : "Disabled"} ${okCount}/${targets.length} plugin(s)`,
+      failCount > 0 ? `${failCount} failed.` : undefined
+    );
+  };
 
   const handleAddRepo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -355,7 +939,7 @@ export function ExtensionsView() {
             Extensions
           </h1>
           <p className="mt-0.5 text-[12px] text-[#a1a1aa]">
-            Mangayomi-compatible JavaScript repositories executed locally in a QuickJS sandbox
+            Mangayomi &amp; Nuvio JavaScript repositories executed locally in a QuickJS sandbox
           </p>
         </div>
 
@@ -375,6 +959,22 @@ export function ExtensionsView() {
               <span>Update All ({updatableEntries.length})</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={handleToggleDomainsPanel}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3.5 text-[12px] font-medium transition-colors ${
+              domainsPanelOpen || domainOverrideCount > 0
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                : "border-[#27272a] bg-[#18181b] text-[#fafafa] hover:bg-[#1f1f23]"
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            <span>
+              {domainOverrideCount > 0
+                ? `Domains (${domainOverrideCount})`
+                : "Domain Overrides"}
+            </span>
+          </button>
           <button
             type="button"
             disabled={loadingCatalog || repos.length === 0}
@@ -397,8 +997,8 @@ export function ExtensionsView() {
             type="url"
             value={repoInput}
             onChange={(e) => setRepoInput(e.target.value)}
-            placeholder={SAMPLE_REPO_URL}
-            aria-label="Mangayomi anime_index.json repository URL"
+            placeholder="Mangayomi (anime_index.json) or Nuvio (manifest.json) repository URL"
+            aria-label="Mangayomi anime_index.json or Nuvio manifest.json repository URL"
             className="h-9 min-w-[240px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none"
           />
           <button
@@ -486,6 +1086,92 @@ export function ExtensionsView() {
         )}
       </div>
 
+      {domainsPanelOpen && (
+        <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-[#18181b] p-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[#fafafa]">
+                Domain Overrides (Mirror Map)
+              </h2>
+              <p className="mt-0.5 text-[11px] text-[#a1a1aa]">
+                Rewrite outdated plugin domains at runtime without editing scripts. Paste a
+                JSON/key-value map or fetch a remote domains.json URL.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDomainsPanelOpen(false)}
+              aria-label="Close domain overrides"
+              className="flex h-7 w-7 items-center justify-center rounded text-[#71717a] hover:bg-[#27272a] hover:text-[#fafafa]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <form
+            onSubmit={(e) => void handleImportDomainOverridesUrl(e)}
+            className="flex flex-wrap gap-2"
+          >
+            <input
+              type="url"
+              value={domainUrlInput}
+              onChange={(e) => setDomainUrlInput(e.target.value)}
+              placeholder="https://example.com/domains.json"
+              aria-label="Remote domains.json URL"
+              className="h-9 min-w-[240px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-emerald-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={savingDomains || !domainUrlInput.trim()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 text-[12px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              {savingDomains && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>Fetch &amp; Apply</span>
+            </button>
+          </form>
+
+          <div className="space-y-2">
+            <textarea
+              rows={6}
+              value={domainTextInput}
+              onChange={(e) => setDomainTextInput(e.target.value)}
+              placeholder={'"plugin-key": "https://mirror.example.com",\n"another-key": "https://new1.example.org"'}
+              aria-label="Domain overrides JSON or key-value map"
+              className="w-full rounded-lg border border-[#27272a] bg-[#09090b] p-3 font-mono text-[11px] leading-relaxed text-[#fafafa] placeholder:text-[#52525b] focus:border-emerald-500 focus:outline-none"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingDomains}
+                  onClick={() => void handleSaveDomainOverrides()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-50"
+                >
+                  {savingDomains && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>Apply Domains</span>
+                </button>
+                {domainOverrideCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={savingDomains}
+                    onClick={() => void handleClearDomainOverrides()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Clear All</span>
+                  </button>
+                )}
+              </div>
+              <span className="text-[11px] text-[#a1a1aa] tabular-nums">
+                {domainOverrideCount > 0
+                  ? `${domainOverrideCount} active override(s)`
+                  : "No active overrides"}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {errorMsg && (
         <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-[12px] text-rose-300">
           {errorMsg}
@@ -497,7 +1183,7 @@ export function ExtensionsView() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setTab("installed")}
+            onClick={() => switchTab("installed")}
             className={`h-8 rounded-lg px-3.5 text-[12px] font-medium transition-colors ${
               tab === "installed"
                 ? "bg-[#6366f1] text-white"
@@ -508,7 +1194,7 @@ export function ExtensionsView() {
           </button>
           <button
             type="button"
-            onClick={() => setTab("available")}
+            onClick={() => switchTab("available")}
             className={`h-8 rounded-lg px-3.5 text-[12px] font-medium transition-colors ${
               tab === "available"
                 ? "bg-[#6366f1] text-white"
@@ -530,33 +1216,324 @@ export function ExtensionsView() {
         </label>
       </div>
 
+      {tab === "installed" && installed.length > 4 && (
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#71717a]" />
+          <input
+            type="search"
+            value={installedQuery}
+            onChange={(e) => setInstalledQuery(e.target.value)}
+            placeholder="Filter installed plugins by name, language, or description..."
+            aria-label="Filter installed extensions"
+            className="h-9 w-full rounded-lg border border-[#27272a] bg-[#111114] pl-8 pr-8 text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none"
+          />
+          {installedQuery && (
+            <button
+              type="button"
+              onClick={() => setInstalledQuery("")}
+              aria-label="Clear installed filter"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-[#71717a] hover:text-[#fafafa]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {tab === "installed" && installedNuvioCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-cyan-500/25 bg-cyan-500/10 px-3 py-2 text-[12px] text-cyan-200">
+          <div className="min-w-0 flex-1">
+            <span>
+              {enabledNuvioCount} enabled Nuvio plugin(s)
+              {nuvioHealthCounts.working > 0 || nuvioHealthCounts.failing > 0
+                ? ` · ${nuvioHealthCounts.working} working · ${nuvioHealthCounts.failing} failing/blocked`
+                : " — health is learned and persisted across restarts."}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {enabledNuvioCount === 0 && disabledNuvioEntries.length > 0 && (
+              <button
+                type="button"
+                disabled={testingNuvio || isBulkBusy}
+                onClick={() => void handleBulkToggleEnabled(disabledNuvioEntries, true)}
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-[#6366f1] px-2.5 text-[11px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-50"
+              >
+                <Power className="h-3 w-3" />
+                <span>Enable All Nuvio ({disabledNuvioEntries.length})</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={testingNuvio || isBulkBusy || enabledNuvioCount === 0}
+              onClick={() => void handleTestNuvioPlugins()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-cyan-400/40 bg-cyan-500/20 px-2.5 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50"
+            >
+              {testingNuvio ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Wifi className="h-3 w-3" />
+              )}
+              <span>{testingNuvio ? "Testing..." : "Test Enabled Plugins"}</span>
+            </button>
+            {failingEnabledNuvioEntries.length > 0 && (
+              <button
+                type="button"
+                disabled={testingNuvio || isBulkBusy}
+                onClick={() => void handleDisableFailingNuvio()}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-rose-400/40 bg-rose-500/15 px-2.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+              >
+                <Power className="h-3 w-3" />
+                <span>Disable Failing ({failingEnabledNuvioEntries.length})</span>
+              </button>
+            )}
+            {emptyEnabledNuvioEntries.length > 0 && (
+              <button
+                type="button"
+                disabled={testingNuvio || isBulkBusy}
+                title="Disable plugins that returned no streams across multiple checks (you can re-enable regional plugins anytime)"
+                onClick={() => void handleDisableEmptyNuvio()}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/10 px-2.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+              >
+                <Power className="h-3 w-3" />
+                <span>Disable Empty ({emptyEnabledNuvioEntries.length})</span>
+              </button>
+            )}
+            {(Object.keys(nuvioHealthMap).length > 0 ||
+              Object.keys(nuvioTestResults).length > 0) && (
+              <button
+                type="button"
+                disabled={testingNuvio || isBulkBusy}
+                onClick={() => void handleResetNuvioHealth()}
+                className="inline-flex h-7 items-center rounded-md border border-[#27272a] bg-[#111114] px-2.5 text-[11px] font-medium text-[#a1a1aa] hover:text-[#fafafa] disabled:opacity-50"
+              >
+                Reset Health
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "available" && catalog.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[220px] flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#71717a]" />
+            <input
+              type="search"
+              value={catalogQuery}
+              onChange={(e) => setCatalogQuery(e.target.value)}
+              placeholder="Filter available plugins by name, language, or description..."
+              aria-label="Filter available extensions"
+              className="h-9 w-full rounded-lg border border-[#27272a] bg-[#111114] pl-8 pr-8 text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none"
+            />
+            {catalogQuery && (
+              <button
+                type="button"
+                onClick={() => setCatalogQuery("")}
+                aria-label="Clear filter"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#71717a] hover:text-[#fafafa]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          {hasBothCatalogKinds && (
+            <div className="flex items-center gap-1 rounded-lg border border-[#27272a] bg-[#111114] p-1">
+              {(["all", "mangayomi", "nuvio"] as const).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  onClick={() => setCatalogKindFilter(kind)}
+                  className={`h-7 rounded-md px-2.5 text-[11px] font-medium capitalize transition-colors ${
+                    catalogKindFilter === kind
+                      ? "bg-[#6366f1] text-white"
+                      : "text-[#a1a1aa] hover:text-[#fafafa]"
+                  }`}
+                >
+                  {kind === "all" ? "All" : kind}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeVisibleIds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#27272a] bg-[#18181b] px-3 py-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-[12px] font-medium text-[#fafafa]">
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={isBulkBusy}
+                onChange={handleToggleSelectAll}
+                className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
+              />
+              <span>
+                {allVisibleSelected
+                  ? `Deselect All (${activeVisibleIds.length})`
+                  : `Select All (${activeVisibleIds.length})`}
+              </span>
+            </label>
+            {effectiveSelectedIds.size > 0 && (
+              <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-300 tabular-nums">
+                {effectiveSelectedIds.size} selected
+              </span>
+            )}
+            {bulkProgress && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-[#a1a1aa] tabular-nums">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                <span>
+                  {bulkProgress.action} {bulkProgress.done}/{bulkProgress.total}...
+                </span>
+              </span>
+            )}
+          </div>
+
+          {effectiveSelectedIds.size > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {tab === "available" ? (
+                <>
+                  {selectedInstallableCatalog.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isBulkBusy}
+                      onClick={() =>
+                        void handleBulkInstall(selectedInstallableCatalog, "Installing")
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3 text-[11px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>
+                        {selectedHasUpdatesCatalog
+                          ? `Install / Update Selected (${selectedInstallableCatalog.length})`
+                          : `Install Selected (${selectedInstallableCatalog.length})`}
+                      </span>
+                    </button>
+                  )}
+                  {selectedInstalledCatalog.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isBulkBusy}
+                      onClick={() => void handleBulkUninstall(selectedInstalledCatalog)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Uninstall Selected ({selectedInstalledCatalog.length})</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {selectedDisabledEntries.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isBulkBusy}
+                      onClick={() => void handleBulkToggleEnabled(selectedDisabledEntries, true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      <span>Enable Selected ({selectedDisabledEntries.length})</span>
+                    </button>
+                  )}
+                  {selectedEnabledEntries.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isBulkBusy}
+                      onClick={() => void handleBulkToggleEnabled(selectedEnabledEntries, false)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#3f3f46] bg-[#111114] px-3 text-[11px] font-semibold text-[#e4e4e7] hover:bg-[#1f1f23] disabled:opacity-50"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      <span>Disable Selected ({selectedEnabledEntries.length})</span>
+                    </button>
+                  )}
+                  {selectedUpdatableEntries.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isBulkBusy}
+                      onClick={() =>
+                        void handleBulkInstall(selectedUpdatableEntries, "Updating")
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3 text-[11px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Update Selected ({selectedUpdatableEntries.length})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isBulkBusy}
+                    onClick={() => void handleBulkUninstall(selectedInstalledEntries)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Uninstall Selected ({selectedInstalledEntries.length})</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                disabled={isBulkBusy}
+                onClick={clearSelection}
+                className="inline-flex h-8 items-center rounded-lg border border-[#27272a] bg-[#111114] px-2.5 text-[11px] font-medium text-[#a1a1aa] hover:text-[#fafafa] disabled:opacity-50"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {tab === "installed" ? (
         installed.length === 0 ? (
           <EmptyState
             icon={Puzzle}
             title="No extensions installed"
-            description="Add a Mangayomi anime_index.json repository above, then install extensions from the Available tab."
+            description="Add a Mangayomi (anime_index.json) or Nuvio (manifest.json) repository above, then install plugins from the Available tab."
             actionLabel={catalog.length > 0 ? "View Available" : "Use Sample Repo"}
             onAction={() => {
               if (catalog.length > 0) {
-                setTab("available");
+                switchTab("available");
               } else {
                 setRepoInput(SAMPLE_REPO_URL);
               }
             }}
           />
+        ) : visibleInstalled.length === 0 ? (
+          <EmptyState
+            icon={Puzzle}
+            title="No matching installed plugins"
+            description="Try clearing your filter to view all installed plugins."
+            actionLabel="Clear Filter"
+            onAction={() => setInstalledQuery("")}
+          />
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {installed.map((ext) => {
+            {visibleInstalled.map((ext) => {
               const catMatch = catalog.find((c) => c.id === ext.id);
-              const busy = busyExtId === ext.id;
+              const busy = busyExtId === ext.id || isBulkBusy;
+              const isNuvio = isNuvioExtension(ext);
+              const isSelected = effectiveSelectedIds.has(ext.id);
               return (
                 <div
                   key={ext.id}
-                  className={`card-auto flex flex-wrap items-center gap-3.5 rounded-xl border border-[#27272a] bg-[#18181b] p-3.5 ${
-                    ext.enabled === false ? "opacity-60" : ""
-                  }`}
+                  className={`card-auto flex flex-wrap items-center gap-3 rounded-xl border p-3.5 transition-colors ${
+                    isSelected
+                      ? "border-indigo-500/50 bg-indigo-500/[0.06]"
+                      : "border-[#27272a] bg-[#18181b]"
+                  } ${ext.enabled === false ? "opacity-60" : ""}`}
                 >
+                  <label className="flex min-h-[44px] min-w-[32px] shrink-0 cursor-pointer items-center justify-center">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      disabled={isBulkBusy}
+                      aria-label={`Select ${ext.name}`}
+                      onChange={() => {}}
+                      onClick={(e) => handleToggleItemSelect(ext.id, e.shiftKey)}
+                      className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
+                    />
+                  </label>
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#27272a] bg-[#111114]">
                     <ExtensionIcon src={ext.iconUrl} />
                   </div>
@@ -565,12 +1542,84 @@ export function ExtensionsView() {
                       <h3 className="truncate text-[13px] font-semibold text-[#fafafa]">
                         {ext.name}
                       </h3>
+                      {isNuvio && (
+                        <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                          Nuvio
+                        </span>
+                      )}
                       <span className="rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#a1a1aa]">
                         {ext.lang}
                       </span>
                       <span className="text-[11px] text-[#71717a] tabular-nums">
                         v{ext.version}
                       </span>
+                      {isNuvio &&
+                        (ext.supportedTypes ?? []).slice(0, 2).map((t) => (
+                          <span
+                            key={t}
+                            className="rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 text-[10px] uppercase text-[#71717a]"
+                          >
+                            {t}
+                          </span>
+                        ))}
+                      {isNuvio &&
+                        (() => {
+                          const live = nuvioTestResults[ext.id];
+                          const persisted = nuvioHealthMap[ext.id];
+                          if (live) {
+                            const cls =
+                              live.status === "working"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : live.status === "empty"
+                                  ? "bg-amber-500/15 text-amber-300"
+                                  : "bg-rose-500/15 text-rose-300";
+                            const label =
+                              live.status === "working"
+                                ? "Working"
+                                : live.status === "empty"
+                                  ? "Empty"
+                                  : live.status === "timeout"
+                                    ? "Timeout"
+                                    : live.status === "mismatch"
+                                      ? "Mismatch"
+                                      : "Blocked";
+                            return (
+                              <span
+                                title={live.detail}
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${cls}`}
+                              >
+                                {label}
+                              </span>
+                            );
+                          }
+                          if (persisted) {
+                            if (persisted.successes > 0 && persisted.consecutiveFailures === 0) {
+                              return (
+                                <span
+                                  title={`${persisted.successes} working / ${persisted.attempts} checks`}
+                                  className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300"
+                                >
+                                  Working
+                                </span>
+                              );
+                            }
+                            if (persisted.consecutiveFailures > 0) {
+                              return (
+                                <span
+                                  title={`Last status: ${persisted.lastStatus ?? "failed"} (${persisted.consecutiveFailures} failure(s))`}
+                                  className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300"
+                                >
+                                  {persisted.lastStatus === "mismatch"
+                                    ? "Mismatch"
+                                    : persisted.lastStatus === "timeout"
+                                      ? "Timeout"
+                                      : "Failing"}
+                                </span>
+                              );
+                            }
+                          }
+                          return null;
+                        })()}
                       {ext.hasCloudflare && (
                         <span
                           title="May require Cloudflare bypass"
@@ -585,7 +1634,11 @@ export function ExtensionsView() {
                         </span>
                       )}
                     </div>
-                    <p className="mt-0.5 truncate text-[11px] text-[#71717a]">{ext.baseUrl}</p>
+                    <p className="mt-0.5 truncate text-[11px] text-[#71717a]">
+                      {isNuvio
+                        ? ext.description || ext.baseUrl || "Nuvio stream resolver"
+                        : ext.baseUrl}
+                    </p>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -635,14 +1688,23 @@ export function ExtensionsView() {
                     >
                       <Settings2 className="h-3.5 w-3.5" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleBrowseExtension(ext.id)}
-                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#6366f1] px-2.5 text-[11px] font-semibold text-white hover:bg-[#4f46e5]"
-                    >
-                      <Search className="h-3 w-3" />
-                      <span>Browse</span>
-                    </button>
+                    {isNuvio ? (
+                      <span
+                        title="Runs automatically when opening titles on Home or Search"
+                        className="inline-flex h-8 items-center rounded-lg border border-cyan-500/25 bg-cyan-500/10 px-2.5 text-[11px] font-medium text-cyan-200"
+                      >
+                        Stream Resolver
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleBrowseExtension(ext.id)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#6366f1] px-2.5 text-[11px] font-semibold text-white hover:bg-[#4f46e5]"
+                      >
+                        <Search className="h-3 w-3" />
+                        <span>Browse</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy}
@@ -671,17 +1733,34 @@ export function ExtensionsView() {
         <EmptyState
           icon={Puzzle}
           title="No available extensions"
-          description="Add a Mangayomi anime_index.json repository above and refresh, or disable Hide NSFW."
+          description="Add a Mangayomi (anime_index.json) or Nuvio (manifest.json) repository above and refresh, or adjust your filters."
         />
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {visibleCatalog.map((ext) => {
-            const busy = busyExtId === ext.id;
+            const busy = busyExtId === ext.id || isBulkBusy;
+            const isNuvio = isNuvioExtension(ext);
+            const isSelected = effectiveSelectedIds.has(ext.id);
             return (
               <div
                 key={ext.id}
-                className="card-auto flex items-center gap-3.5 rounded-xl border border-[#27272a] bg-[#18181b] p-3.5"
+                className={`card-auto flex items-center gap-3 rounded-xl border p-3.5 transition-colors ${
+                  isSelected
+                    ? "border-indigo-500/50 bg-indigo-500/[0.06]"
+                    : "border-[#27272a] bg-[#18181b]"
+                }`}
               >
+                <label className="flex min-h-[44px] min-w-[32px] shrink-0 cursor-pointer items-center justify-center">
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    disabled={isBulkBusy}
+                    aria-label={`Select ${ext.name}`}
+                    onChange={() => {}}
+                    onClick={(e) => handleToggleItemSelect(ext.id, e.shiftKey)}
+                    className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
+                  />
+                </label>
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#27272a] bg-[#111114]">
                   <ExtensionIcon src={ext.iconUrl} />
                 </div>
@@ -690,12 +1769,26 @@ export function ExtensionsView() {
                     <h3 className="truncate text-[13px] font-semibold text-[#fafafa]">
                       {ext.name}
                     </h3>
+                    {isNuvio && (
+                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                        Nuvio
+                      </span>
+                    )}
                     <span className="rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#a1a1aa]">
                       {ext.lang}
                     </span>
                     <span className="text-[11px] text-[#71717a] tabular-nums">
                       v{ext.version}
                     </span>
+                    {isNuvio &&
+                      (ext.supportedTypes ?? []).slice(0, 2).map((t) => (
+                        <span
+                          key={t}
+                          className="rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 text-[10px] uppercase text-[#71717a]"
+                        >
+                          {t}
+                        </span>
+                      ))}
                     {ext.hasCloudflare && (
                       <span
                         title="May require Cloudflare bypass"
@@ -710,7 +1803,11 @@ export function ExtensionsView() {
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 truncate text-[11px] text-[#71717a]">{ext.baseUrl}</p>
+                  <p className="mt-0.5 truncate text-[11px] text-[#71717a]">
+                    {isNuvio
+                      ? ext.description || ext.baseUrl || "Nuvio stream resolver"
+                      : ext.baseUrl}
+                  </p>
                 </div>
 
                 {ext.installed && !ext.updateAvailable ? (

@@ -7,11 +7,12 @@ import {
   type QuickAction,
 } from "../lib/commandActions";
 import { listProviders, searchMedia, type ProviderInfo, type ProviderMediaItem } from "../lib/tauriApi";
-import { queryCatalog } from "../lib/tauri";
+import { queryCatalog, searchStremioCatalogs } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 import {
   extListInstalled,
   extSearch,
+  isNuvioExtension,
   type ExtInstalledEntry,
   type ExtSearchItem,
 } from "../types/extensions";
@@ -88,19 +89,31 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const [catPage, providers, extensions] = await Promise.all([
+          const [catPage, liveCatalog, providers, extensions] = await Promise.all([
             queryCatalog(trimmed, "all", 8, 0).catch(() => ({
               items: [] as CatalogItem[],
               total: 0,
             })),
+            searchStremioCatalogs(trimmed, "all", 8).catch(() => [] as CatalogItem[]),
             listProviders().catch(() => [] as ProviderInfo[]),
             extListInstalled().catch(() => [] as ExtInstalledEntry[]),
           ]);
           if (cancelled) return;
-          setCatalogHits(catPage.items.slice(0, 6));
+          const seenCat = new Set<string>();
+          const mergedHits: CatalogItem[] = [];
+          for (const item of [...catPage.items, ...liveCatalog]) {
+            const key = `${item.pluginId}:${item.itemId}`;
+            if (!seenCat.has(key)) {
+              seenCat.add(key);
+              mergedHits.push(item);
+            }
+          }
+          setCatalogHits(mergedHits.slice(0, 8));
 
           const activeProviders = providers;
-          const activeExts = extensions.filter((e) => e.enabled !== false).slice(0, 6);
+          const activeExts = extensions
+            .filter((e) => e.enabled !== false && !isNuvioExtension(e))
+            .slice(0, 6);
 
           const [provResults, extResults] = await Promise.all([
             Promise.all(

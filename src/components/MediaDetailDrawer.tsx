@@ -108,6 +108,8 @@ export function MediaDetailDrawer() {
         const res = await getMediaDetail(detailTarget.pluginId, detailTarget.itemId);
         if (active) {
           setDetail(res);
+          const firstRegularIdx = res.seasons.findIndex((s) => s.seasonNumber >= 1);
+          setSelectedSeasonIdx(firstRegularIdx >= 0 ? firstRegularIdx : 0);
           const fetchedLangs = res.item.audioLanguages ?? [];
           if (fetchedLangs.length > 0) {
             const existing = catalogRef.current.find(
@@ -227,7 +229,14 @@ export function MediaDetailDrawer() {
         if (nextEp) return nextEp;
       }
     }
-    return all.find((e) => !e.completed) ?? all[0] ?? null;
+    const regularEps = all.filter((e) => e.seasonNumber >= 1);
+    return (
+      regularEps.find((e) => !e.completed) ??
+      regularEps[0] ??
+      all.find((e) => !e.completed) ??
+      all[0] ??
+      null
+    );
   }, [itemHistory, mergedSeasons]);
 
   const fallbackItem = useMemo(
@@ -476,7 +485,8 @@ export function MediaDetailDrawer() {
         item.itemId,
         item.category,
         undefined,
-        detail.stremioType
+        detail.stremioType,
+        { forceRefresh: true }
       );
       if (resolved.sources.length > 0) {
         const sorted = sortSourcesByAudioPreference(

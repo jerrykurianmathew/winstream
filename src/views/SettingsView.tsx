@@ -14,20 +14,30 @@ import { useEffect, useRef, useState } from "react";
 import {
   checkForUpdates,
   clearRecentLogs,
+  clearTmdbApiKey,
   exportDiagnosticsReport,
   exportFullBackup,
   getRecentLogs,
+  getTmdbConfigStatus,
   importFullBackup,
+  saveTmdbApiKey,
+  testTmdbApiKey,
   type LogEntry,
+  type TmdbConfigStatus,
   type UpdateCheckResult,
 } from "../lib/features";
 import { LANGUAGE_PREFERENCE_OPTIONS } from "../lib/languages";
-import { exportReposBackup, parseIpcError } from "../lib/tauri";
+import { exportReposBackup, parseIpcError, testDnsMode } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
-import type { AspectRatio, AudioPreference, PlayerMode } from "../types/media";
+import type { AspectRatio, AudioPreference, DnsMode, PlayerMode } from "../types/media";
 
 const THRESHOLD_OPTIONS = [75, 80, 85, 90, 95];
+const DNS_MODE_OPTIONS: ReadonlyArray<{ id: DnsMode; label: string }> = [
+  { id: "system", label: "System DNS (Default)" },
+  { id: "cloudflare", label: "Cloudflare (1.1.1.1)" },
+  { id: "google", label: "Google (8.8.8.8)" },
+];
 const QUALITY_PREF_OPTIONS = [
   { id: "auto", label: "Auto (Highest Available)" },
   { id: "4k", label: "4K / 2160p" },
@@ -68,6 +78,17 @@ export function SettingsView() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const [tmdbStatus, setTmdbStatus] = useState<TmdbConfigStatus>({
+    configured: false,
+    source: "none",
+    authKind: "none",
+  });
+  const [tmdbKeyInput, setTmdbKeyInput] = useState("");
+  const [tmdbSaving, setTmdbSaving] = useState(false);
+  const [tmdbTesting, setTmdbTesting] = useState(false);
+  const [tmdbTestNote, setTmdbTestNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [dnsTesting, setDnsTesting] = useState(false);
+  const [dnsTestNote, setDnsTestNote] = useState<{ ok: boolean; text: string } | null>(null);
 
   const loadLogs = async () => {
     try {
@@ -165,6 +186,64 @@ export function SettingsView() {
     setSimklClientId(settings.simklClientId);
   }, [settings]);
 
+  useEffect(() => {
+    void getTmdbConfigStatus()
+      .then((status) => setTmdbStatus(status))
+      .catch(() => {});
+  }, []);
+
+  const handleSaveTmdbKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = tmdbKeyInput.trim();
+    if (!raw) return;
+    setTmdbSaving(true);
+    setTmdbTestNote(null);
+    try {
+      const status = await saveTmdbApiKey(raw);
+      setTmdbStatus(status);
+      setTmdbKeyInput("");
+      pushToast("success", "Saved TMDB API key securely");
+    } catch (err) {
+      pushToast("error", "Failed to save TMDB key", parseIpcError(err).message);
+    } finally {
+      setTmdbSaving(false);
+    }
+  };
+
+  const handleClearTmdbKey = async () => {
+    setTmdbSaving(true);
+    setTmdbTestNote(null);
+    try {
+      const status = await clearTmdbApiKey();
+      setTmdbStatus(status);
+      setTmdbKeyInput("");
+      pushToast("info", "Cleared saved TMDB API key");
+    } catch (err) {
+      pushToast("error", "Failed to clear TMDB key", parseIpcError(err).message);
+    } finally {
+      setTmdbSaving(false);
+    }
+  };
+
+  const handleTestTmdbKey = async () => {
+    setTmdbTesting(true);
+    setTmdbTestNote(null);
+    try {
+      const res = await testTmdbApiKey(tmdbKeyInput.trim() || undefined);
+      setTmdbTestNote({
+        ok: res.ok,
+        text: res.ok ? `${res.message} · ${res.latencyMs}ms` : res.message,
+      });
+      pushToast(res.ok ? "success" : "error", res.ok ? "TMDB connected" : "TMDB check failed", res.message);
+    } catch (err) {
+      const msg = parseIpcError(err).message;
+      setTmdbTestNote({ ok: false, text: msg });
+      pushToast("error", "TMDB check failed", msg);
+    } finally {
+      setTmdbTesting(false);
+    }
+  };
+
   const handleSaveMpv = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingMpv(true);
@@ -184,6 +263,33 @@ export function SettingsView() {
       pushToast("info", `Card layout set to ${ratio}`);
     } catch (err) {
       pushToast("error", "Failed to update aspect ratio", parseIpcError(err).message);
+    }
+  };
+
+  const handleDnsModeChange = async (next: DnsMode) => {
+    setDnsTestNote(null);
+    const label = DNS_MODE_OPTIONS.find((opt) => opt.id === next)?.label ?? next;
+    try {
+      await saveSettings({ dnsMode: next });
+      pushToast("success", "DNS resolver updated", label);
+    } catch (err) {
+      pushToast("error", "Failed to update DNS mode", parseIpcError(err).message);
+    }
+  };
+
+  const handleTestDns = async () => {
+    setDnsTesting(true);
+    setDnsTestNote(null);
+    try {
+      const msg = await testDnsMode(settings.dnsMode ?? "system");
+      setDnsTestNote({ ok: true, text: msg });
+      pushToast("success", "DNS check passed", msg);
+    } catch (err) {
+      const msg = parseIpcError(err).message;
+      setDnsTestNote({ ok: false, text: msg });
+      pushToast("error", "DNS check failed", msg);
+    } finally {
+      setDnsTesting(false);
     }
   };
 
@@ -652,6 +758,173 @@ export function SettingsView() {
             {simklStatus.queuedCount} offline Simkl update(s) queued for next sync.
           </p>
         )}
+      </div>
+
+      {/* 3a. Network & DNS-over-HTTPS */}
+      <div className="space-y-4 rounded-xl border border-[#27272a] bg-[#18181b] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[#fafafa]">
+              Network &amp; DNS-over-HTTPS
+            </h2>
+            <p className="text-[12px] text-[#a1a1aa]">
+              Bypass ISP DNS blocks for stream addons, Nuvio plugins, and embedded playback without
+              changing system DNS
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+              settings.dnsMode === "cloudflare" || settings.dnsMode === "google"
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                : "border-[#3f3f46] bg-[#111114] text-[#a1a1aa]"
+            }`}
+          >
+            {settings.dnsMode === "cloudflare"
+              ? "DoH Active · 1.1.1.1"
+              : settings.dnsMode === "google"
+                ? "DoH Active · 8.8.8.8"
+                : "System DNS"}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {DNS_MODE_OPTIONS.map((opt) => {
+            const active = (settings.dnsMode ?? "system") === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => void handleDnsModeChange(opt.id)}
+                className={`h-9 rounded-lg px-3.5 text-[12px] font-medium transition-colors ${
+                  active
+                    ? "bg-[#6366f1] text-white"
+                    : "border border-[#27272a] bg-[#111114] text-[#a1a1aa] hover:text-[#fafafa]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            disabled={dnsTesting}
+            onClick={() => void handleTestDns()}
+            className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+          >
+            {dnsTesting ? "Testing..." : "Test DNS"}
+          </button>
+        </div>
+
+        {dnsTestNote && (
+          <p className={`text-[12px] ${dnsTestNote.ok ? "text-emerald-300" : "text-rose-300"}`}>
+            {dnsTestNote.text}
+          </p>
+        )}
+
+        <p className="text-[11px] text-[#71717a]">
+          When DoH is enabled, blocked stream hosts are automatically proxied locally for embedded{" "}
+          <code className="font-mono text-[#a1a1aa]">mpv</code> playback. BDIX LAN providers keep
+          using system DNS.
+        </p>
+      </div>
+
+      {/* 3b. Metadata Enrichment (Optional TMDB API Key) */}
+      <div className="space-y-4 rounded-xl border border-[#27272a] bg-[#18181b] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[#fafafa]">
+              Metadata Enrichment (TMDB)
+            </h2>
+            <p className="text-[12px] text-[#a1a1aa]">
+              Optional free TMDB v3 API key or v4 Read Access Token for richer details, trailers,
+              regional search, and Nuvio TMDB ID lookups
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+              tmdbStatus.configured
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                : "border-[#3f3f46] bg-[#111114] text-[#a1a1aa]"
+            }`}
+          >
+            {tmdbStatus.configured
+              ? tmdbStatus.source === "env"
+                ? "Configured (Env)"
+                : "Configured (Keychain)"
+              : "Optional · Using Cinemeta"}
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveTmdbKey(e)} className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="tmdb-api-key" className="text-[12px] font-medium text-[#fafafa]">
+              TMDB API Key or Bearer Token
+            </label>
+            <button
+              type="button"
+              onClick={() => void openUrl("https://www.themoviedb.org/settings/api")}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200"
+            >
+              <span>Get free key</span>
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <input
+              id="tmdb-api-key"
+              type="password"
+              autoComplete="off"
+              value={tmdbKeyInput}
+              onChange={(e) => setTmdbKeyInput(e.target.value)}
+              placeholder={
+                tmdbStatus.maskedKey
+                  ? `Saved (${tmdbStatus.maskedKey}) — enter new key to replace`
+                  : "Paste TMDB v3 API key or v4 Read Access Token..."
+              }
+              className="h-9 min-w-[240px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[12px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={tmdbSaving || !tmdbKeyInput.trim()}
+              className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-50"
+            >
+              {tmdbSaving ? "Saving..." : "Save Key"}
+            </button>
+            <button
+              type="button"
+              disabled={tmdbTesting || (!tmdbKeyInput.trim() && !tmdbStatus.configured)}
+              onClick={() => void handleTestTmdbKey()}
+              className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+            >
+              {tmdbTesting ? "Testing..." : "Test Key"}
+            </button>
+            {tmdbStatus.source === "secretStore" && (
+              <button
+                type="button"
+                disabled={tmdbSaving}
+                onClick={() => void handleClearTmdbKey()}
+                className="h-9 rounded-lg border border-red-500/35 bg-red-500/10 px-3 text-[12px] font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          {tmdbTestNote && (
+            <p
+              className={`text-[12px] ${
+                tmdbTestNote.ok ? "text-emerald-300" : "text-rose-300"
+              }`}
+            >
+              {tmdbTestNote.text}
+            </p>
+          )}
+          <p className="text-[11px] text-[#71717a]">
+            Stored securely in your OS Keychain / encrypted SecretStore and excluded from backup
+            exports. Falls back automatically to Cinemeta when unset.
+          </p>
+        </form>
       </div>
 
       {/* 4. Local SQLite Storage Diagnostics & Export */}

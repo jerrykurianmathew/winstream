@@ -4,13 +4,229 @@ pub mod dramachi;
 pub mod fourkhdhub;
 pub mod moviebox;
 
+use crate::models::DnsMode;
 use crate::providers::MediaProvider;
 use crate::repo::is_disallowed_ssrf_ip;
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+type DohCacheMap = HashMap<(u8, String), (Instant, Vec<IpAddr>)>;
+
+static GLOBAL_DNS_MODE: AtomicU8 = AtomicU8::new(0);
+static DOH_CLIENT: OnceLock<Client> = OnceLock::new();
+static DOH_CACHE: OnceLock<RwLock<DohCacheMap>> = OnceLock::new();
+const MAX_DOH_CACHE_ENTRIES: usize = 512;
+
+fn dns_mode_to_u8(mode: DnsMode) -> u8 {
+    match mode {
+        DnsMode::System => 0,
+        DnsMode::Cloudflare => 1,
+        DnsMode::Google => 2,
+    }
+}
+
+fn u8_to_dns_mode(value: u8) -> DnsMode {
+    match value {
+        1 => DnsMode::Cloudflare,
+        2 => DnsMode::Google,
+        _ => DnsMode::System,
+    }
+}
+
+pub fn set_global_dns_mode(mode: DnsMode) {
+    GLOBAL_DNS_MODE.store(dns_mode_to_u8(mode), Ordering::Relaxed);
+    if let Some(cache) = DOH_CACHE.get() {
+        if let Ok(mut guard) = cache.write() {
+            guard.clear();
+        }
+    }
+}
+
+pub fn get_global_dns_mode() -> DnsMode {
+    u8_to_dns_mode(GLOBAL_DNS_MODE.load(Ordering::Relaxed))
+}
+
+/// Dedicated DoH HTTP client. Intentionally omits `SsrfSafeDnsResolver` to avoid recursion
+/// because it ONLY connects to hardcoded IP-literal DoH endpoints (`1.1.1.1`, `1.0.0.1`,
+/// `8.8.8.8`, `8.8.4.4`).
+fn doh_http_client() -> &'static Client {
+    DOH_CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+fn doh_cache() -> &'static RwLock<DohCacheMap> {
+    DOH_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn parse_doh_json_response(body: &serde_json::Value) -> Result<(Vec<IpAddr>, u64), std::io::Error> {
+    let status = body.get("Status").and_then(|v| v.as_u64()).unwrap_or(2);
+    if status == 3 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "DoH NXDOMAIN",
+        ));
+    }
+    if status != 0 {
+        return Err(std::io::Error::other(format!(
+            "DoH returned DNS status {status}"
+        )));
+    }
+
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let mut min_ttl: Option<u64> = None;
+
+    if let Some(answers) = body.get("Answer").and_then(|v| v.as_array()) {
+        for ans in answers {
+            let rr_type = ans.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+            if rr_type != 1 && rr_type != 28 {
+                continue;
+            }
+            let Some(data) = ans.get("data").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(ip) = data.trim().parse::<IpAddr>() else {
+                continue;
+            };
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+            if let Some(ttl) = ans.get("TTL").and_then(|v| v.as_u64()) {
+                min_ttl = Some(match min_ttl {
+                    Some(prev) => prev.min(ttl),
+                    None => ttl,
+                });
+            }
+        }
+    }
+
+    let clamped_ttl = min_ttl.unwrap_or(120).clamp(60, 300);
+    Ok((ips, clamped_ttl))
+}
+
+async fn query_doh_endpoint(
+    endpoint: &str,
+    host: &str,
+    record_type: &str,
+) -> std::io::Result<(Vec<IpAddr>, u64)> {
+    let resp = doh_http_client()
+        .get(endpoint)
+        .query(&[("name", host), ("type", record_type)])
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .send()
+        .await
+        .map_err(|e| std::io::Error::other(format!("DoH request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(std::io::Error::other(format!(
+            "DoH HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| std::io::Error::other(format!("DoH JSON parse failed: {e}")))?;
+    parse_doh_json_response(&body)
+}
+
+async fn resolve_via_doh_uncached(host: &str, mode: DnsMode) -> std::io::Result<(Vec<IpAddr>, u64)> {
+    let endpoints: &[&str] = match mode {
+        DnsMode::Cloudflare => &["https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"],
+        DnsMode::Google => &["https://8.8.8.8/resolve", "https://8.8.4.4/resolve"],
+        DnsMode::System => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "System DNS mode does not use DoH",
+            ));
+        }
+    };
+
+    let mut last_err = std::io::Error::other("All DoH endpoints failed");
+    for endpoint in endpoints {
+        match query_doh_endpoint(endpoint, host, "A").await {
+            Ok((ips, ttl)) if !ips.is_empty() => return Ok((ips, ttl)),
+            Ok((_empty, _)) => match query_doh_endpoint(endpoint, host, "AAAA").await {
+                Ok((v6_ips, v6_ttl)) if !v6_ips.is_empty() => return Ok((v6_ips, v6_ttl)),
+                Ok(_) | Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("DoH returned no A/AAAA records for '{host}'"),
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn resolve_via_doh(host: &str, mode: DnsMode) -> std::io::Result<Vec<SocketAddr>> {
+    let key = (dns_mode_to_u8(mode), host.to_ascii_lowercase());
+    let now = Instant::now();
+    if let Ok(guard) = doh_cache().read() {
+        if let Some((expires_at, ips)) = guard.get(&key) {
+            if now < *expires_at {
+                return Ok(ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect());
+            }
+        }
+    }
+
+    let (ips, ttl) = resolve_via_doh_uncached(host, mode).await?;
+    let addrs = ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect();
+    if let Ok(mut guard) = doh_cache().write() {
+        if guard.len() >= MAX_DOH_CACHE_ENTRIES && !guard.contains_key(&key) {
+            let cutoff = Instant::now();
+            guard.retain(|_, (exp, _)| cutoff < *exp);
+            if guard.len() >= MAX_DOH_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (Instant::now() + Duration::from_secs(ttl), ips));
+    }
+    Ok(addrs)
+}
+
+pub async fn test_doh_resolver(mode: DnsMode) -> Result<(Vec<IpAddr>, u64), String> {
+    let started = Instant::now();
+    let host = "example.com";
+    let addrs: Vec<SocketAddr> = match mode {
+        DnsMode::System => tokio::net::lookup_host((host, 443))
+            .await
+            .map_err(|e| format!("System DNS lookup failed for '{host}': {e}"))?
+            .collect(),
+        DnsMode::Cloudflare | DnsMode::Google => {
+            let (ips, _ttl) = resolve_via_doh_uncached(host, mode)
+                .await
+                .map_err(|e| format!("DoH lookup failed for '{host}': {e}"))?;
+            ips.into_iter().map(|ip| SocketAddr::new(ip, 443)).collect()
+        }
+    };
+    let validated = validate_resolved_addrs(host, addrs, false)
+        .map_err(|e| e.to_string())?;
+    let mut unique_ips: Vec<IpAddr> = Vec::new();
+    for addr in validated {
+        if !unique_ips.contains(&addr.ip()) {
+            unique_ips.push(addr.ip());
+        }
+    }
+    Ok((unique_ips, started.elapsed().as_millis() as u64))
+}
 
 pub const DEFAULT_BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -291,29 +507,38 @@ pub async fn verify_public_dns_host(raw_url: &str) -> Result<(), String> {
             Ok(())
         };
     }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs = default_lookup_addrs(host.to_string())
         .await
         .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    for addr in addrs {
-        if is_disallowed_ssrf_ip(addr.ip()) {
-            return Err(format!(
-                "Blocked host '{host}': resolves to non-public IP '{}'",
-                addr.ip()
-            ));
-        }
-    }
+    validate_resolved_addrs(host, addrs, false).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 type LookupAddrsFn = Arc<
-    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>>
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>
         + Send
         + Sync,
 >;
 
-fn default_lookup_addrs(host: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>> {
+fn bdix_lookup_addrs(host: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>> {
     Box::pin(async move {
+        let iter = tokio::net::lookup_host((host.as_str(), 0)).await?;
+        Ok(iter.collect())
+    })
+}
+
+fn default_lookup_addrs(host: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>> {
+    Box::pin(async move {
+        let mode = get_global_dns_mode();
+        if mode != DnsMode::System {
+            match resolve_via_doh(&host, mode).await {
+                Ok(addrs) => return Ok(addrs),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+                Err(_) => {
+                    // Fall back to OS DNS if DoH endpoints are temporarily unreachable
+                }
+            }
+        }
         let iter = tokio::net::lookup_host((host.as_str(), 0)).await?;
         Ok(iter.collect())
     })
@@ -368,7 +593,7 @@ impl SsrfSafeDnsResolver {
     pub fn bdix_lan() -> Arc<Self> {
         Arc::new(Self {
             allow_rfc1918_bdix: true,
-            lookup: Arc::new(default_lookup_addrs),
+            lookup: Arc::new(bdix_lookup_addrs),
         })
     }
 
@@ -1054,5 +1279,64 @@ mod tests {
         assert!(lookup_calls.load(Ordering::SeqCst) >= 2);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 0, "loopback listener must never receive a connection");
+    }
+
+    #[test]
+    fn parses_doh_json_a_and_aaaa_answers_with_clamped_ttl() {
+        let a_low_ttl = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                { "type": 5, "TTL": 5, "data": "alias.example.com." },
+                { "type": 1, "TTL": 10, "data": "104.21.13.153" },
+                { "type": 1, "TTL": 40, "data": "172.67.156.161" },
+                { "type": 1, "TTL": 10, "data": "104.21.13.153" }
+            ]
+        });
+        let (ips, ttl) = parse_doh_json_response(&a_low_ttl).unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                "104.21.13.153".parse::<IpAddr>().unwrap(),
+                "172.67.156.161".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(ttl, 60);
+
+        let aaaa_high_ttl = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                { "type": 28, "TTL": 9999, "data": "2606:4700:3030::6815:da1" }
+            ]
+        });
+        let (v6_ips, v6_ttl) = parse_doh_json_response(&aaaa_high_ttl).unwrap();
+        assert_eq!(v6_ips, vec!["2606:4700:3030::6815:da1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(v6_ttl, 300);
+
+        let nxdomain = serde_json::json!({ "Status": 3 });
+        let nx_err = parse_doh_json_response(&nxdomain).unwrap_err();
+        assert_eq!(nx_err.kind(), std::io::ErrorKind::NotFound);
+
+        let servfail = serde_json::json!({ "Status": 2 });
+        assert!(parse_doh_json_response(&servfail).is_err());
+
+        let nodata = serde_json::json!({ "Status": 0 });
+        let (empty, default_ttl) = parse_doh_json_response(&nodata).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(default_ttl, 120);
+    }
+
+    #[test]
+    fn doh_resolved_private_ips_remain_ssrf_blocked() {
+        let poisoned = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                { "type": 1, "TTL": 120, "data": "127.0.0.1" },
+                { "type": 1, "TTL": 120, "data": "169.254.169.254" }
+            ]
+        });
+        let (ips, _) = parse_doh_json_response(&poisoned).unwrap();
+        let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 443)).collect();
+        let err = validate_resolved_addrs("evil.test", addrs, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

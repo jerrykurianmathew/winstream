@@ -6,8 +6,10 @@ import type {
   AppSettings,
   AppSettingsPatch,
   BootstrapState,
+  CatalogItem,
   CatalogPage,
   CategoryFilter,
+  DnsMode,
   EmbeddedMpvCommand,
   EmbeddedMpvSnapshot,
   EmbeddedMpvStartPayload,
@@ -113,6 +115,14 @@ export function queryCatalog(
   return callCommand<CatalogPage>("query_catalog", { query, category, limit, offset });
 }
 
+export function searchStremioCatalogs(
+  query: string,
+  category: CategoryFilter = "all",
+  limit = 36
+): Promise<CatalogItem[]> {
+  return callCommand<CatalogItem[]>("search_stremio_catalogs", { query, category, limit });
+}
+
 export function getMediaDetail(pluginId: string, itemId: string): Promise<MediaDetail> {
   return callCommand<MediaDetail>("get_media_detail", { pluginId, itemId });
 }
@@ -122,7 +132,12 @@ export function resolveMediaStreams(
   itemId: string,
   category: MediaCategory,
   stremioVideoId?: string,
-  stremioType?: string
+  stremioType?: string,
+  options?: {
+    forceRefresh?: boolean;
+    excludeHosts?: string[];
+    failedSourceLabels?: string[];
+  }
 ): Promise<ResolvedStreamsResult> {
   return callCommand<ResolvedStreamsResult>("resolve_media_streams", {
     pluginId,
@@ -130,6 +145,9 @@ export function resolveMediaStreams(
     category,
     stremioVideoId,
     stremioType,
+    forceRefresh: options?.forceRefresh,
+    excludeHosts: options?.excludeHosts,
+    failedSourceLabels: options?.failedSourceLabels,
   });
 }
 
@@ -333,6 +351,10 @@ export function onLanguageScanProgress(
 
 export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
   return listen("winstream:history-updated", () => handler());
+}
+
+export function testDnsMode(dnsMode: DnsMode): Promise<string> {
+  return callCommand<string>("test_dns_mode", { dnsMode });
 }
 
 export function onDefaultCatalogSeeded(handler: () => void): Promise<UnlistenFn> {

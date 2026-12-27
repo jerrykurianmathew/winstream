@@ -26,6 +26,7 @@ pub struct StremioMetaResolved {
     pub meta_type: Option<String>,
     pub resolved_type: Option<String>,
     pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
     pub single_video_id: Option<String>,
     pub description: Option<String>,
     pub poster_url: Option<String>,
@@ -549,9 +550,16 @@ pub async fn fetch_stremio_addon_with_stats(
                 continue;
             }
 
-            let external_ids = if item_id.starts_with("tt") {
+            let tmdb_id = meta
+                .get("moviedb_id")
+                .or_else(|| meta.get("tmdb_id"))
+                .or_else(|| meta.get("tmdbId"))
+                .and_then(json_u64)
+                .or_else(|| parse_tmdb_prefix_id(item_id));
+            let external_ids = if item_id.starts_with("tt") || tmdb_id.is_some() {
                 Some(ExternalIds {
-                    imdb_id: Some(item_id.to_string()),
+                    imdb_id: item_id.starts_with("tt").then(|| item_id.to_string()),
+                    tmdb_id,
                     ..Default::default()
                 })
             } else {
@@ -807,6 +815,16 @@ fn is_meaningful_stremio_meta(meta: &Value) -> bool {
     has_desc || has_art
 }
 
+fn parse_tmdb_prefix_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 5 || !trimmed[..5].eq_ignore_ascii_case("tmdb:") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    let first = rest.split(':').next()?.trim();
+    first.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
 fn json_u64(val: &Value) -> Option<u64> {
     val.as_u64()
         .or_else(|| val.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
@@ -975,6 +993,17 @@ fn parse_stremio_meta_value(meta: &Value) -> StremioMetaResolved {
         .map(str::trim)
         .filter(|s| s.starts_with("tt"))
         .map(ToString::to_string);
+    let tmdb_id = meta
+        .get("moviedb_id")
+        .or_else(|| meta.get("tmdb_id"))
+        .or_else(|| meta.get("tmdbId"))
+        .and_then(json_u64)
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            meta.get("id")
+                .and_then(Value::as_str)
+                .and_then(parse_tmdb_prefix_id)
+        });
     let description = meta
         .get("description")
         .and_then(Value::as_str)
@@ -1064,22 +1093,29 @@ fn parse_stremio_meta_value(meta: &Value) -> StremioMetaResolved {
         }
     }
 
-    let seasons = seasons_map
+    let mut seasons: Vec<SeasonDetail> = seasons_map
         .into_iter()
         .map(|(season_number, mut episodes)| {
             episodes.sort_by_key(|e| e.episode_number);
+            let title = if season_number == 0 {
+                "Specials".to_string()
+            } else {
+                format!("Season {season_number}")
+            };
             SeasonDetail {
                 season_number,
-                title: Some(format!("Season {season_number}")),
+                title: Some(title),
                 episodes,
             }
         })
         .collect();
+    seasons.sort_by_key(|s| (s.season_number == 0, s.season_number));
 
     StremioMetaResolved {
         meta_type,
         resolved_type: None,
         imdb_id,
+        tmdb_id,
         single_video_id,
         description,
         poster_url,
@@ -1141,10 +1177,11 @@ pub async fn resolve_stremio_streams_with_fallback(
     video_id: &str,
 ) -> (Vec<StreamSource>, usize) {
     let (sources, skipped) = resolve_stremio_streams_and_subs(addons, primary_type, video_id).await;
-    if !sources.is_empty() || skipped > 0 {
+    if !sources.is_empty() {
         return (sources, skipped);
     }
 
+    let mut total_skipped = skipped;
     let mut fallback_types: Vec<String> = Vec::new();
     let mut push_fallback = |cand: &str| {
         let trimmed = cand.trim();
@@ -1172,7 +1209,7 @@ pub async fn resolve_stremio_streams_with_fallback(
     fallback_types.truncate(2);
 
     if fallback_types.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), total_skipped);
     }
 
     let mut join = JoinSet::new();
@@ -1186,14 +1223,15 @@ pub async fn resolve_stremio_streams_with_fallback(
 
     while let Some(res) = join.join_next().await {
         if let Ok((alt_sources, alt_skipped)) = res {
-            if !alt_sources.is_empty() || alt_skipped > 0 {
+            if !alt_sources.is_empty() {
                 join.abort_all();
                 return (alt_sources, alt_skipped);
             }
+            total_skipped += alt_skipped;
         }
     }
 
-    (Vec::new(), 0)
+    (Vec::new(), total_skipped)
 }
 
 pub async fn resolve_stremio_streams_and_subs_with_timeout(
@@ -2267,6 +2305,290 @@ pub fn extract_catalog_genre_options(cat: &Value) -> Vec<String> {
     out
 }
 
+pub(crate) fn collect_searchable_catalog_targets(
+    addons: &[(String, String, String)],
+    category: &str,
+    query: &str,
+) -> Vec<(String, String, String, String)> {
+    let trimmed_q = query.trim();
+    if trimmed_q.len() < 2 {
+        return Vec::new();
+    }
+    let cat_lower = category.trim().to_ascii_lowercase();
+
+    let mut ordered: Vec<&(String, String, String)> = addons.iter().collect();
+    ordered.sort_by_key(|(repo_id, source_url, _)| {
+        let is_cinemeta = source_url.to_ascii_lowercase().contains("v3-cinemeta.strem.io")
+            || repo_id.to_ascii_lowercase().contains("cinemeta");
+        if is_cinemeta { 0u8 } else { 1u8 }
+    });
+
+    let encoded_q = encode_path_segment(trimmed_q);
+    let mut targets: Vec<(String, String, String, String)> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    for (repo_id, source_url, raw_manifest) in ordered {
+        if targets.len() >= 12 {
+            break;
+        }
+        let Ok(manifest) = serde_json::from_str::<Value>(raw_manifest) else {
+            continue;
+        };
+        let addon_name = manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Stremio Addon")
+            .to_string();
+        let base_url = strip_manifest_base(source_url);
+        let Some(catalogs) = manifest.get("catalogs").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let mut per_repo_type_count: HashMap<String, usize> = HashMap::new();
+        for cat in catalogs {
+            if targets.len() >= 12 {
+                break;
+            }
+            let Some(c_type) = cat.get("type").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            let Some(c_id) = cat.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if c_type.is_empty() || c_id.is_empty() {
+                continue;
+            }
+
+            let c_type_lower = c_type.to_ascii_lowercase();
+            let type_ok = match cat_lower.as_str() {
+                "movies" => c_type_lower == "movie",
+                "series" => c_type_lower == "series",
+                "anime" => matches!(c_type_lower.as_str(), "anime" | "series" | "movie"),
+                "live" => matches!(c_type_lower.as_str(), "tv" | "channel"),
+                _ => true,
+            };
+            if !type_ok {
+                continue;
+            }
+
+            let mut supports_search = false;
+            let mut has_other_required = false;
+            if let Some(extra_arr) = cat.get("extra").and_then(Value::as_array) {
+                for e in extra_arr {
+                    let e_name = e.get("name").and_then(Value::as_str).unwrap_or("");
+                    if e_name.eq_ignore_ascii_case("search") {
+                        supports_search = true;
+                    } else if e.get("isRequired").and_then(Value::as_bool) == Some(true) {
+                        has_other_required = true;
+                    }
+                }
+            }
+            if !supports_search {
+                if let Some(legacy_arr) = cat.get("extraSupported").and_then(Value::as_array) {
+                    supports_search = legacy_arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|s| s.eq_ignore_ascii_case("search"));
+                }
+            }
+            if !supports_search || has_other_required {
+                continue;
+            }
+
+            let cnt = per_repo_type_count.entry(c_type_lower).or_insert(0);
+            if *cnt >= 2 {
+                continue;
+            }
+
+            let url = format!(
+                "{base_url}/catalog/{}/{}/search={encoded_q}.json",
+                encode_path_segment(c_type),
+                encode_path_segment(c_id)
+            );
+            if seen_urls.insert(url.clone()) {
+                *cnt += 1;
+                targets.push((repo_id.clone(), addon_name.clone(), c_type.to_string(), url));
+            }
+        }
+    }
+
+    targets
+}
+
+pub async fn search_stremio_addons(
+    addons: &[(String, String, String)],
+    query: &str,
+    category: &str,
+    limit: usize,
+) -> Vec<(String, String, MediaItem)> {
+    let targets = collect_searchable_catalog_targets(addons, category, query);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let cap = limit.clamp(1, 60);
+    let want_anime = category.trim().eq_ignore_ascii_case("anime");
+    let http = build_http_client(8);
+    let mut join = JoinSet::new();
+
+    for (idx, (repo_id, addon_name, fallback_type, url)) in targets.into_iter().enumerate() {
+        let client = http.clone();
+        join.spawn(async move {
+            let Ok(resp) = client
+                .get(&url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            else {
+                return (idx, repo_id, addon_name, fallback_type, None);
+            };
+            if !resp.status().is_success() {
+                return (idx, repo_id, addon_name, fallback_type, None);
+            }
+            let body = resp.json::<Value>().await.ok();
+            (idx, repo_id, addon_name, fallback_type, body)
+        });
+    }
+
+    let mut responses = Vec::new();
+    while let Some(res) = join.join_next().await {
+        if let Ok(entry) = res {
+            responses.push(entry);
+        }
+    }
+    responses.sort_by_key(|(idx, _, _, _, _)| *idx);
+
+    let mut out = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (_idx, repo_id, addon_name, fallback_type, body_opt) in responses {
+        let Some(metas) = body_opt
+            .as_ref()
+            .and_then(|v| v.get("metas"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+
+        for meta in metas {
+            if out.len() >= cap {
+                break;
+            }
+            let Some(item_id) = meta.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if item_id.is_empty() || seen_ids.contains(item_id) {
+                continue;
+            }
+            let title = meta
+                .get("name")
+                .or_else(|| meta.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(title) = title else {
+                continue;
+            };
+            let m_type = meta
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_type);
+            let mut cat = map_stremio_type_to_category(m_type);
+            let genres = extract_meta_genres(meta);
+            let country = meta
+                .get("country")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_anime = m_type.eq_ignore_ascii_case("anime")
+                || genres.iter().any(|g| g.eq_ignore_ascii_case("anime"))
+                || crate::enrichment::is_japanese_animation(&genres, country);
+            if is_anime && cat != MediaCategory::Live {
+                cat = MediaCategory::Anime;
+            }
+            if want_anime && cat != MediaCategory::Anime {
+                continue;
+            }
+            let poster_url = meta
+                .get("poster")
+                .and_then(Value::as_str)
+                .and_then(|u| validate_http_url(u, "search.poster").ok());
+            let backdrop_url = meta
+                .get("background")
+                .and_then(Value::as_str)
+                .and_then(|u| validate_http_url(u, "search.background").ok());
+            let rating = extract_meta_rating(meta.get("imdbRating"));
+            let description = meta
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(1000).collect());
+            let year = meta
+                .get("releaseInfo")
+                .and_then(Value::as_str)
+                .and_then(parse_year_prefix);
+            let mut audio_languages = extract_meta_audio_languages(meta, title);
+            audio_languages.truncate(8);
+            let tmdb_id = meta
+                .get("moviedb_id")
+                .or_else(|| meta.get("tmdb_id"))
+                .or_else(|| meta.get("tmdbId"))
+                .and_then(json_u64)
+                .filter(|&n| n > 0)
+                .or_else(|| parse_tmdb_prefix_id(item_id));
+            let external_ids = if item_id.starts_with("tt") || tmdb_id.is_some() {
+                Some(ExternalIds {
+                    imdb_id: item_id.starts_with("tt").then(|| item_id.to_string()),
+                    tmdb_id,
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+
+            seen_ids.insert(item_id.to_string());
+            out.push((
+                repo_id.clone(),
+                addon_name.clone(),
+                MediaItem {
+                    id: item_id.to_string(),
+                    title: title.to_string(),
+                    category: cat,
+                    stream_url: None,
+                    stream_type: Some(StreamType::Hls),
+                    quality: QualityBadge::Hls,
+                    sources: None,
+                    seasons: None,
+                    poster_url,
+                    aspect_ratio: if cat == MediaCategory::Live {
+                        AspectRatio::Landscape
+                    } else {
+                        AspectRatio::Poster
+                    },
+                    description,
+                    year,
+                    duration_label: None,
+                    external_ids,
+                    section: Some("__search_cache__".to_string()),
+                    backdrop_url,
+                    rating,
+                    genres,
+                    audio_languages,
+                    stremio_type: Some(m_type.to_string()),
+                },
+            ));
+        }
+        if out.len() >= cap {
+            break;
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2515,6 +2837,7 @@ mod tests {
             "type": "other",
             "name": "ONE PIECE",
             "description": "Straw Hat Pirates.",
+            "moviedb_id": 37854,
             "videos": [
                 { "id": "gotaku:1:81", "title": "Ep 81", "season": "1", "episode": "81" },
                 { "id": "gotaku:1:82", "title": "Ep 82", "season": 1, "episode": 82 }
@@ -2522,6 +2845,7 @@ mod tests {
         });
         assert!(is_meaningful_stremio_meta(&meta));
         let parsed = parse_stremio_meta_value(&meta);
+        assert_eq!(parsed.tmdb_id, Some(37854));
         assert_eq!(parsed.seasons.len(), 1);
         assert_eq!(parsed.seasons[0].season_number, 1);
         assert_eq!(parsed.seasons[0].episodes.len(), 2);
@@ -2531,6 +2855,36 @@ mod tests {
             parsed.seasons[0].episodes[0].stremio_video_id.as_deref(),
             Some("gotaku:1:81")
         );
+    }
+
+    #[test]
+    fn sorts_regular_seasons_before_season_zero_specials() {
+        let meta = json!({
+            "id": "tt0903747",
+            "type": "series",
+            "videos": [
+                { "id": "tt0903747:0:1", "season": 0, "episode": 1, "name": "Good Cop Bad Cop" },
+                { "id": "tt0903747:2:1", "season": 2, "episode": 1, "name": "Seven Thirty-Seven" },
+                { "id": "tt0903747:1:1", "season": 1, "episode": 1, "name": "Pilot" }
+            ]
+        });
+        let parsed = parse_stremio_meta_value(&meta);
+        assert_eq!(parsed.seasons.len(), 3);
+        assert_eq!(parsed.seasons[0].season_number, 1);
+        assert_eq!(parsed.seasons[0].title.as_deref(), Some("Season 1"));
+        assert_eq!(parsed.seasons[1].season_number, 2);
+        assert_eq!(parsed.seasons[1].title.as_deref(), Some("Season 2"));
+        assert_eq!(parsed.seasons[2].season_number, 0);
+        assert_eq!(parsed.seasons[2].title.as_deref(), Some("Specials"));
+    }
+
+    #[test]
+    fn extracts_tmdb_id_from_prefix_or_string_field() {
+        let meta_prefix = json!({ "id": "tmdb:27205:1:2", "type": "series", "name": "Demo" });
+        assert_eq!(parse_stremio_meta_value(&meta_prefix).tmdb_id, Some(27205));
+        let meta_str = json!({ "id": "tt1375666", "moviedb_id": "27205", "type": "movie", "name": "Inception" });
+        assert_eq!(parse_stremio_meta_value(&meta_str).tmdb_id, Some(27205));
+        assert_eq!(parse_tmdb_prefix_id("tt1375666"), None);
     }
 
     #[test]
@@ -2635,5 +2989,53 @@ mod tests {
         assert!(!host.contains("secret-profile-token"));
         assert!(!host.contains("xyz"));
         assert_eq!(redacted_addon_host("not-a-url"), "unknown-host");
+    }
+
+    #[test]
+    fn collects_searchable_catalog_targets_prioritizing_cinemeta() {
+        let addons = vec![
+            (
+                "stremio-kitsu".to_string(),
+                "https://anime-kitsu.strem.fun/manifest.json".to_string(),
+                r#"{
+                    "name": "Anime Kitsu",
+                    "catalogs": [
+                        { "type": "anime", "id": "kitsu-anime-list", "extraSupported": ["search"] }
+                    ]
+                }"#
+                .to_string(),
+            ),
+            (
+                "stremio-com-linvo-cinemeta".to_string(),
+                "https://v3-cinemeta.strem.io/manifest.json".to_string(),
+                r#"{
+                    "name": "Cinemeta",
+                    "catalogs": [
+                        { "type": "movie", "id": "top", "extra": [{ "name": "search" }, { "name": "genre" }] },
+                        { "type": "series", "id": "top", "extra": [{ "name": "search" }] },
+                        { "type": "movie", "id": "skipme", "extra": [{ "name": "search" }, { "name": "auth", "isRequired": true }] }
+                    ]
+                }"#
+                .to_string(),
+            ),
+        ];
+
+        assert!(collect_searchable_catalog_targets(&addons, "all", "a").is_empty());
+
+        let all = collect_searchable_catalog_targets(&addons, "all", "Meet Joe Black");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].0, "stremio-com-linvo-cinemeta");
+        assert_eq!(
+            all[0].3,
+            "https://v3-cinemeta.strem.io/catalog/movie/top/search=Meet%20Joe%20Black.json"
+        );
+        assert_eq!(all[1].2, "series");
+        assert_eq!(all[2].0, "stremio-kitsu");
+
+        let movies = collect_searchable_catalog_targets(&addons, "movies", "Inception");
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].2, "movie");
+
+        assert!(collect_searchable_catalog_targets(&addons, "live", "News").is_empty());
     }
 }

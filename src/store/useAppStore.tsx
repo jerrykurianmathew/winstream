@@ -202,6 +202,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferredSubtitleLang: "en",
   preferredQuality: "auto",
   autoSkipIntro: false,
+  dnsMode: "system",
 };
 
 const DEFAULT_MPV: MpvStatus = {

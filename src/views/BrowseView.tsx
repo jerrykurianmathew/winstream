@@ -34,6 +34,7 @@ import { useSyncStore } from "../store/useSyncStore";
 import {
   EXTENSIONS_UPDATED_EVENT,
   extListInstalled,
+  isNuvioExtension,
   type ExtInstalledEntry,
 } from "../types/extensions";
 import type { CatalogItem } from "../types/media";
@@ -126,7 +127,7 @@ export function BrowseView() {
     const loadExts = () => {
       void extListInstalled()
         .then((list) => {
-          const enabled = list.filter((e) => e.enabled !== false);
+          const enabled = list.filter((e) => e.enabled !== false && !isNuvioExtension(e));
           const enabledIds = new Set(enabled.map((e) => e.id));
           setInstalledExtensions(enabled);
           setSelectedExtDetail((cur) =>

@@ -23,6 +23,9 @@ export interface ExtCatalogEntry {
   installed: boolean;
   installedVersion: string | null;
   updateAvailable: boolean;
+  kind?: "mangayomi" | "nuvio" | string;
+  description?: string;
+  supportedTypes?: string[];
 }
 
 export interface ExtInstalledEntry {
@@ -40,6 +43,13 @@ export interface ExtInstalledEntry {
   enabled?: boolean;
   sha256?: string | null;
   hasBackup?: boolean;
+  kind?: "mangayomi" | "nuvio" | string;
+  description?: string;
+  supportedTypes?: string[];
+}
+
+export function isNuvioExtension(ext: { kind?: string }): boolean {
+  return ext.kind?.toLowerCase() === "nuvio";
 }
 
 export interface ExtRepoTestResult {
@@ -53,6 +63,67 @@ export interface ExtRepoTestResult {
 export interface ExtNetworkOverrides {
   cookie: string;
   userAgent: string;
+}
+
+export interface ExtDomainOverrides {
+  sourceUrl?: string | null;
+  domains: Record<string, string>;
+  updatedAt?: number | null;
+}
+
+export function extGetDomainOverrides(): Promise<ExtDomainOverrides> {
+  return invoke<ExtDomainOverrides>("ext_get_domain_overrides");
+}
+
+export function extSaveDomainOverrides(
+  rawText: string,
+  sourceUrl?: string | null
+): Promise<ExtDomainOverrides> {
+  return invoke<ExtDomainOverrides>("ext_save_domain_overrides", {
+    rawText,
+    sourceUrl: sourceUrl ?? null,
+  });
+}
+
+export function extImportDomainOverridesUrl(url: string): Promise<ExtDomainOverrides> {
+  return invoke<ExtDomainOverrides>("ext_import_domain_overrides_url", { url });
+}
+
+export function extClearDomainOverrides(): Promise<ExtDomainOverrides> {
+  return invoke<ExtDomainOverrides>("ext_clear_domain_overrides");
+}
+
+export interface NuvioPluginHealthEntry {
+  id: string;
+  successes: number;
+  consecutiveFailures: number;
+  attempts: number;
+  lastStatus?: string | null;
+  updatedAt: number;
+}
+
+export interface NuvioPluginTestResult {
+  id: string;
+  name: string;
+  status: "working" | "empty" | "blocked" | "mismatch" | "timeout" | "error" | string;
+  playableCount: number;
+  blockedCount: number;
+  latencyMs: number;
+  detail: string;
+}
+
+export function extListNuvioHealth(): Promise<NuvioPluginHealthEntry[]> {
+  return invoke<NuvioPluginHealthEntry[]>("ext_list_nuvio_health");
+}
+
+export function extResetNuvioHealth(): Promise<void> {
+  return invoke<void>("ext_reset_nuvio_health");
+}
+
+export function extTestNuvioPlugins(
+  extensionIds?: string[]
+): Promise<NuvioPluginTestResult[]> {
+  return invoke<NuvioPluginTestResult[]>("ext_test_nuvio_plugins", { extensionIds });
 }
 
 export interface ExtSearchItem {

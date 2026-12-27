@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::models::{
     AppSettings, AppSettingsPatch, AspectRatio, CatalogItem, CatalogPage, EpisodeDetail,
-    ExternalIds, LibrarySnapshot, MediaCategory, MediaDetail, PluginRepository, QualityBadge,
+    ExternalIds, LibrarySnapshot, MediaCategory, MediaDetail, MediaItem, PluginRepository, QualityBadge,
     RepositorySummary, SeasonDetail, SimklListItem, SimklStatus, StorageDiagnostics, StreamSource,
     StreamType, SubtitleTrack, SyncProgressItem, WatchHistoryEntry,
 };
@@ -13,11 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+pub const SEARCH_CACHE_SECTION: &str = "__search_cache__";
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     db_path: String,
     portable_mode: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PersistedNuvioHealth {
+    pub successes: u32,
+    pub consecutive_failures: u32,
+    pub attempts: u32,
+    pub last_status: Option<String>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +246,15 @@ impl Database {
                 cache_key TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS nuvio_plugin_health (
+                plugin_id TEXT PRIMARY KEY,
+                successes INTEGER NOT NULL DEFAULT 0,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_status TEXT,
+                updated_at INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS downloads (
@@ -771,6 +791,7 @@ impl Database {
                  FROM media_items m
                  JOIN repositories r ON r.id = m.plugin_id
                  WHERE r.enabled = 1
+                   AND COALESCE(m.section, '') != '__search_cache__'
                    AND (?1 IS NULL OR m.category = ?1)
                    AND (?2 = 0
                         OR m.is_anime = 1
@@ -836,6 +857,7 @@ impl Database {
                  FROM media_items m
                  JOIN repositories r ON r.id = m.plugin_id
                  WHERE r.enabled = 1
+                   AND COALESCE(m.section, '') != '__search_cache__'
                    AND (?1 IS NULL OR m.category = ?1)
                    AND (?2 = 0
                         OR m.is_anime = 1
@@ -881,6 +903,166 @@ impl Database {
 
         let total = items.len();
         Ok(CatalogPage { items, total })
+    }
+
+    pub fn upsert_search_catalog_items(
+        &self,
+        entries: &[(String, String, MediaItem)],
+    ) -> Result<Vec<CatalogItem>, AppError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let mut valid_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT id FROM repositories WHERE enabled = 1")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                valid_repos.insert(row?);
+            }
+        }
+
+        let mut inserted_refs: Vec<(String, String, MediaItem)> = Vec::new();
+        for (plugin_id, plugin_name, item) in entries {
+            if !valid_repos.contains(plugin_id) {
+                continue;
+            }
+            let genres_json = if item.genres.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&item.genres).ok()
+            };
+            let audio_languages_json = if item.audio_languages.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&item.audio_languages).ok()
+            };
+            let ext = item.external_ids.as_ref();
+            let effective_imdb = ext
+                .and_then(|e| e.imdb_id.clone())
+                .or_else(|| item.id.starts_with("tt").then(|| item.id.clone()));
+            let initial_is_anime: Option<i64> = if item.category == MediaCategory::Anime
+                || item
+                    .genres
+                    .iter()
+                    .any(|g| g.to_ascii_lowercase().contains("anime"))
+            {
+                Some(1)
+            } else {
+                None
+            };
+            let default_type = item.stream_type.unwrap_or(StreamType::Hls);
+
+            tx.execute(
+                "INSERT INTO media_items (
+                    plugin_id, item_id, title, category, description, poster_url, aspect_ratio,
+                    quality, stream_type, stream_url, year, duration_label,
+                    simkl_id, imdb_id, tmdb_id, mal_id,
+                    section, backdrop_url, rating, genres_json, audio_languages_json, sort_order, stremio_type, is_anime
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                ON CONFLICT(plugin_id, item_id) DO UPDATE SET
+                    poster_url = COALESCE(media_items.poster_url, excluded.poster_url),
+                    backdrop_url = COALESCE(media_items.backdrop_url, excluded.backdrop_url),
+                    description = COALESCE(media_items.description, excluded.description),
+                    year = COALESCE(media_items.year, excluded.year),
+                    rating = COALESCE(media_items.rating, excluded.rating),
+                    imdb_id = COALESCE(media_items.imdb_id, excluded.imdb_id),
+                    tmdb_id = COALESCE(media_items.tmdb_id, excluded.tmdb_id),
+                    stremio_type = COALESCE(media_items.stremio_type, excluded.stremio_type),
+                    genres_json = COALESCE(media_items.genres_json, excluded.genres_json),
+                    audio_languages_json = COALESCE(media_items.audio_languages_json, excluded.audio_languages_json),
+                    is_anime = COALESCE(media_items.is_anime, excluded.is_anime)",
+                params![
+                    plugin_id,
+                    item.id,
+                    item.title,
+                    item.category.as_str(),
+                    item.description,
+                    item.poster_url,
+                    item.aspect_ratio.as_str(),
+                    item.quality.as_str(),
+                    default_type.as_str(),
+                    item.stream_url,
+                    item.year,
+                    item.duration_label,
+                    ext.and_then(|e| e.simkl_id).map(|v| v as i64),
+                    effective_imdb,
+                    ext.and_then(|e| e.tmdb_id).map(|v| v as i64),
+                    ext.and_then(|e| e.mal_id).map(|v| v as i64),
+                    SEARCH_CACHE_SECTION,
+                    item.backdrop_url,
+                    item.rating,
+                    genres_json,
+                    audio_languages_json,
+                    999_999i64,
+                    item.stremio_type,
+                    initial_is_anime,
+                ],
+            )?;
+            inserted_refs.push((plugin_id.clone(), plugin_name.clone(), item.clone()));
+        }
+        tx.commit()?;
+
+        let mut fav_set: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT plugin_id, item_id FROM favorites")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                fav_set.insert(row?);
+            }
+        }
+        let latest_progress = query_all_latest_progress(&conn)?;
+
+        let mut out = Vec::with_capacity(inserted_refs.len());
+        for (plugin_id, plugin_name, item) in inserted_refs {
+            let key = (plugin_id.clone(), item.id.clone());
+            let is_favorite = fav_set.contains(&key);
+            let (progress_secs, duration_secs, completed, episode_key) = latest_progress
+                .get(&key)
+                .map(|(p, d, c, ek)| {
+                    (
+                        Some(*p),
+                        Some(*d),
+                        *c,
+                        (!ek.is_empty()).then(|| ek.clone()),
+                    )
+                })
+                .unwrap_or((None, None, false, None));
+            let ext = item.external_ids.unwrap_or_default();
+            out.push(CatalogItem {
+                plugin_id,
+                plugin_name,
+                item_id: item.id,
+                title: item.title,
+                category: item.category,
+                description: item.description,
+                poster_url: item.poster_url,
+                aspect_ratio: item.aspect_ratio,
+                quality: item.quality,
+                stream_type: item.stream_type.unwrap_or(StreamType::Hls),
+                stream_url: item.stream_url,
+                year: item.year,
+                duration_label: item.duration_label,
+                external_ids: ext,
+                is_favorite,
+                progress_secs,
+                duration_secs,
+                completed,
+                episode_key,
+                section: None,
+                backdrop_url: item.backdrop_url,
+                rating: item.rating,
+                genres: item.genres,
+                audio_languages: item.audio_languages,
+                stremio_type: item.stremio_type,
+            });
+        }
+        Ok(out)
     }
 
     pub fn update_media_audio_languages(
@@ -1816,6 +1998,9 @@ impl Database {
         if let Some(skip) = patch.auto_skip_intro {
             current.auto_skip_intro = skip;
         }
+        if let Some(dns) = patch.dns_mode {
+            current.dns_mode = dns;
+        }
         let json = serde_json::to_string(&current)?;
         self.set_setting_raw("app_settings", &json)?;
         Ok(current)
@@ -1901,6 +2086,87 @@ impl Database {
                updated_at = excluded.updated_at",
             params![cache_key, payload_json, updated_at],
         )?;
+        Ok(())
+    }
+
+    pub fn load_nuvio_plugin_health(
+        &self,
+    ) -> Result<HashMap<String, PersistedNuvioHealth>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT plugin_id, successes, consecutive_failures, attempts, last_status, updated_at
+             FROM nuvio_plugin_health",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let plugin_id: String = row.get(0)?;
+            let successes: i64 = row.get(1)?;
+            let consecutive_failures: i64 = row.get(2)?;
+            let attempts: i64 = row.get(3)?;
+            let last_status: Option<String> = row.get(4)?;
+            let updated_at: i64 = row.get(5)?;
+            Ok((
+                plugin_id,
+                PersistedNuvioHealth {
+                    successes: successes.max(0) as u32,
+                    consecutive_failures: consecutive_failures.max(0) as u32,
+                    attempts: attempts.max(0) as u32,
+                    last_status,
+                    updated_at,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, health) = r?;
+            out.insert(id, health);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_nuvio_plugin_health(
+        &self,
+        plugin_id: &str,
+        successes: u32,
+        consecutive_failures: u32,
+        attempts: u32,
+        last_status: Option<&str>,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO nuvio_plugin_health
+                (plugin_id, successes, consecutive_failures, attempts, last_status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(plugin_id) DO UPDATE SET
+                successes = excluded.successes,
+                consecutive_failures = excluded.consecutive_failures,
+                attempts = excluded.attempts,
+                last_status = excluded.last_status,
+                updated_at = excluded.updated_at",
+            params![
+                plugin_id,
+                successes as i64,
+                consecutive_failures as i64,
+                attempts as i64,
+                last_status,
+                now_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_nuvio_plugin_health(&self, plugin_id: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM nuvio_plugin_health WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_all_nuvio_plugin_health(&self) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM nuvio_plugin_health", [])?;
         Ok(())
     }
 

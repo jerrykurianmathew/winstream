@@ -39,6 +39,13 @@ import {
   isMacPlatform,
   isMobilePlatform,
 } from "../lib/platform";
+import {
+  MAX_AUTO_FAILOVER_ATTEMPTS,
+  extractSourceHost,
+  formatShortSourceLabel,
+  getMediaItemFailoverScopeKey,
+  pickNextFallbackSource,
+} from "../lib/sourceFailover";
 import { convertSrtToVtt } from "../lib/subtitles";
 import {
   DEFAULT_SUBTITLE_STYLE,
@@ -58,6 +65,7 @@ import {
   parseIpcError,
   recordPlaybackStart,
   reportPlaybackProgress,
+  resolveMediaStreams,
 } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { EpisodeDetail, PlayRequest, StreamSource } from "../types/media";
@@ -147,9 +155,18 @@ export function VideoPlayerOverlay() {
   const [liveEpProgress, setLiveEpProgress] = useState<
     Record<string, { positionSecs: number; durationSecs: number; completed: boolean }>
   >({});
+  const [failedSourceUrls, setFailedSourceUrls] = useState<Set<string>>(() => new Set());
+  const [searchingMoreSources, setSearchingMoreSources] = useState(false);
+  const hasStartedPlaybackRef = useRef(false);
+  const triedSourceUrlsRef = useRef<Set<string>>(new Set());
+  const autoFailoverCountRef = useRef(0);
+  const failoverHandledUrlRef = useRef<string | null>(null);
+  const skipAutoFailoverNextRef = useRef(false);
+  const autoSearchedMoreRef = useRef(false);
+  const findMoreSourcesRef = useRef<(isAuto?: boolean) => Promise<void>>(async () => {});
 
   const request = activePlayback?.request ?? null;
-  const sources = activePlayback?.sources ?? [];
+  const sources = useMemo(() => activePlayback?.sources ?? [], [activePlayback?.sources]);
   const episodes = useMemo(
     () => activePlayback?.episodes ?? [],
     [activePlayback?.episodes]
@@ -309,6 +326,7 @@ export function VideoPlayerOverlay() {
 
   // Reset proxy fallback & menus when stream changes
   useEffect(() => {
+    hasStartedPlaybackRef.current = false;
     setResolvedSource(null);
     setUseProxyFallback(false);
     setEngineOverride("auto");
@@ -328,6 +346,189 @@ export function VideoPlayerOverlay() {
     setDuration(0);
     setBufferedEnd(0);
   }, [request?.streamUrl, request?.episodeKey]);
+
+  const failoverScopeKey = request ? getMediaItemFailoverScopeKey(request) : "";
+
+  useEffect(() => {
+    triedSourceUrlsRef.current = new Set();
+    autoFailoverCountRef.current = 0;
+    failoverHandledUrlRef.current = null;
+    skipAutoFailoverNextRef.current = false;
+    autoSearchedMoreRef.current = false;
+    setFailedSourceUrls(new Set());
+  }, [failoverScopeKey]);
+
+  useEffect(() => {
+    if (!request || !errorMsg) return;
+    if (failoverHandledUrlRef.current === request.streamUrl) return;
+    failoverHandledUrlRef.current = request.streamUrl;
+
+    const failedUrl = request.streamUrl;
+    triedSourceUrlsRef.current.add(failedUrl);
+    setFailedSourceUrls((prev) => {
+      if (prev.has(failedUrl)) return prev;
+      const next = new Set(prev);
+      next.add(failedUrl);
+      return next;
+    });
+
+    if (skipAutoFailoverNextRef.current) {
+      skipAutoFailoverNextRef.current = false;
+      return;
+    }
+
+    if (
+      !hasStartedPlaybackRef.current &&
+      autoFailoverCountRef.current < MAX_AUTO_FAILOVER_ATTEMPTS &&
+      sources.length > 1
+    ) {
+      const nextSrc = pickNextFallbackSource(
+        sources,
+        failedUrl,
+        triedSourceUrlsRef.current
+      );
+      if (nextSrc) {
+        autoFailoverCountRef.current += 1;
+        triedSourceUrlsRef.current.add(nextSrc.url);
+        showOsd(`Source failed — trying ${formatShortSourceLabel(nextSrc)}...`);
+        openBuiltInPlayer({
+          request: {
+            ...request,
+            streamUrl: nextSrc.url,
+            streamType: nextSrc.streamType,
+            quality: nextSrc.quality,
+            headers: nextSrc.headers,
+            subtitles: nextSrc.subtitles,
+            resumeSecs: request.resumeSecs,
+          },
+          sources,
+          episodes,
+          stremioType: activePlayback?.stremioType,
+        });
+        return;
+      }
+    }
+
+    if (!hasStartedPlaybackRef.current && !autoSearchedMoreRef.current && !searchingMoreSources) {
+      autoSearchedMoreRef.current = true;
+      void findMoreSourcesRef.current(true);
+    }
+  }, [
+    activePlayback?.stremioType,
+    episodes,
+    errorMsg,
+    openBuiltInPlayer,
+    request,
+    searchingMoreSources,
+    showOsd,
+    sources,
+  ]);
+
+  const nextUntriedSource = useMemo<StreamSource | null>(() => {
+    if (!request || sources.length <= 1) return null;
+    return pickNextFallbackSource(sources, request.streamUrl, failedSourceUrls);
+  }, [failedSourceUrls, request, sources]);
+
+  const handleFindMoreSources = useCallback(
+    async (isAuto = false) => {
+      if (!request || searchingMoreSources) return;
+      setSearchingMoreSources(true);
+      setErrorMsg(null);
+      setBuffering(true);
+      showOsd(
+        isAuto
+          ? "All initial sources failed — searching more plugins..."
+          : "Searching other plugins for working streams..."
+      );
+      try {
+        const hostSet = new Set<string>();
+        const failedLabels = new Set<string>();
+        const allFailedUrls = new Set(triedSourceUrlsRef.current);
+        for (const u of failedSourceUrls) allFailedUrls.add(u);
+        allFailedUrls.add(request.streamUrl);
+        for (const u of allFailedUrls) {
+          const host = extractSourceHost(u);
+          if (host) hostSet.add(host);
+        }
+        for (const src of sources) {
+          if (allFailedUrls.has(src.url)) {
+            failedLabels.add(src.label);
+          }
+        }
+        const currentEpVideoId = request.episodeKey
+          ? episodes.find((e) => e.episodeKey === request.episodeKey)?.stremioVideoId
+          : undefined;
+        const resolved = await resolveMediaStreams(
+          request.pluginId,
+          request.itemId,
+          request.category,
+          currentEpVideoId,
+          activePlayback?.stremioType,
+          {
+            forceRefresh: true,
+            excludeHosts: Array.from(hostSet),
+            failedSourceLabels: Array.from(failedLabels),
+          }
+        );
+        const sorted = sortSourcesByAudioPreference(
+          resolved.sources,
+          settings.audioPreference,
+          settings.preferredAudioLang
+        );
+        const fresh = sorted.filter(
+          (s) => !allFailedUrls.has(s.url) && s.url !== request.streamUrl
+        );
+        const firstFresh = fresh[0];
+        if (!firstFresh) {
+          setBuffering(false);
+          setErrorMsg("No other working sources found right now. Try Retry Stream or another title.");
+          if (!isAuto) {
+            showOsd("No other working sources found right now");
+          }
+          return;
+        }
+        autoFailoverCountRef.current = 0;
+        skipAutoFailoverNextRef.current = false;
+        failoverHandledUrlRef.current = null;
+        openBuiltInPlayer({
+          request: {
+            ...request,
+            streamUrl: firstFresh.url,
+            streamType: firstFresh.streamType,
+            quality: firstFresh.quality,
+            headers: firstFresh.headers,
+            subtitles: firstFresh.subtitles,
+            resumeSecs: currentTime >= 10 ? currentTime : request.resumeSecs,
+          },
+          sources: fresh,
+          episodes,
+          stremioType: activePlayback?.stremioType,
+        });
+      } catch (err) {
+        setBuffering(false);
+        setErrorMsg(parseIpcError(err).message);
+      } finally {
+        setSearchingMoreSources(false);
+      }
+    },
+    [
+      activePlayback?.stremioType,
+      currentTime,
+      episodes,
+      failedSourceUrls,
+      openBuiltInPlayer,
+      request,
+      searchingMoreSources,
+      settings.audioPreference,
+      settings.preferredAudioLang,
+      showOsd,
+      sources,
+    ]
+  );
+
+  useEffect(() => {
+    findMoreSourcesRef.current = handleFindMoreSources;
+  }, [handleFindMoreSources]);
 
   // Record launch in watch history + Simkl scrobble start
   useEffect(() => {
@@ -819,6 +1020,7 @@ export function VideoPlayerOverlay() {
 
   const handleSelectSource = (src: StreamSource) => {
     if (!request) return;
+    skipAutoFailoverNextRef.current = true;
     const curPos = videoRef.current?.currentTime ?? currentTime;
     const nextReq: PlayRequest = {
       ...request,
@@ -827,13 +1029,14 @@ export function VideoPlayerOverlay() {
       quality: src.quality,
       headers: src.headers,
       subtitles: src.subtitles,
-      resumeSecs: curPos >= 10 ? curPos : undefined,
+      resumeSecs: curPos >= 10 ? curPos : request.resumeSecs,
     };
     setActiveMenu(null);
     openBuiltInPlayer({
       request: nextReq,
       sources,
       episodes,
+      stremioType: activePlayback?.stremioType,
     });
   };
 
@@ -1175,7 +1378,12 @@ export function VideoPlayerOverlay() {
           void flushProgress({ paused: true });
         }}
         onWaiting={() => setBuffering(true)}
-        onPlaying={() => setBuffering(false)}
+        onPlaying={() => {
+          setBuffering(false);
+          if (!errorMsg) {
+            hasStartedPlaybackRef.current = true;
+          }
+        }}
         onCanPlay={() => setBuffering(false)}
         onLoadedMetadata={(e) => {
           const v = e.currentTarget;
@@ -1797,19 +2005,44 @@ export function VideoPlayerOverlay() {
 
       {/* Center overlay: spinner, OSD pill, center transport, or error recovery */}
       <div className="pointer-events-none relative z-10 flex flex-1 items-center justify-center">
-        {errorMsg ? (
+        {errorMsg && !searchingMoreSources ? (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto mx-4 max-w-md rounded-xl border border-[#27272a] bg-[#18181b]/95 p-6 text-center shadow-2xl"
+            className="pointer-events-auto mx-4 w-full max-w-lg rounded-xl border border-[#27272a] bg-[#18181b]/95 p-6 text-center shadow-2xl"
           >
             <h3 className="text-[15px] font-semibold text-[#fafafa]">Playback Issue</h3>
             <p className="mt-2 break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[#a1a1aa]">
               {errorMsg}
             </p>
-            <div className="mt-5 flex items-center justify-center gap-2.5">
+            {failedSourceUrls.size > 1 && sources.length > 1 && (
+              <p className="mt-1.5 text-[11px] text-[#71717a] tabular-nums">
+                Tried {Math.min(failedSourceUrls.size, sources.length)} of {sources.length}{" "}
+                sources.
+              </p>
+            )}
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              {nextUntriedSource ? (
+                <button
+                  type="button"
+                  onClick={() => handleSelectSource(nextUntriedSource)}
+                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+                >
+                  Try Next Source
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleFindMoreSources()}
+                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+                >
+                  Find More Sources
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
+                  skipAutoFailoverNextRef.current = true;
+                  failoverHandledUrlRef.current = null;
                   setErrorMsg(null);
                   setBuffering(true);
                   setEngineOverride("auto");
@@ -1824,13 +2057,55 @@ export function VideoPlayerOverlay() {
                 <button
                   type="button"
                   onClick={() => void handleHandoffMpv()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   <span>Open in mpv</span>
                 </button>
               )}
             </div>
+            {sources.length > 1 && (
+              <div className="mt-5 border-t border-[#27272a] pt-4 text-left">
+                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
+                  Switch Source
+                </p>
+                <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                  {sources.map((src, idx) => {
+                    const isCurrent = src.url === request.streamUrl;
+                    const isFailed = failedSourceUrls.has(src.url);
+                    return (
+                      <button
+                        key={`${src.label}-${idx}`}
+                        type="button"
+                        disabled={isCurrent}
+                        onClick={() => handleSelectSource(src)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-[12px] transition-colors ${
+                          isCurrent
+                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
+                            : "border-[#27272a] bg-[#111114] text-[#fafafa] hover:bg-[#27272a]"
+                        }`}
+                      >
+                        <span className="min-w-0 truncate">{src.label}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <span className="rounded bg-[#27272a] px-1.5 py-0.5 font-mono text-[10px] text-[#d4d4d8]">
+                            {src.quality}
+                          </span>
+                          {isCurrent ? (
+                            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                              Current
+                            </span>
+                          ) : isFailed ? (
+                            <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-300">
+                              Failed
+                            </span>
+                          ) : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : buffering ? (
           <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/60 text-indigo-400 backdrop-blur-sm">

@@ -849,3 +849,137 @@ use super::*;
         let by_title = lib.simkl_items.iter().find(|s| s.simkl_id == 902).unwrap();
         assert_eq!(by_title.matched_item.as_ref().map(|m| m.item_id.as_str()), Some("movie-1"));
     }
+
+    #[test]
+    fn search_cache_items_are_openable_hidden_from_home_and_preserve_existing_section() {
+        let db = Database::open_in_memory().expect("db");
+        let repo_json = r#"{
+            "repoVersion": 1,
+            "id": "stremio-com-linvo-cinemeta",
+            "name": "Cinemeta",
+            "items": [
+                {
+                    "id": "tt1375666",
+                    "title": "Inception",
+                    "category": "movies",
+                    "quality": "HLS",
+                    "aspectRatio": "2:3",
+                    "section": "Popular Movies",
+                    "stremioType": "movie"
+                }
+            ]
+        }"#;
+        let repo: PluginRepository = serde_json::from_str(repo_json).expect("repo");
+        db.add_parsed_repository(&repo, "stremio", Some("https://v3-cinemeta.strem.io/manifest.json".to_string()), repo_json)
+            .expect("seed");
+
+        let incoming = vec![
+            (
+                "stremio-com-linvo-cinemeta".to_string(),
+                "Cinemeta".to_string(),
+                MediaItem {
+                    id: "tt0119643".to_string(),
+                    title: "Meet Joe Black".to_string(),
+                    category: MediaCategory::Movies,
+                    stream_url: None,
+                    stream_type: Some(StreamType::Hls),
+                    quality: QualityBadge::Hls,
+                    sources: None,
+                    seasons: None,
+                    poster_url: Some("https://images.example/mjb.jpg".to_string()),
+                    aspect_ratio: AspectRatio::Poster,
+                    description: Some("Death takes a holiday.".to_string()),
+                    year: Some(1998),
+                    duration_label: None,
+                    external_ids: Some(ExternalIds {
+                        imdb_id: Some("tt0119643".to_string()),
+                        tmdb_id: Some(297),
+                        ..Default::default()
+                    }),
+                    section: Some(SEARCH_CACHE_SECTION.to_string()),
+                    backdrop_url: None,
+                    rating: Some("7.2".to_string()),
+                    genres: vec!["Drama".to_string()],
+                    audio_languages: Vec::new(),
+                    stremio_type: Some("movie".to_string()),
+                },
+            ),
+            (
+                "stremio-com-linvo-cinemeta".to_string(),
+                "Cinemeta".to_string(),
+                MediaItem {
+                    id: "tt1375666".to_string(),
+                    title: "Inception".to_string(),
+                    category: MediaCategory::Movies,
+                    stream_url: None,
+                    stream_type: Some(StreamType::Hls),
+                    quality: QualityBadge::Hls,
+                    sources: None,
+                    seasons: None,
+                    poster_url: Some("https://images.example/inc.jpg".to_string()),
+                    aspect_ratio: AspectRatio::Poster,
+                    description: None,
+                    year: Some(2010),
+                    duration_label: None,
+                    external_ids: None,
+                    section: Some(SEARCH_CACHE_SECTION.to_string()),
+                    backdrop_url: None,
+                    rating: None,
+                    genres: Vec::new(),
+                    audio_languages: Vec::new(),
+                    stremio_type: Some("movie".to_string()),
+                },
+            ),
+        ];
+
+        let cards = db.upsert_search_catalog_items(&incoming).expect("upsert");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].item_id, "tt0119643");
+
+        // Openable directly in detail drawer
+        let detail = db
+            .get_media_detail("stremio-com-linvo-cinemeta", "tt0119643")
+            .expect("detail");
+        assert_eq!(detail.item.title, "Meet Joe Black");
+        assert_eq!(detail.item.external_ids.tmdb_id, Some(297));
+
+        // Hidden from empty-query Home/Browse catalog
+        let home = db.query_catalog("", "all", 50, 0).expect("home");
+        assert_eq!(home.total, 1);
+        assert_eq!(home.items[0].item_id, "tt1375666");
+        // Existing Home section preserved on conflict
+        assert_eq!(home.items[0].section.as_deref(), Some("Popular Movies"));
+    }
+
+    #[test]
+    fn persists_updates_and_clears_nuvio_plugin_health() {
+        let db = Database::open_in_memory().expect("db");
+        assert!(db.load_nuvio_plugin_health().expect("load").is_empty());
+
+        db.upsert_nuvio_plugin_health("nuvio-4khdhub", 2, 0, 2, Some("working"))
+            .expect("upsert 1");
+        db.upsert_nuvio_plugin_health("nuvio-desiflix", 0, 3, 3, Some("blocked"))
+            .expect("upsert 2");
+
+        let map = db.load_nuvio_plugin_health().expect("load after upsert");
+        assert_eq!(map.len(), 2);
+        let hub = map.get("nuvio-4khdhub").expect("4khdhub");
+        assert_eq!(hub.successes, 2);
+        assert_eq!(hub.consecutive_failures, 0);
+        assert_eq!(hub.attempts, 2);
+        assert_eq!(hub.last_status.as_deref(), Some("working"));
+        assert!(hub.updated_at > 0);
+
+        let df = map.get("nuvio-desiflix").expect("desiflix");
+        assert_eq!(df.consecutive_failures, 3);
+        assert_eq!(df.last_status.as_deref(), Some("blocked"));
+
+        db.delete_nuvio_plugin_health("nuvio-desiflix")
+            .expect("delete one");
+        let after_del = db.load_nuvio_plugin_health().expect("load after del");
+        assert_eq!(after_del.len(), 1);
+        assert!(after_del.contains_key("nuvio-4khdhub"));
+
+        db.clear_all_nuvio_plugin_health().expect("clear all");
+        assert!(db.load_nuvio_plugin_health().expect("load empty").is_empty());
+    }

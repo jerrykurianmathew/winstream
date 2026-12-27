@@ -435,6 +435,15 @@ pub enum AudioPreference {
     Dub,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    #[default]
+    System,
+    Cloudflare,
+    Google,
+}
+
 fn default_lang_en() -> String {
     "en".to_string()
 }
@@ -463,6 +472,8 @@ pub struct AppSettings {
     pub preferred_quality: String,
     #[serde(default)]
     pub auto_skip_intro: bool,
+    #[serde(default)]
+    pub dns_mode: DnsMode,
 }
 
 impl Default for AppSettings {
@@ -479,6 +490,7 @@ impl Default for AppSettings {
             preferred_subtitle_lang: default_lang_en(),
             preferred_quality: default_quality_auto(),
             auto_skip_intro: false,
+            dns_mode: DnsMode::System,
         }
     }
 }
@@ -497,6 +509,7 @@ pub struct AppSettingsPatch {
     pub preferred_subtitle_lang: Option<String>,
     pub preferred_quality: Option<String>,
     pub auto_skip_intro: Option<bool>,
+    pub dns_mode: Option<DnsMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

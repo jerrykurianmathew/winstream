@@ -5,14 +5,16 @@ import {
   Code2,
   Copy,
   FolderGit2,
+  Loader2,
   Plus,
+  Power,
   Puzzle,
   RefreshCw,
   Settings2,
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { testProviderHealth, type ProviderHealthReport } from "../lib/features";
 import { formatRelativeTime } from "../lib/format";
@@ -21,6 +23,15 @@ import {
   getFailedEndpointErrors,
   getNativeAvailabilityBadge,
 } from "../lib/providerHelpers";
+import {
+  areAllVisibleSelected,
+  areSomeVisibleSelected,
+  pruneSelection,
+  toggleRangeSelection,
+  toggleSelectAllVisible,
+  toggleSelection,
+} from "../lib/selection";
+import { refreshRepo, removeRepo, toggleRepo } from "../lib/tauri";
 import {
   clearMovieBoxConfig,
   clearNativeProviderEndpoint,
@@ -49,11 +60,20 @@ export function PluginsView() {
     toggleRepository,
     refreshRepository,
     removeRepository,
+    refreshAll,
     setActiveView,
     pushToast,
   } = useAppStore();
 
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [selectedRepoIds, setSelectedRepoIds] = useState<Set<string>>(() => new Set());
+  const lastRepoAnchorRef = useRef<string | null>(null);
+  const selectAllReposRef = useRef<HTMLInputElement | null>(null);
+  const [bulkRepoProgress, setBulkRepoProgress] = useState<{
+    action: string;
+    done: number;
+    total: number;
+  } | null>(null);
   const [jsonProviders, setJsonProviders] = useState<JsonProviderStatus[]>([]);
   const [builtinProviders, setBuiltinProviders] = useState<NativeProviderStatus[]>([]);
   const [togglingNativeId, setTogglingNativeId] = useState<string | null>(null);
@@ -357,6 +377,146 @@ export function PluginsView() {
     } finally {
       setRefreshingId(null);
     }
+  };
+
+  const repoIds = useMemo(() => repositories.map((r) => r.id), [repositories]);
+  const effectiveSelectedRepoIds = useMemo(
+    () => pruneSelection(selectedRepoIds, repoIds),
+    [selectedRepoIds, repoIds]
+  );
+  const allReposSelected = useMemo(
+    () => areAllVisibleSelected(effectiveSelectedRepoIds, repoIds),
+    [effectiveSelectedRepoIds, repoIds]
+  );
+  const someReposSelected = useMemo(
+    () => areSomeVisibleSelected(effectiveSelectedRepoIds, repoIds),
+    [effectiveSelectedRepoIds, repoIds]
+  );
+
+  useEffect(() => {
+    if (selectAllReposRef.current) {
+      selectAllReposRef.current.indeterminate = someReposSelected;
+    }
+  }, [someReposSelected]);
+
+  const selectedRepos = useMemo(
+    () => repositories.filter((r) => effectiveSelectedRepoIds.has(r.id)),
+    [repositories, effectiveSelectedRepoIds]
+  );
+  const selectedDisabledRepos = useMemo(
+    () => selectedRepos.filter((r) => !r.enabled),
+    [selectedRepos]
+  );
+  const selectedEnabledRepos = useMemo(
+    () => selectedRepos.filter((r) => r.enabled),
+    [selectedRepos]
+  );
+  const selectedRefreshableRepos = useMemo(
+    () => selectedRepos.filter((r) => Boolean(r.sourceUrl)),
+    [selectedRepos]
+  );
+  const isBulkRepoBusy = bulkRepoProgress !== null;
+
+  const handleToggleRepoSelect = (repoId: string, shiftKey: boolean) => {
+    setSelectedRepoIds((prev) => {
+      const clean = pruneSelection(prev, repoIds);
+      return shiftKey
+        ? toggleRangeSelection(clean, repoIds, lastRepoAnchorRef.current, repoId)
+        : toggleSelection(clean, repoId);
+    });
+    lastRepoAnchorRef.current = repoId;
+  };
+
+  const handleToggleSelectAllRepos = () => {
+    setSelectedRepoIds((prev) =>
+      toggleSelectAllVisible(pruneSelection(prev, repoIds), repoIds)
+    );
+  };
+
+  const clearRepoSelection = () => {
+    setSelectedRepoIds(new Set());
+    lastRepoAnchorRef.current = null;
+  };
+
+  const handleBulkToggleRepos = async (targets: typeof selectedRepos, nextEnabled: boolean) => {
+    if (targets.length === 0 || isBulkRepoBusy) return;
+    const action = nextEnabled ? "Enabling" : "Disabling";
+    setBulkRepoProgress({ action, done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      try {
+        await toggleRepo(target.id, nextEnabled);
+        okCount += 1;
+      } catch {
+        failCount += 1;
+      }
+      setBulkRepoProgress({ action, done: i + 1, total: targets.length });
+    }
+    await refreshAll();
+    setBulkRepoProgress(null);
+    clearRepoSelection();
+    pushToast(
+      failCount === 0 ? "success" : "error",
+      `${nextEnabled ? "Enabled" : "Disabled"} ${okCount}/${targets.length} repo(s)`,
+      failCount > 0 ? `${failCount} failed.` : undefined
+    );
+  };
+
+  const handleBulkRefreshRepos = async () => {
+    const targets = selectedRefreshableRepos;
+    if (targets.length === 0 || isBulkRepoBusy) return;
+    setBulkRepoProgress({ action: "Refreshing", done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      try {
+        await refreshRepo(target.id);
+        okCount += 1;
+      } catch {
+        failCount += 1;
+      }
+      setBulkRepoProgress({ action: "Refreshing", done: i + 1, total: targets.length });
+    }
+    await refreshAll();
+    setBulkRepoProgress(null);
+    clearRepoSelection();
+    pushToast(
+      failCount === 0 ? "success" : okCount > 0 ? "info" : "error",
+      `Refreshed ${okCount}/${targets.length} repo(s)`,
+      failCount > 0 ? `${failCount} failed.` : undefined
+    );
+  };
+
+  const handleBulkRemoveRepos = async () => {
+    const targets = selectedRepos;
+    if (targets.length === 0 || isBulkRepoBusy) return;
+    setBulkRepoProgress({ action: "Removing", done: 0, total: targets.length });
+    let okCount = 0;
+    let failCount = 0;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      try {
+        await removeRepo(target.id);
+        okCount += 1;
+      } catch {
+        failCount += 1;
+      }
+      setBulkRepoProgress({ action: "Removing", done: i + 1, total: targets.length });
+    }
+    await refreshAll();
+    setBulkRepoProgress(null);
+    clearRepoSelection();
+    pushToast(
+      failCount === 0 ? "info" : "error",
+      `Removed ${okCount}/${targets.length} repo(s)`,
+      failCount > 0 ? `${failCount} failed.` : undefined
+    );
   };
 
   return (
@@ -704,13 +864,117 @@ export function PluginsView() {
         />
       ) : (
         <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#27272a] bg-[#18181b] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-[12px] font-medium text-[#fafafa]">
+                <input
+                  ref={selectAllReposRef}
+                  type="checkbox"
+                  checked={allReposSelected}
+                  disabled={isBulkRepoBusy}
+                  onChange={handleToggleSelectAllRepos}
+                  className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
+                />
+                <span>
+                  {allReposSelected
+                    ? `Deselect All (${repositories.length})`
+                    : `Select All (${repositories.length})`}
+                </span>
+              </label>
+              {effectiveSelectedRepoIds.size > 0 && (
+                <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-300 tabular-nums">
+                  {effectiveSelectedRepoIds.size} selected
+                </span>
+              )}
+              {bulkRepoProgress && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-[#a1a1aa] tabular-nums">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  <span>
+                    {bulkRepoProgress.action} {bulkRepoProgress.done}/{bulkRepoProgress.total}...
+                  </span>
+                </span>
+              )}
+            </div>
+
+            {effectiveSelectedRepoIds.size > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedDisabledRepos.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isBulkRepoBusy}
+                    onClick={() => void handleBulkToggleRepos(selectedDisabledRepos, true)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    <span>Enable Selected ({selectedDisabledRepos.length})</span>
+                  </button>
+                )}
+                {selectedEnabledRepos.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isBulkRepoBusy}
+                    onClick={() => void handleBulkToggleRepos(selectedEnabledRepos, false)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#3f3f46] bg-[#111114] px-3 text-[11px] font-semibold text-[#e4e4e7] hover:bg-[#1f1f23] disabled:opacity-50"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    <span>Disable Selected ({selectedEnabledRepos.length})</span>
+                  </button>
+                )}
+                {selectedRefreshableRepos.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isBulkRepoBusy}
+                    onClick={() => void handleBulkRefreshRepos()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[11px] font-semibold text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>Refresh Selected ({selectedRefreshableRepos.length})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isBulkRepoBusy}
+                  onClick={() => void handleBulkRemoveRepos()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Remove Selected ({selectedRepos.length})</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkRepoBusy}
+                  onClick={clearRepoSelection}
+                  className="inline-flex h-8 items-center rounded-lg border border-[#27272a] bg-[#111114] px-2.5 text-[11px] font-medium text-[#a1a1aa] hover:text-[#fafafa] disabled:opacity-50"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
+
           {repositories.map((repo) => {
             const isRefreshing = refreshingId === repo.id;
+            const isSelected = effectiveSelectedRepoIds.has(repo.id);
             return (
               <div
                 key={repo.id}
-                className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#27272a] bg-[#18181b] p-4"
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 transition-colors ${
+                  isSelected
+                    ? "border-indigo-500/50 bg-indigo-500/[0.06]"
+                    : "border-[#27272a] bg-[#18181b]"
+                }`}
               >
+                <label className="flex min-h-[44px] min-w-[32px] shrink-0 cursor-pointer items-center justify-center">
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    disabled={isBulkRepoBusy}
+                    aria-label={`Select ${repo.name}`}
+                    onChange={() => {}}
+                    onClick={(e) => handleToggleRepoSelect(repo.id, e.shiftKey)}
+                    className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
+                  />
+                </label>
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[14px] font-semibold text-[#fafafa]">{repo.name}</h2>
@@ -749,7 +1013,7 @@ export function PluginsView() {
                   {repo.sourceUrl && (
                     <button
                       type="button"
-                      disabled={isRefreshing}
+                      disabled={isRefreshing || isBulkRepoBusy}
                       onClick={() => void handleRefresh(repo.id)}
                       title="Refresh remote manifest"
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-2.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-60"
@@ -766,8 +1030,9 @@ export function PluginsView() {
                     role="switch"
                     aria-checked={repo.enabled}
                     aria-label={`Toggle ${repo.name}`}
+                    disabled={isBulkRepoBusy}
                     onClick={() => void toggleRepository(repo.id, !repo.enabled)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60 ${
                       repo.enabled
                         ? "border-indigo-500 bg-[#6366f1]"
                         : "border-[#3f3f46] bg-[#27272a]"
@@ -782,10 +1047,11 @@ export function PluginsView() {
 
                   <button
                     type="button"
+                    disabled={isBulkRepoBusy}
                     onClick={() => void removeRepository(repo.id)}
                     aria-label={`Remove ${repo.name}`}
                     title="Remove repository"
-                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27272a] bg-[#111114] text-[#71717a] hover:border-red-500/40 hover:text-red-400"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27272a] bg-[#111114] text-[#71717a] hover:border-red-500/40 hover:text-red-400 disabled:opacity-50"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>

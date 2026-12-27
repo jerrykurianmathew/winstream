@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use url::Url;
 
-const DEFAULT_BASE_URL: &str = "https://4khdhub.one/";
+const DEFAULT_BASE_URL: &str = "https://4khdhub.lol/";
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 type PageCache = Arc<Mutex<Option<(String, Instant, String)>>>;

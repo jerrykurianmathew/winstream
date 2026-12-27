@@ -37,6 +37,13 @@ import {
   trackMatchesLanguageCode,
 } from "../lib/languages";
 import { useMediaSession } from "../lib/mediaSession";
+import {
+  MAX_AUTO_FAILOVER_ATTEMPTS,
+  extractSourceHost,
+  formatShortSourceLabel,
+  getMediaItemFailoverScopeKey,
+  pickNextFallbackSource,
+} from "../lib/sourceFailover";
 import { extractChapterSkipIntervals } from "../lib/subtitles";
 import {
   DEFAULT_SUBTITLE_STYLE,
@@ -54,6 +61,7 @@ import {
   getEmbeddedMpvState,
   handoffEmbeddedMpvExternal,
   onEmbeddedMpvState,
+  resolveMediaStreams,
   sendEmbeddedMpvCommand,
   startEmbeddedMpv,
   stopEmbeddedMpv,
@@ -87,6 +95,10 @@ export function EmbeddedMpvHud() {
   const [audioModeOverride, setAudioModeOverride] = useState<AudioPreference | null>(null);
   const [isPinned, setIsPinned] = useState(false);
   const [aniskipIntervals, setAniskipIntervals] = useState<SkipInterval[]>([]);
+  const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
+  const [failedSourceUrls, setFailedSourceUrls] = useState<Set<string>>(() => new Set());
+  const [autoFailoverStatus, setAutoFailoverStatus] = useState<string | null>(null);
+  const [searchingMoreSources, setSearchingMoreSources] = useState(false);
 
   const hideTimerRef = useRef<number | null>(null);
   const osdTimerRef = useRef<number | null>(null);
@@ -98,6 +110,13 @@ export function EmbeddedMpvHud() {
   const autoSkippedRef = useRef<Set<string>>(new Set());
   const autoAdvancedSessionRef = useRef<string | null>(null);
   const hadPlaybackProgressRef = useRef<boolean>(false);
+  const hasStartedPlaybackRef = useRef<boolean>(false);
+  const triedSourceUrlsRef = useRef<Set<string>>(new Set());
+  const autoFailoverCountRef = useRef<number>(0);
+  const failoverHandledSessionRef = useRef<string | null>(null);
+  const skipAutoFailoverNextRef = useRef<boolean>(false);
+  const autoSearchedMoreRef = useRef<boolean>(false);
+  const findMoreSourcesRef = useRef<(isAuto?: boolean) => Promise<void>>(async () => {});
   const selectedAudioTrackRef = useRef<{ id: number; lang?: string; title?: string } | null>(null);
   const pendingRestoreAudioRef = useRef<{
     targetSessionPrevId: string;
@@ -537,10 +556,12 @@ export function EmbeddedMpvHud() {
           track: { id: activeAudio.id, lang: activeAudio.lang, title: activeAudio.title },
         };
       }
+      skipAutoFailoverNextRef.current = true;
+      setAutoFailoverStatus(null);
       setActiveMenu(null);
       setSwitchingAction(true);
       try {
-        await startEmbeddedMpv({
+        const nextSnap = await startEmbeddedMpv({
           request: {
             ...snapshot.request,
             streamUrl: src.url,
@@ -548,17 +569,24 @@ export function EmbeddedMpvHud() {
             quality: src.quality,
             headers: src.headers,
             subtitles: src.subtitles,
-            resumeSecs: snapshot.currentTime >= 10 ? snapshot.currentTime : undefined,
+            resumeSecs:
+              snapshot.currentTime >= 10
+                ? snapshot.currentTime
+                : snapshot.request.resumeSecs,
           },
           sources: snapshot.sources,
           episodes: snapshot.episodes,
           stremioType: snapshot.stremioType,
         });
+        setSnapshot(nextSnap);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        showOsd(msg ? `Failed to switch source: ${msg.slice(0, 48)}` : "Failed to switch source");
       } finally {
         setSwitchingAction(false);
       }
     },
-    [snapshot, switchingAction]
+    [showOsd, snapshot, switchingAction]
   );
 
   const handleSelectEpisode = useCallback(
@@ -684,9 +712,230 @@ export function EmbeddedMpvHud() {
 
   useEffect(() => {
     hadPlaybackProgressRef.current = false;
+    hasStartedPlaybackRef.current = false;
+    setHasStartedPlayback(false);
     clearOptimisticSeek();
     setAudioModeOverride(null);
   }, [clearOptimisticSeek, snapshot?.sessionId]);
+
+  const failoverScopeKey = snapshot ? getMediaItemFailoverScopeKey(snapshot.request) : "";
+
+  useEffect(() => {
+    triedSourceUrlsRef.current = new Set();
+    autoFailoverCountRef.current = 0;
+    failoverHandledSessionRef.current = null;
+    skipAutoFailoverNextRef.current = false;
+    autoSearchedMoreRef.current = false;
+    setFailedSourceUrls(new Set());
+    setAutoFailoverStatus(null);
+  }, [failoverScopeKey]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    if (
+      !snapshot.errorMsg &&
+      !snapshot.buffering &&
+      snapshot.playing &&
+      (snapshot.duration > 0 || snapshot.currentTime > (snapshot.request.resumeSecs ?? 0) + 0.5)
+    ) {
+      if (!hasStartedPlaybackRef.current) {
+        hasStartedPlaybackRef.current = true;
+        setHasStartedPlayback(true);
+      }
+      setAutoFailoverStatus(null);
+    }
+  }, [snapshot]);
+
+  useEffect(() => {
+    if (!snapshot || !snapshot.errorMsg) return;
+    if (failoverHandledSessionRef.current === snapshot.sessionId) return;
+    failoverHandledSessionRef.current = snapshot.sessionId;
+
+    const failedUrl = snapshot.request.streamUrl;
+    triedSourceUrlsRef.current.add(failedUrl);
+    setFailedSourceUrls((prev) => {
+      if (prev.has(failedUrl)) return prev;
+      const next = new Set(prev);
+      next.add(failedUrl);
+      return next;
+    });
+
+    if (skipAutoFailoverNextRef.current) {
+      skipAutoFailoverNextRef.current = false;
+      setAutoFailoverStatus(null);
+      return;
+    }
+
+    if (
+      !hasStartedPlaybackRef.current &&
+      autoFailoverCountRef.current < MAX_AUTO_FAILOVER_ATTEMPTS &&
+      snapshot.sources.length > 1 &&
+      !switchingAction
+    ) {
+      const nextSrc = pickNextFallbackSource(
+        snapshot.sources,
+        failedUrl,
+        triedSourceUrlsRef.current
+      );
+      if (nextSrc) {
+        autoFailoverCountRef.current += 1;
+        triedSourceUrlsRef.current.add(nextSrc.url);
+        const attemptNum = Math.min(snapshot.sources.length, triedSourceUrlsRef.current.size);
+        setAutoFailoverStatus(
+          `Source failed — trying ${formatShortSourceLabel(nextSrc)} (${attemptNum}/${snapshot.sources.length})...`
+        );
+        setSwitchingAction(true);
+        void startEmbeddedMpv({
+          request: {
+            ...snapshot.request,
+            streamUrl: nextSrc.url,
+            streamType: nextSrc.streamType,
+            quality: nextSrc.quality,
+            headers: nextSrc.headers,
+            subtitles: nextSrc.subtitles,
+            resumeSecs: snapshot.request.resumeSecs,
+          },
+          sources: snapshot.sources,
+          episodes: snapshot.episodes,
+          stremioType: snapshot.stremioType,
+        })
+          .then((nextSnap) => {
+            setSnapshot(nextSnap);
+          })
+          .catch(() => {
+            setAutoFailoverStatus(null);
+          })
+          .finally(() => {
+            setSwitchingAction(false);
+          });
+        return;
+      }
+    }
+
+    if (
+      !hasStartedPlaybackRef.current &&
+      !autoSearchedMoreRef.current &&
+      !switchingAction &&
+      !searchingMoreSources
+    ) {
+      autoSearchedMoreRef.current = true;
+      void findMoreSourcesRef.current(true);
+      return;
+    }
+
+    setAutoFailoverStatus(null);
+  }, [searchingMoreSources, snapshot, switchingAction]);
+
+  const nextUntriedSource = useMemo<StreamSource | null>(() => {
+    if (!snapshot || snapshot.sources.length <= 1) return null;
+    return pickNextFallbackSource(
+      snapshot.sources,
+      snapshot.request.streamUrl,
+      failedSourceUrls
+    );
+  }, [failedSourceUrls, snapshot]);
+
+  const handleFindMoreSources = useCallback(
+    async (isAuto = false) => {
+      if (!snapshot || searchingMoreSources || switchingAction) return;
+      setSearchingMoreSources(true);
+      setAutoFailoverStatus(
+        isAuto
+          ? "All initial sources failed — searching more plugins..."
+          : "Searching other plugins for working streams..."
+      );
+      try {
+        const hostSet = new Set<string>();
+        const failedLabels = new Set<string>();
+        const allFailedUrls = new Set(triedSourceUrlsRef.current);
+        for (const u of failedSourceUrls) allFailedUrls.add(u);
+        allFailedUrls.add(snapshot.request.streamUrl);
+        for (const u of allFailedUrls) {
+          const host = extractSourceHost(u);
+          if (host) hostSet.add(host);
+        }
+        for (const src of snapshot.sources) {
+          if (allFailedUrls.has(src.url)) {
+            failedLabels.add(src.label);
+          }
+        }
+        const currentEpVideoId = snapshot.request.episodeKey
+          ? snapshot.episodes.find((e) => e.episodeKey === snapshot.request.episodeKey)
+              ?.stremioVideoId
+          : undefined;
+        const resolved = await resolveMediaStreams(
+          snapshot.request.pluginId,
+          snapshot.request.itemId,
+          snapshot.request.category,
+          currentEpVideoId,
+          snapshot.stremioType,
+          {
+            forceRefresh: true,
+            excludeHosts: Array.from(hostSet),
+            failedSourceLabels: Array.from(failedLabels),
+          }
+        );
+        const sorted = sortSourcesByAudioPreference(
+          resolved.sources,
+          effectiveAudioMode,
+          snapshot.preferredAudioLang
+        );
+        const fresh = sorted.filter(
+          (s) => !allFailedUrls.has(s.url) && s.url !== snapshot.request.streamUrl
+        );
+        const firstFresh = fresh[0];
+        if (!firstFresh) {
+          setAutoFailoverStatus(null);
+          if (!isAuto) {
+            showOsd("No other working sources found right now");
+          }
+          return;
+        }
+        autoFailoverCountRef.current = 0;
+        skipAutoFailoverNextRef.current = false;
+        failoverHandledSessionRef.current = null;
+        setAutoFailoverStatus("Found fresh source — connecting...");
+        const nextSnap = await startEmbeddedMpv({
+          request: {
+            ...snapshot.request,
+            streamUrl: firstFresh.url,
+            streamType: firstFresh.streamType,
+            quality: firstFresh.quality,
+            headers: firstFresh.headers,
+            subtitles: firstFresh.subtitles,
+            resumeSecs:
+              snapshot.currentTime >= 10
+                ? snapshot.currentTime
+                : snapshot.request.resumeSecs,
+          },
+          sources: fresh,
+          episodes: snapshot.episodes,
+          stremioType: snapshot.stremioType,
+        });
+        setSnapshot(nextSnap);
+      } catch (err) {
+        setAutoFailoverStatus(null);
+        if (!isAuto) {
+          const msg = err instanceof Error ? err.message : "";
+          showOsd(msg ? `Search failed: ${msg.slice(0, 48)}` : "Search failed");
+        }
+      } finally {
+        setSearchingMoreSources(false);
+      }
+    },
+    [
+      effectiveAudioMode,
+      failedSourceUrls,
+      searchingMoreSources,
+      showOsd,
+      snapshot,
+      switchingAction,
+    ]
+  );
+
+  useEffect(() => {
+    findMoreSourcesRef.current = handleFindMoreSources;
+  }, [handleFindMoreSources]);
 
   useEffect(() => {
     if (
@@ -813,9 +1062,13 @@ export function EmbeddedMpvHud() {
   const isInitialLoad =
     (snapshot.buffering &&
       snapshot.duration <= 0 &&
-      snapshot.currentTime <= 0 &&
+      !hasStartedPlayback &&
       !snapshot.errorMsg) ||
-    switchingAction;
+    switchingAction ||
+    searchingMoreSources ||
+    autoFailoverStatus !== null;
+  const needsOpaqueBackdrop =
+    isInitialLoad || Boolean(snapshot.errorMsg) || !hasStartedPlayback;
 
   const displayTime =
     isScrubbing && scrubPreviewSecs !== null
@@ -855,7 +1108,7 @@ export function EmbeddedMpvHud() {
       }}
       onDoubleClick={() => void handleToggleFullscreen()}
       className={`relative flex h-screen w-screen flex-col justify-between overflow-hidden transition-colors duration-200 select-none ${
-        isInitialLoad ? "bg-[#09090b]/95" : "bg-black/[0.01]"
+        needsOpaqueBackdrop ? "bg-[#09090b]" : "bg-black/[0.01]"
       } ${hudVisible ? "cursor-default" : "cursor-none"}`}
     >
       {/* Top HUD */}
@@ -1361,26 +1614,62 @@ export function EmbeddedMpvHud() {
 
       {/* Center overlay */}
       <div className="pointer-events-none relative z-10 flex flex-1 items-center justify-center">
-        {snapshot.errorMsg ? (
+        {snapshot.errorMsg && !autoFailoverStatus && !switchingAction && !searchingMoreSources ? (
           <div
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto mx-4 max-w-md rounded-xl border border-[#27272a] bg-[#18181b]/95 p-6 text-center shadow-2xl backdrop-blur-md"
+            className="pointer-events-auto mx-4 w-full max-w-lg rounded-xl border border-[#27272a] bg-[#18181b]/95 p-6 text-center shadow-2xl backdrop-blur-md"
           >
             <h3 className="text-[15px] font-semibold text-[#fafafa]">Playback Issue</h3>
-            <p className="mt-2 text-[13px] leading-relaxed text-[#a1a1aa]">
+            <p className="mt-2 break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[#a1a1aa]">
               {snapshot.errorMsg}
             </p>
-            <div className="mt-5 flex items-center justify-center gap-2.5">
+            {failedSourceUrls.size > 1 && snapshot.sources.length > 1 && (
+              <p className="mt-1.5 text-[11px] text-[#71717a] tabular-nums">
+                Tried {Math.min(failedSourceUrls.size, snapshot.sources.length)} of{" "}
+                {snapshot.sources.length} sources.
+              </p>
+            )}
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              {nextUntriedSource ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSelectSource(nextUntriedSource)}
+                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+                >
+                  Try Next Source
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleFindMoreSources()}
+                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+                >
+                  Find More Sources
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
+                  skipAutoFailoverNextRef.current = true;
+                  setAutoFailoverStatus(null);
+                  setSwitchingAction(true);
                   void startEmbeddedMpv({
                     request: snapshot.request,
                     sources: snapshot.sources,
                     episodes: snapshot.episodes,
                     stremioType: snapshot.stremioType,
-                  });
+                  })
+                    .then((nextSnap) => {
+                      setSnapshot(nextSnap);
+                    })
+                    .catch((err) => {
+                      const msg = err instanceof Error ? err.message : "";
+                      showOsd(msg ? `Retry failed: ${msg.slice(0, 48)}` : "Retry failed");
+                    })
+                    .finally(() => {
+                      setSwitchingAction(false);
+                    });
                 }}
                 className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
               >
@@ -1389,12 +1678,54 @@ export function EmbeddedMpvHud() {
               <button
                 type="button"
                 onClick={() => void handleHandoffExternal()}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>Open in mpv</span>
               </button>
             </div>
+            {snapshot.sources.length > 1 && (
+              <div className="mt-5 border-t border-[#27272a] pt-4 text-left">
+                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
+                  Switch Source
+                </p>
+                <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                  {snapshot.sources.map((src, idx) => {
+                    const isCurrent = src.url === snapshot.request.streamUrl;
+                    const isFailed = failedSourceUrls.has(src.url);
+                    return (
+                      <button
+                        key={`${src.label}-${idx}`}
+                        type="button"
+                        disabled={isCurrent}
+                        onClick={() => void handleSelectSource(src)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-[12px] transition-colors ${
+                          isCurrent
+                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
+                            : "border-[#27272a] bg-[#111114] text-[#fafafa] hover:bg-[#27272a]"
+                        }`}
+                      >
+                        <span className="min-w-0 truncate">{src.label}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <span className="rounded bg-[#27272a] px-1.5 py-0.5 font-mono text-[10px] text-[#d4d4d8]">
+                            {src.quality}
+                          </span>
+                          {isCurrent ? (
+                            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                              Current
+                            </span>
+                          ) : isFailed ? (
+                            <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-300">
+                              Failed
+                            </span>
+                          ) : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : isInitialLoad ? (
           <div className="flex flex-col items-center justify-center px-6 text-center">
@@ -1416,14 +1747,16 @@ export function EmbeddedMpvHud() {
                 </span>
               )}
             </div>
-            <p className="mt-2 text-[13px] font-medium text-indigo-300">
-              {switchingAction && loadingEpisodeKey
-                ? `Loading ${formatEpisodeBadge(
-                    snapshot.episodes.find((e) => e.episodeKey === loadingEpisodeKey) ?? {
-                      episodeKey: loadingEpisodeKey,
-                    }
-                  )}...`
-                : "Connecting to stream..."}
+            <p className="mt-2 max-w-md text-[13px] font-medium text-indigo-300">
+              {autoFailoverStatus
+                ? autoFailoverStatus
+                : switchingAction && loadingEpisodeKey
+                  ? `Loading ${formatEpisodeBadge(
+                      snapshot.episodes.find((e) => e.episodeKey === loadingEpisodeKey) ?? {
+                        episodeKey: loadingEpisodeKey,
+                      }
+                    )}...`
+                  : "Connecting to stream..."}
             </p>
           </div>
         ) : snapshot.buffering ? (
