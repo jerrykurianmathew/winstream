@@ -81,10 +81,13 @@ export function hasNativeAndroidPlayer(): boolean {
   }
 }
 
-export function inferAndroidMimeType(url: string, streamType?: StreamType): string {
+export function inferAndroidMimeType(
+  url: string,
+  streamType?: StreamType | "dash" | "auto"
+): string {
   const lower = url.toLowerCase();
   if (streamType === "hls" || lower.includes(".m3u8")) return "application/x-mpegURL";
-  if (lower.includes(".mpd")) return "application/dash+xml";
+  if (streamType === "dash" || lower.includes(".mpd")) return "application/dash+xml";
   if (lower.includes(".mkv")) return "video/x-matroska";
   if (lower.includes(".webm")) return "video/webm";
   if (lower.includes(".mp4") || lower.includes(".m4v")) return "video/mp4";

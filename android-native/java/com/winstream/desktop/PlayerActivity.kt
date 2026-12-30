@@ -37,6 +37,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -46,6 +47,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -108,6 +110,7 @@ class PlayerActivity : AppCompatActivity() {
       AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom",
       AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill",
     )
+    private const val PLAYER_PREFS_NAME = "winstream_player_prefs"
     private const val SUBTITLE_PREFS_NAME = "winstream_subtitle_prefs"
     private val SUBTITLE_SIZES = listOf(
       "Extra Small" to 0.032f,
@@ -245,6 +248,8 @@ class PlayerActivity : AppCompatActivity() {
   private var isScrubbing: Boolean = false
   private var isDialogOpen: Boolean = false
   private var hasAppliedInitialSeek: Boolean = false
+  private var hasWarnedUnsupportedAudio: Boolean = false
+  private var preferFfmpegAudio: Boolean = false
   private var didFinishWithResult: Boolean = false
   private var lastKnownPosSecs: Double = 0.0
   private var lastKnownDurSecs: Double = 0.0
@@ -259,6 +264,8 @@ class PlayerActivity : AppCompatActivity() {
     hideSystemBars()
 
     bindViews()
+    preferFfmpegAudio = getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean("prefer_ffmpeg_audio", false)
     loadSubtitlePrefs()
     applySubtitleAppearance()
     if (!parsePayload(intent.getStringExtra(EXTRA_PAYLOAD_JSON))) {
@@ -582,7 +589,7 @@ class PlayerActivity : AppCompatActivity() {
 
     btnRetry.setOnClickListener {
       failedSourceIndices.remove(currentSourceIndex)
-      loadSource(currentSourceIndex, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false)
+      loadSource(currentSourceIndex, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false, minResumeSecs = 2.0)
     }
 
     seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -912,7 +919,8 @@ class PlayerActivity : AppCompatActivity() {
     return when {
       src.streamType.equals("hls", ignoreCase = true) || lower.contains(".m3u8") ->
         MimeTypes.APPLICATION_M3U8
-      lower.contains(".mpd") -> MimeTypes.APPLICATION_MPD
+      src.streamType.equals("dash", ignoreCase = true) || lower.contains(".mpd") ->
+        MimeTypes.APPLICATION_MPD
       lower.contains(".mkv") -> MimeTypes.VIDEO_MATROSKA
       lower.contains(".webm") -> MimeTypes.VIDEO_WEBM
       lower.contains(".mp4") || lower.contains(".m4v") -> MimeTypes.VIDEO_MP4
@@ -920,9 +928,16 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun loadSource(index: Int, resumeOverrideSecs: Double, clearFailures: Boolean) {
+  private fun loadSource(
+    index: Int,
+    resumeOverrideSecs: Double,
+    clearFailures: Boolean,
+    minResumeSecs: Double = 10.0,
+  ) {
     if (sources.isEmpty()) return
     if (clearFailures) failedSourceIndices.clear()
+    hasAppliedInitialSeek = false
+    hasWarnedUnsupportedAudio = false
     currentSourceIndex = index.coerceIn(0, sources.lastIndex)
     val src = sources[currentSourceIndex]
 
@@ -936,6 +951,7 @@ class PlayerActivity : AppCompatActivity() {
     val selector = DefaultTrackSelector(this).apply {
       val params = buildUponParameters()
         .setPreferredAudioLanguage(preferredAudioLang)
+        .setExceedAudioConstraintsIfNecessary(true)
       if (audioPreference.equals("sub", ignoreCase = true)) {
         params.setPreferredTextLanguage(preferredSubtitleLang)
       }
@@ -977,7 +993,22 @@ class PlayerActivity : AppCompatActivity() {
       .setSubtitleConfigurations(subtitleConfigs)
     inferMimeType(src)?.let { itemBuilder.setMimeType(it) }
 
-    val exo = ExoPlayer.Builder(this)
+    val extensionMode = if (preferFfmpegAudio) {
+      DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+    } else {
+      DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+    }
+    val renderersFactory = DefaultRenderersFactory(this)
+      .setExtensionRendererMode(extensionMode)
+      .setEnableDecoderFallback(true)
+
+    val audioAttributes = AudioAttributes.Builder()
+      .setUsage(C.USAGE_MEDIA)
+      .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+      .build()
+
+    val exo = ExoPlayer.Builder(this, renderersFactory)
+      .setAudioAttributes(audioAttributes, true)
       .setMediaSourceFactory(mediaSourceFactory)
       .setTrackSelector(selector)
       .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
@@ -1000,7 +1031,7 @@ class PlayerActivity : AppCompatActivity() {
             loadingSpinner.visibility = View.GONE
             centerControls.visibility = View.VISIBLE
             errorCard.visibility = View.GONE
-            if (!hasAppliedInitialSeek && resumeOverrideSecs >= 10.0 && exo.duration > 0L) {
+            if (!hasAppliedInitialSeek && resumeOverrideSecs >= minResumeSecs && exo.duration > 0L) {
               val targetMs = (resumeOverrideSecs * 1000.0).toLong()
                 .coerceAtMost((exo.duration - 2000L).coerceAtLeast(0L))
               if (targetMs > 0L) {
@@ -1041,6 +1072,17 @@ class PlayerActivity : AppCompatActivity() {
         snapshotProgress()
       }
 
+      override fun onTracksChanged(tracks: Tracks) {
+        if (!hasWarnedUnsupportedAudio) {
+          val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+          if (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported }) {
+            hasWarnedUnsupportedAudio = true
+            val codecs = unsupportedAudioCodecsSummary(tracks)
+            showStatusBanner("Audio codec unsupported ($codecs) — try External Player")
+          }
+        }
+      }
+
       override fun onPlayerError(error: PlaybackException) {
         loadingSpinner.visibility = View.GONE
         centerControls.visibility = View.INVISIBLE
@@ -1048,7 +1090,7 @@ class PlayerActivity : AppCompatActivity() {
         val nextIndex = sources.indices.firstOrNull { !failedSourceIndices.contains(it) }
         if (nextIndex != null) {
           showStatusBanner("Source ${currentSourceIndex + 1} failed — trying ${nextIndex + 1}/${sources.size}...")
-          loadSource(nextIndex, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false)
+          loadSource(nextIndex, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false, minResumeSecs = 2.0)
           return
         }
         val codeName = error.errorCodeName
@@ -1092,7 +1134,7 @@ class PlayerActivity : AppCompatActivity() {
           if (which != currentSourceIndex) {
             snapshotProgress()
             failedSourceIndices.remove(which)
-            loadSource(which, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false)
+            loadSource(which, resumeOverrideSecs = lastKnownPosSecs, clearFailures = false, minResumeSecs = 2.0)
           }
         }
         .setNegativeButton("Cancel", null)
@@ -1159,7 +1201,14 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun showTracksDialog() {
-    val options = arrayOf("Audio Track", "Subtitles (Track)", "Subtitle Style & Controls", "Video Quality")
+    val decoderLabel = if (preferFfmpegAudio) "Prefer FFmpeg" else "Auto (Hardware + FFmpeg)"
+    val options = arrayOf(
+      "Audio Track",
+      "Subtitles (Track)",
+      "Subtitle Style & Controls",
+      "Video Quality",
+      "Audio Decoder: $decoderLabel",
+    )
     showDialogWithHudHold(
       AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
         .setTitle("Tracks & Quality")
@@ -1169,6 +1218,22 @@ class PlayerActivity : AppCompatActivity() {
             1 -> showTrackTypeDialog(C.TRACK_TYPE_TEXT, "Subtitles", allowDisable = true)
             2 -> showSubtitleSettingsDialog()
             3 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
+            4 -> {
+              preferFfmpegAudio = !preferFfmpegAudio
+              getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean("prefer_ffmpeg_audio", preferFfmpegAudio)
+                .apply()
+              snapshotProgress()
+              showOsd(
+                if (preferFfmpegAudio) "Audio Decoder: Prefer FFmpeg" else "Audio Decoder: Auto"
+              )
+              loadSource(
+                currentSourceIndex,
+                resumeOverrideSecs = lastKnownPosSecs,
+                clearFailures = false,
+                minResumeSecs = 2.0,
+              )
+            }
           }
         }
         .setNegativeButton("Close", null)
@@ -1343,6 +1408,48 @@ class PlayerActivity : AppCompatActivity() {
     val isSelected: Boolean,
   )
 
+  private fun formatAudioCodec(mimeType: String?): String {
+    return when (mimeType) {
+      MimeTypes.AUDIO_AC3 -> "AC-3"
+      MimeTypes.AUDIO_E_AC3 -> "E-AC-3"
+      MimeTypes.AUDIO_E_AC3_JOC -> "E-AC-3 Atmos"
+      MimeTypes.AUDIO_DTS -> "DTS"
+      MimeTypes.AUDIO_DTS_HD -> "DTS-HD"
+      MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+      MimeTypes.AUDIO_AAC -> "AAC"
+      MimeTypes.AUDIO_OPUS -> "Opus"
+      MimeTypes.AUDIO_FLAC -> "FLAC"
+      MimeTypes.AUDIO_MPEG -> "MP3"
+      MimeTypes.AUDIO_VORBIS -> "Vorbis"
+      MimeTypes.AUDIO_ALAC -> "ALAC"
+      else -> mimeType?.substringAfter('/')?.uppercase(Locale.US) ?: "Unknown"
+    }
+  }
+
+  private fun formatChannelLayout(channelCount: Int): String? {
+    return when (channelCount) {
+      1 -> "Mono"
+      2 -> "2.0"
+      6 -> "5.1"
+      8 -> "7.1"
+      in 3..32 -> "${channelCount}ch"
+      else -> null
+    }
+  }
+
+  private fun unsupportedAudioCodecsSummary(tracks: Tracks): String {
+    val codecs = linkedSetOf<String>()
+    for (group in tracks.groups) {
+      if (group.type != C.TRACK_TYPE_AUDIO) continue
+      for (i in 0 until group.length) {
+        if (!group.isTrackSupported(i)) {
+          codecs.add(formatAudioCodec(group.getTrackFormat(i).sampleMimeType))
+        }
+      }
+    }
+    return if (codecs.isEmpty()) "Unknown" else codecs.joinToString(", ")
+  }
+
   private fun showTrackTypeDialog(trackType: Int, title: String, allowDisable: Boolean) {
     val exo = player ?: return
     val selector = trackSelector ?: return
@@ -1367,6 +1474,15 @@ class PlayerActivity : AppCompatActivity() {
             val br = if (fmt.bitrate > 0) " (${fmt.bitrate / 1000} kbps)" else ""
             "$h$br"
           }
+          C.TRACK_TYPE_AUDIO -> {
+            val name = fmt.label?.takeIf { it.isNotBlank() }
+            val lang = fmt.language?.takeIf { it.isNotBlank() }
+            val codec = formatAudioCodec(fmt.sampleMimeType)
+            val layout = formatChannelLayout(fmt.channelCount)
+            listOfNotNull(name ?: lang, codec, layout)
+              .joinToString(" · ")
+              .ifBlank { "Track ${choices.size}" }
+          }
           else -> {
             val name = fmt.label?.takeIf { it.isNotBlank() }
             val lang = fmt.language?.takeIf { it.isNotBlank() }
@@ -1386,7 +1502,21 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     if (choices.size <= 1) {
-      Toast.makeText(this, "No alternate $title tracks available", Toast.LENGTH_SHORT).show()
+      val audioGroups = if (trackType == C.TRACK_TYPE_AUDIO) {
+        exo.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+      } else {
+        emptyList()
+      }
+      if (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported }) {
+        val codecs = unsupportedAudioCodecsSummary(exo.currentTracks)
+        Toast.makeText(
+          this,
+          "Audio track unsupported ($codecs) — try External Player",
+          Toast.LENGTH_LONG
+        ).show()
+      } else {
+        Toast.makeText(this, "No alternate $title tracks available", Toast.LENGTH_SHORT).show()
+      }
       return
     }
 
@@ -1422,6 +1552,12 @@ class PlayerActivity : AppCompatActivity() {
       val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(Uri.parse(src.url), mime)
         putExtra("title", if (episodeKey.isNotBlank()) "$mediaTitle $episodeKey" else mediaTitle)
+        if (src.headers.isNotEmpty()) {
+          val headerArray = src.headers.entries
+            .flatMap { listOf(it.key, it.value) }
+            .toTypedArray()
+          putExtra("headers", headerArray)
+        }
       }
       startActivity(Intent.createChooser(intent, "Open stream in..."))
     } catch (_: Exception) {

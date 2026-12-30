@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
 NSC_PATH = ROOT / "src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml"
 GRADLE_PATH = ROOT / "src-tauri/gen/android/app/build.gradle.kts"
+PROGUARD_PATH = ROOT / "src-tauri/gen/android/app/proguard-rules.pro"
 JAVA_ROOT = ROOT / "src-tauri/gen/android/app/src/main/java"
 SRC_JAVA_DIR = ROOT / "android-native/java/com/winstream/desktop"
 SRC_LAYOUT = ROOT / "android-native/res/layout/activity_player.xml"
@@ -137,9 +138,57 @@ def main() -> None:
                     file=sys.stderr,
                 )
                 sys.exit(1)
+        if "org.jellyfin.media3:media3-ffmpeg-decoder" not in updated_gradle:
+            ffmpeg_dep = (
+                '\n    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")\n'
+            )
+            updated_gradle, count = re.subn(
+                r'(implementation\("androidx\.media3:media3-ui:1\.5\.1"\))',
+                r"\1" + ffmpeg_dep,
+                updated_gradle,
+                count=1,
+            )
+            if count == 0:
+                updated_gradle, count = re.subn(
+                    r"(dependencies\s*\{)",
+                    r"\1" + ffmpeg_dep,
+                    updated_gradle,
+                    count=1,
+                )
+            if count == 0:
+                print(
+                    "ERROR: Could not find dependencies {} block in build.gradle.kts",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         if updated_gradle != gradle_text:
             GRADLE_PATH.write_text(updated_gradle, encoding="utf-8")
-            print(f"Patched {GRADLE_PATH} (usesCleartextTraffic + Media3 1.5.1)")
+            print(f"Patched {GRADLE_PATH} (usesCleartextTraffic + Media3 1.5.1 + FFmpeg decoder)")
+
+    pg_marker = "androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer"
+    pg_rules = (
+        "\n# WinStream Media3 FFmpeg audio decoder (AC-3 / E-AC-3 / Atmos / DTS / TrueHD)\n"
+        "-keep class androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer { *; }\n"
+        "-keep class androidx.media3.decoder.ffmpeg.FfmpegLibrary { *; }\n"
+        "-keep class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder { *; }\n"
+    )
+    existing_pg = PROGUARD_PATH.read_text(encoding="utf-8") if PROGUARD_PATH.exists() else ""
+    updated_pg = existing_pg
+    if pg_marker not in updated_pg:
+        updated_pg = updated_pg.rstrip() + "\n" + pg_rules
+    bridge_marker = "com.winstream.desktop.AndroidPlayerBridge"
+    bridge_rules = (
+        "\n# WinStream JS <-> Android bridge\n"
+        "-keepclassmembers class com.winstream.desktop.AndroidPlayerBridge {\n"
+        "  @android.webkit.JavascriptInterface <methods>;\n"
+        "}\n"
+    )
+    if bridge_marker not in updated_pg:
+        updated_pg = updated_pg.rstrip() + "\n" + bridge_rules
+    if updated_pg != existing_pg:
+        PROGUARD_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PROGUARD_PATH.write_text(updated_pg, encoding="utf-8")
+        print(f"Patched {PROGUARD_PATH} (FFmpeg decoder + AndroidPlayerBridge keep rules)")
 
     matches = list(JAVA_ROOT.rglob("MainActivity.kt"))
     if not matches:
