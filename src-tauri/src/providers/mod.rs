@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use config::{default_providers_config, validate_providers_config, ProvidersConfigFile};
 use configurable::ConfigurableJsonProvider;
 pub use native::moviebox::{
-    normalize_secret_encoding, validate_moviebox_hosts, validate_moviebox_referer,
-    MovieBoxConfig, MovieBoxConfigStatus, MovieBoxNativeProvider, MovieBoxPersistedSettings,
+    normalize_secret_encoding, validate_moviebox_header_field, validate_moviebox_hosts,
+    validate_moviebox_referer, MovieBoxConfig, MovieBoxConfigInput, MovieBoxConfigStatus,
+    MovieBoxNativeProvider, MovieBoxPersistedSettings,
 };
 pub use native::NativeProviderStatus;
 use native::{builtin_native_providers, NativeProviderEntry, UrlOrigin};
@@ -317,21 +318,59 @@ impl ProviderRegistry {
 
     pub fn save_moviebox_config(
         &self,
-        hosts: Vec<String>,
-        secret: Option<String>,
-        secret_encoding: Option<String>,
-        user_agent: Option<String>,
-        stream_referer: Option<String>,
+        input: MovieBoxConfigInput,
     ) -> Result<Vec<NativeProviderStatus>, String> {
-        let valid_hosts = validate_moviebox_hosts(&hosts, false)?;
-        let encoding = normalize_secret_encoding(secret_encoding.as_deref())?;
-        let referer = validate_moviebox_referer(stream_referer.as_deref().unwrap_or(""), false)?;
-        let ua = user_agent
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default();
+        let valid_hosts = validate_moviebox_hosts(&input.hosts, false)?;
+        let encoding = normalize_secret_encoding(input.secret_encoding.as_deref())?;
+        let referer =
+            validate_moviebox_referer(input.stream_referer.as_deref().unwrap_or(""), false)?;
+        let cert_sha256 = validate_moviebox_header_field(
+            "Client-Build Certificate SHA-256",
+            input.client_build_cert_sha256.as_deref().unwrap_or(""),
+            256,
+        )?;
+        let build_salt = validate_moviebox_header_field(
+            "Client-Build Salt",
+            input.client_build_salt.as_deref().unwrap_or(""),
+            256,
+        )?;
+        let package_name = validate_moviebox_header_field(
+            "GSLB Package Name",
+            input.gslb_package_name.as_deref().unwrap_or(""),
+            256,
+        )?;
+        let device_id = validate_moviebox_header_field(
+            "GSLB Device ID",
+            input.gslb_device_id.as_deref().unwrap_or(""),
+            256,
+        )?;
+        let app_id = validate_moviebox_header_field(
+            "App ID",
+            input.app_id.as_deref().unwrap_or(""),
+            128,
+        )?;
+        let region = validate_moviebox_header_field(
+            "Region",
+            input.region.as_deref().unwrap_or(""),
+            64,
+        )?;
+        let ua = validate_moviebox_header_field(
+            "User-Agent",
+            input.user_agent.as_deref().unwrap_or(""),
+            512,
+        )?;
+        let stream_ua = validate_moviebox_header_field(
+            "Stream Playback User-Agent",
+            input.stream_user_agent.as_deref().unwrap_or(""),
+            512,
+        )?;
 
-        if let Some(raw_secret) = secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw_secret) = input
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             // Verify key decodes cleanly before persisting to SecretStore.
             configurable::decode_signing_key(raw_secret, Some(&encoding))
                 .map_err(|e| format!("Invalid MovieBox signing key: {e}"))?;
@@ -353,7 +392,14 @@ impl ProviderRegistry {
         let persisted = MovieBoxPersistedSettings {
             hosts: valid_hosts,
             secret_encoding: encoding,
+            client_build_cert_sha256: cert_sha256,
+            client_build_salt: build_salt,
+            gslb_package_name: package_name,
+            gslb_device_id: device_id,
+            app_id,
+            region,
             user_agent: ua,
+            stream_user_agent: stream_ua,
             stream_referer: referer,
         };
         {
@@ -529,7 +575,42 @@ impl ProviderRegistry {
                 let sanitized = MovieBoxPersistedSettings {
                     hosts: valid_hosts,
                     secret_encoding: encoding,
-                    user_agent: mb.user_agent.trim().to_string(),
+                    client_build_cert_sha256: validate_moviebox_header_field(
+                        "Client-Build Certificate SHA-256",
+                        &mb.client_build_cert_sha256,
+                        256,
+                    )
+                    .unwrap_or_default(),
+                    client_build_salt: validate_moviebox_header_field(
+                        "Client-Build Salt",
+                        &mb.client_build_salt,
+                        256,
+                    )
+                    .unwrap_or_default(),
+                    gslb_package_name: validate_moviebox_header_field(
+                        "GSLB Package Name",
+                        &mb.gslb_package_name,
+                        256,
+                    )
+                    .unwrap_or_default(),
+                    gslb_device_id: validate_moviebox_header_field(
+                        "GSLB Device ID",
+                        &mb.gslb_device_id,
+                        256,
+                    )
+                    .unwrap_or_default(),
+                    app_id: validate_moviebox_header_field("App ID", &mb.app_id, 128)
+                        .unwrap_or_default(),
+                    region: validate_moviebox_header_field("Region", &mb.region, 64)
+                        .unwrap_or_default(),
+                    user_agent: validate_moviebox_header_field("User-Agent", &mb.user_agent, 512)
+                        .unwrap_or_default(),
+                    stream_user_agent: validate_moviebox_header_field(
+                        "Stream Playback User-Agent",
+                        &mb.stream_user_agent,
+                        512,
+                    )
+                    .unwrap_or_default(),
                     stream_referer: referer,
                 };
                 {
@@ -894,46 +975,66 @@ mod registry_tests {
 
         assert!(!reg.get_moviebox_config().configured);
         assert!(reg
-            .save_moviebox_config(
-                vec!["http://127.0.0.1:8080".to_string()],
-                Some("super-secret-value".to_string()),
-                Some("utf8".to_string()),
-                None,
-                None,
-            )
+            .save_moviebox_config(MovieBoxConfigInput {
+                hosts: vec!["http://127.0.0.1:8080".to_string()],
+                secret: Some("super-secret-value".to_string()),
+                secret_encoding: Some("utf8".to_string()),
+                ..Default::default()
+            })
             .is_err());
         assert!(reg
-            .save_moviebox_config(
-                vec!["https://api.example.com".to_string()],
-                Some("not!valid!base64".to_string()),
-                Some("base64".to_string()),
-                None,
-                None,
-            )
+            .save_moviebox_config(MovieBoxConfigInput {
+                hosts: vec!["https://api.example.com".to_string()],
+                secret: Some("not!valid!base64".to_string()),
+                secret_encoding: Some("base64".to_string()),
+                ..Default::default()
+            })
             .is_err());
         assert!(reg
-            .save_moviebox_config(
-                vec!["https://api.example.com".to_string()],
-                Some("super-secret-value".to_string()),
-                Some("hex".to_string()),
-                None,
-                None,
-            )
+            .save_moviebox_config(MovieBoxConfigInput {
+                hosts: vec!["https://api.example.com".to_string()],
+                secret: Some("super-secret-value".to_string()),
+                secret_encoding: Some("hex".to_string()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(reg
+            .save_moviebox_config(MovieBoxConfigInput {
+                hosts: vec!["https://api.example.com".to_string()],
+                secret: Some("super-secret-value".to_string()),
+                secret_encoding: Some("utf8".to_string()),
+                client_build_salt: Some("bad\r\nsalt".to_string()),
+                ..Default::default()
+            })
             .is_err());
 
-        reg.save_moviebox_config(
-            vec!["https://api.example.com".to_string()],
-            Some("super-secret-value".to_string()),
-            Some("utf8".to_string()),
-            Some("CustomAgent/1.0".to_string()),
-            Some("https://ref.example.com".to_string()),
-        )
+        reg.save_moviebox_config(MovieBoxConfigInput {
+            hosts: vec!["https://api.example.com".to_string()],
+            secret: Some("super-secret-value".to_string()),
+            secret_encoding: Some("utf8".to_string()),
+            client_build_cert_sha256: Some("aa".repeat(32)),
+            client_build_salt: Some("salt-value".to_string()),
+            gslb_package_name: Some("com.example.app".to_string()),
+            gslb_device_id: Some("bb".repeat(16)),
+            app_id: Some("example-app-id".to_string()),
+            region: Some("US".to_string()),
+            user_agent: Some("CustomAgent/1.0".to_string()),
+            stream_user_agent: Some("ExoPlayerLib/2.19.1".to_string()),
+            stream_referer: Some("https://ref.example.com".to_string()),
+        })
         .expect("save valid moviebox config");
 
         let status = reg.get_moviebox_config();
         assert!(status.configured);
         assert!(status.has_secret);
         assert_eq!(status.secret_source, "secretStore");
+        assert_eq!(status.client_build_cert_sha256, "aa".repeat(32));
+        assert_eq!(status.client_build_salt, "salt-value");
+        assert_eq!(status.gslb_package_name, "com.example.app");
+        assert_eq!(status.gslb_device_id, "bb".repeat(16));
+        assert_eq!(status.app_id, "example-app-id");
+        assert_eq!(status.region, "US");
+        assert_eq!(status.stream_user_agent, "ExoPlayerLib/2.19.1");
         assert_eq!(
             secrets.get_secret(MOVIEBOX_SECRET_KEY).unwrap().as_deref(),
             Some("super-secret-value")
@@ -958,13 +1059,14 @@ mod registry_tests {
         let reg = ProviderRegistry::load_or_init(&dir, secrets.clone()).expect("init registry");
         reg.set_native_enabled("moviebox", true).expect("enable moviebox");
 
-        reg.save_moviebox_config(
-            vec!["https://a.example.com".to_string()],
-            Some("alpha-key".to_string()),
-            Some("utf8".to_string()),
-            Some("AgentA/1.0".to_string()),
-            Some("https://ref-a.example.com".to_string()),
-        )
+        reg.save_moviebox_config(MovieBoxConfigInput {
+            hosts: vec!["https://a.example.com".to_string()],
+            secret: Some("alpha-key".to_string()),
+            secret_encoding: Some("utf8".to_string()),
+            user_agent: Some("AgentA/1.0".to_string()),
+            stream_referer: Some("https://ref-a.example.com".to_string()),
+            ..Default::default()
+        })
         .expect("save config A");
 
         let live_arc = reg.get("moviebox").expect("moviebox active");
@@ -972,24 +1074,29 @@ mod registry_tests {
 
         // Reject incompatible encoding change while keeping existing secret.
         assert!(reg
-            .save_moviebox_config(
-                vec!["https://a.example.com".to_string()],
-                None,
-                Some("base64".to_string()),
-                None,
-                None,
-            )
+            .save_moviebox_config(MovieBoxConfigInput {
+                hosts: vec!["https://a.example.com".to_string()],
+                secret_encoding: Some("base64".to_string()),
+                ..Default::default()
+            })
             .is_err());
 
-        // Save config B with base64 secret, new host, new UA, new Referer.
+        // Save config B with base64 secret, new host, signing salts, UA, and Referer.
         let b64_beta = STANDARD.encode(b"beta-key");
-        reg.save_moviebox_config(
-            vec!["https://b.example.com".to_string()],
-            Some(b64_beta),
-            Some("base64".to_string()),
-            Some("AgentB/2.0".to_string()),
-            Some("https://ref-b.example.com".to_string()),
-        )
+        reg.save_moviebox_config(MovieBoxConfigInput {
+            hosts: vec!["https://b.example.com".to_string()],
+            secret: Some(b64_beta),
+            secret_encoding: Some("base64".to_string()),
+            client_build_cert_sha256: Some("cc".repeat(32)),
+            client_build_salt: Some("beta-salt".to_string()),
+            gslb_package_name: Some("com.example.beta".to_string()),
+            gslb_device_id: Some("dd".repeat(16)),
+            app_id: Some("beta-app".to_string()),
+            region: Some("IN".to_string()),
+            user_agent: Some("AgentB/2.0".to_string()),
+            stream_user_agent: Some("CustomPlayer/1.0".to_string()),
+            stream_referer: Some("https://ref-b.example.com".to_string()),
+        })
         .expect("save config B");
 
         let live_arc_after = reg.get("moviebox").expect("moviebox still active");
@@ -1002,7 +1109,14 @@ mod registry_tests {
         assert_eq!(snap.hosts, vec!["https://b.example.com".to_string()]);
         assert_eq!(snap.signing_secret.as_deref(), Some(b"beta-key".as_slice()));
         assert_eq!(snap.secret_encoding, "base64");
+        assert_eq!(snap.client_build_cert_sha256, "cc".repeat(32));
+        assert_eq!(snap.client_build_salt, "beta-salt");
+        assert_eq!(snap.gslb_package_name, "com.example.beta");
+        assert_eq!(snap.gslb_device_id, "dd".repeat(16));
+        assert_eq!(snap.app_id, "beta-app");
+        assert_eq!(snap.region, "IN");
         assert_eq!(snap.user_agent, "AgentB/2.0");
+        assert_eq!(snap.stream_user_agent, "CustomPlayer/1.0");
         assert_eq!(snap.stream_referer, "https://ref-b.example.com");
 
         // Clearing config updates the existing Arc immediately so search fails.
@@ -1116,16 +1230,23 @@ mod registry_tests {
         }"#;
         reg.save_config_json(sample).expect("save sample config");
         reg.set_native_enabled("fourkhdhub", false).expect("disable 4khdhub");
-        reg.save_moviebox_config(
-            vec!["https://api.example.org".to_string()],
-            Some("test-signing-key".to_string()),
-            Some("utf8".to_string()),
-            Some("CustomAgent/1.0".to_string()),
-            Some("https://ref.example.org/".to_string()),
-        )
+        reg.save_moviebox_config(MovieBoxConfigInput {
+            hosts: vec!["https://api.example.org".to_string()],
+            secret: Some("test-signing-key".to_string()),
+            secret_encoding: Some("utf8".to_string()),
+            client_build_cert_sha256: Some("12".repeat(32)),
+            client_build_salt: Some("backup-salt".to_string()),
+            gslb_package_name: Some("com.example.backup".to_string()),
+            gslb_device_id: Some("34".repeat(16)),
+            app_id: Some("backup-app".to_string()),
+            region: Some("GB".to_string()),
+            user_agent: Some("CustomAgent/1.0".to_string()),
+            stream_user_agent: Some("BackupPlayer/1.0".to_string()),
+            stream_referer: Some("https://ref.example.org/".to_string()),
+        })
         .expect("save moviebox config");
 
-        let exported = reg.export_backup_state();
+        let mut exported = reg.export_backup_state();
         let exported_json = serde_json::to_string(&exported).expect("serialize backup");
         assert!(!exported_json.contains("test-signing-key"), "signing secret must never appear in backup");
         assert_eq!(exported.native_enabled.get("fourkhdhub"), Some(&false));
@@ -1134,6 +1255,10 @@ mod registry_tests {
             exported.moviebox_non_secret.as_ref().map(|m| m.user_agent.as_str()),
             Some("CustomAgent/1.0")
         );
+        // Inject invalid control character in backup field to verify sanitization.
+        if let Some(ref mut mb) = exported.moviebox_non_secret {
+            mb.region = "GB\r\nX-Evil: 1".to_string();
+        }
 
         // Restore into a fresh registry that keeps its own secret store entry intact.
         let dir2 = std::env::temp_dir().join(format!("ws_backup_restore_{}", uuid::Uuid::new_v4()));
@@ -1152,6 +1277,13 @@ mod registry_tests {
         let mb_cfg = reg2.get_moviebox_config();
         assert_eq!(mb_cfg.hosts, vec!["https://api.example.org".to_string()]);
         assert_eq!(mb_cfg.user_agent, "CustomAgent/1.0");
+        assert_eq!(mb_cfg.stream_user_agent, "BackupPlayer/1.0");
+        assert_eq!(mb_cfg.client_build_cert_sha256, "12".repeat(32));
+        assert_eq!(mb_cfg.client_build_salt, "backup-salt");
+        assert_eq!(mb_cfg.gslb_package_name, "com.example.backup");
+        assert_eq!(mb_cfg.gslb_device_id, "34".repeat(16));
+        assert_eq!(mb_cfg.app_id, "backup-app");
+        assert_eq!(mb_cfg.region, "");
         assert_eq!(
             secrets2.get_secret(MOVIEBOX_SECRET_KEY).unwrap().as_deref(),
             Some("cafebabe"),

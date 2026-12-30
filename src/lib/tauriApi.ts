@@ -53,11 +53,33 @@ export interface MovieBoxConfigStatus {
   secretSource: string;
   hosts: string[];
   secretEncoding: string;
+  clientBuildCertSha256: string;
+  clientBuildSalt: string;
+  gslbPackageName: string;
+  gslbDeviceId: string;
+  appId: string;
+  region: string;
   userAgent: string;
+  streamUserAgent: string;
   streamReferer: string;
   envVars: string[];
   requiresRestartForEnv: boolean;
   configError?: string | null;
+}
+
+export interface SaveMovieBoxConfigInput {
+  hosts: string[];
+  secret?: string | null;
+  secretEncoding?: string | null;
+  clientBuildCertSha256?: string | null;
+  clientBuildSalt?: string | null;
+  gslbPackageName?: string | null;
+  gslbDeviceId?: string | null;
+  appId?: string | null;
+  region?: string | null;
+  userAgent?: string | null;
+  streamUserAgent?: string | null;
+  streamReferer?: string | null;
 }
 
 export type ProviderFeedKind = "home" | "movies" | "series";
@@ -163,19 +185,24 @@ export function getMovieBoxConfig(): Promise<MovieBoxConfigStatus> {
   return invoke<MovieBoxConfigStatus>("get_moviebox_config");
 }
 
-export function saveMovieBoxConfig(params: {
-  hosts: string[];
-  secret?: string | null;
-  secretEncoding?: string | null;
-  userAgent?: string | null;
-  streamReferer?: string | null;
-}): Promise<NativeProviderStatus[]> {
+export function saveMovieBoxConfig(
+  params: SaveMovieBoxConfigInput
+): Promise<NativeProviderStatus[]> {
   return invoke<NativeProviderStatus[]>("save_moviebox_config", {
-    hosts: params.hosts,
-    secret: params.secret ?? null,
-    secretEncoding: params.secretEncoding ?? null,
-    userAgent: params.userAgent ?? null,
-    streamReferer: params.streamReferer ?? null,
+    config: {
+      hosts: params.hosts,
+      secret: params.secret ?? null,
+      secretEncoding: params.secretEncoding ?? null,
+      clientBuildCertSha256: params.clientBuildCertSha256 ?? null,
+      clientBuildSalt: params.clientBuildSalt ?? null,
+      gslbPackageName: params.gslbPackageName ?? null,
+      gslbDeviceId: params.gslbDeviceId ?? null,
+      appId: params.appId ?? null,
+      region: params.region ?? null,
+      userAgent: params.userAgent ?? null,
+      streamUserAgent: params.streamUserAgent ?? null,
+      streamReferer: params.streamReferer ?? null,
+    },
   });
 }
 

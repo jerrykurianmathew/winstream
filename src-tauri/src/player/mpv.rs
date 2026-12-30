@@ -362,6 +362,70 @@ pub(crate) fn prioritize_subtitles_for_pref<'a>(
     preferred.into_iter().take(15).collect()
 }
 
+fn stream_url_path_lower(stream_url: &str) -> String {
+    let no_query = stream_url.split('?').next().unwrap_or(stream_url);
+    no_query.split('#').next().unwrap_or(no_query).to_ascii_lowercase()
+}
+
+pub(crate) fn append_mpv_header_args(
+    args: &mut Vec<String>,
+    clean_headers: &[(String, String)],
+    stream_url: &str,
+) {
+    let path_lower = stream_url_path_lower(stream_url);
+    let is_direct_media = path_lower.ends_with(".mp4")
+        || path_lower.ends_with(".mkv")
+        || path_lower.ends_with(".mpd")
+        || path_lower.ends_with(".m4v");
+    if is_direct_media {
+        args.push("--ytdl=no".to_string());
+    }
+    let is_mpd = path_lower.contains(".mpd");
+    for (k, v) in clean_headers {
+        match k.as_str() {
+            "User-Agent" => args.push(format!("--user-agent={v}")),
+            "Referer" => args.push(format!("--referrer={v}")),
+            _ => {
+                args.push(format!("--http-header-fields-append={k}: {v}"));
+                if is_mpd && k == "Cookie" {
+                    let hdr = format!("Cookie: {v}");
+                    args.push(format!("--demuxer-lavf-o-append=headers=%{}%{hdr}", hdr.len()));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn append_mpv_conf_headers(
+    conf_body: &mut String,
+    clean_headers: &[(String, String)],
+    stream_url: &str,
+) {
+    let path_lower = stream_url_path_lower(stream_url);
+    let is_direct_media = path_lower.ends_with(".mp4")
+        || path_lower.ends_with(".mkv")
+        || path_lower.ends_with(".mpd")
+        || path_lower.ends_with(".m4v");
+    if is_direct_media {
+        conf_body.push_str("ytdl=no\n");
+    }
+    let is_mpd = path_lower.contains(".mpd");
+    for (k, v) in clean_headers {
+        match k.as_str() {
+            "User-Agent" => conf_body.push_str(&format_mpv_conf_line("user-agent", v)),
+            "Referer" => conf_body.push_str(&format_mpv_conf_line("referrer", v)),
+            _ => {
+                let field = format!("{k}: {v}");
+                conf_body.push_str(&format_mpv_conf_line("http-header-fields-append", &field));
+                if is_mpd && k == "Cookie" {
+                    let lavf_hdr = format!("headers=%{}%{field}", field.len());
+                    conf_body.push_str(&format_mpv_conf_line("demuxer-lavf-o-append", &lavf_hdr));
+                }
+            }
+        }
+    }
+}
+
 pub fn build_mpv_args(
     request: &PlayRequest,
     pipe_name: &str,
@@ -396,13 +460,9 @@ pub fn build_mpv_args(
     if let Some(headers) = &request.headers {
         let clean_headers = sanitize_headers(headers)
             .map_err(|reason| AppError::InvalidStreamUrl { reason })?;
-        for (k, v) in clean_headers {
-            match k.as_str() {
-                "User-Agent" => args.push(format!("--user-agent={v}")),
-                "Referer" => args.push(format!("--referrer={v}")),
-                _ => args.push(format!("--http-header-fields-append={k}: {v}")),
-            }
-        }
+        append_mpv_header_args(&mut args, &clean_headers, &valid_url);
+    } else {
+        append_mpv_header_args(&mut args, &[], &valid_url);
     }
 
     if let Some(subtitles) = &request.subtitles {
@@ -460,16 +520,9 @@ pub fn prepare_mpv_spawn_args(
     if let Some(headers) = &request.headers {
         let clean_headers = sanitize_headers(headers)
             .map_err(|reason| AppError::InvalidStreamUrl { reason })?;
-        for (k, v) in clean_headers {
-            match k.as_str() {
-                "User-Agent" => conf_body.push_str(&format_mpv_conf_line("user-agent", &v)),
-                "Referer" => conf_body.push_str(&format_mpv_conf_line("referrer", &v)),
-                _ => {
-                    let field = format!("{k}: {v}");
-                    conf_body.push_str(&format_mpv_conf_line("http-header-fields-append", &field));
-                }
-            }
-        }
+        append_mpv_conf_headers(&mut conf_body, &clean_headers, &valid_url);
+    } else {
+        append_mpv_conf_headers(&mut conf_body, &[], &valid_url);
     }
 
     if let Some(subtitles) = &request.subtitles {
@@ -911,5 +964,41 @@ mod tests {
             build_language_preference_args(&dub_settings, MediaCategory::Anime),
             vec!["--alang=hi,hin,hindi".to_string(), "--sid=no".to_string()]
         );
+    }
+
+    #[test]
+    fn forwards_dash_cookie_to_lavf_demuxer_and_disables_ytdl_for_direct_media() {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Cookie".to_string(),
+            "CloudFront-Policy=abc; Signature=x,y=z".to_string(),
+        );
+        let req = PlayRequest {
+            plugin_id: "demo".to_string(),
+            plugin_name: "Demo".to_string(),
+            item_id: "dash-1".to_string(),
+            title: "DASH Movie".to_string(),
+            episode_key: None,
+            episode_title: None,
+            season_number: None,
+            episode_number: None,
+            category: MediaCategory::Movies,
+            stream_url: "https://cdn.example.com/media/1/index.mpd".to_string(),
+            stream_type: StreamType::Mp4,
+            quality: QualityBadge::Fhd1080p,
+            poster_url: None,
+            headers: Some(headers),
+            subtitles: None,
+            resume_secs: None,
+            external_ids: None,
+        };
+        let args = build_mpv_args(&req, r"\\.\pipe\winstream-mpv-dash", &AppSettings::default())
+            .expect("valid dash args");
+        assert!(args.contains(&"--ytdl=no".to_string()));
+        let expected_hdr = "Cookie: CloudFront-Policy=abc; Signature=x,y=z";
+        assert!(args.contains(&format!(
+            "--demuxer-lavf-o-append=headers=%{}%{expected_hdr}",
+            expected_hdr.len()
+        )));
     }
 }

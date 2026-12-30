@@ -1,6 +1,4 @@
-use crate::providers::configurable::{
-    build_canonical_v2_payload, compute_signature_with_key_bytes,
-};
+use crate::providers::configurable::compute_signature_with_key_bytes;
 use crate::providers::native::{
     extract_4digit_year, format_size_label, is_public_https_or_http_url,
 };
@@ -12,6 +10,7 @@ use base64::Engine;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -96,15 +95,59 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     hex::encode(Md5::digest(bytes))
 }
 
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 pub fn generate_x_client_token(timestamp_ms: u64) -> String {
     let ts_str = timestamp_ms.to_string();
     let reversed: String = ts_str.chars().rev().collect();
     format!("{ts_str},{}", md5_hex(reversed.as_bytes()))
 }
 
-/// Builds the canonical v2 signing string by delegating directly to
-/// `configurable::build_canonical_v2_payload` so both `json_rest` and native
-/// `moviebox` providers share one exact signing implementation.
+pub fn generate_x_client_build_with_salt(
+    timestamp_ms: u64,
+    cert_sha256: &str,
+    build_tag_salt: &str,
+) -> String {
+    let stamp = format!("{timestamp_ms}000{:03}", timestamp_ms % 1000);
+    let preimage = format!("{cert_sha256}{build_tag_salt}{stamp}");
+    format!("{stamp}.{}", md5_hex(preimage.as_bytes()))
+}
+
+#[cfg(test)]
+pub fn generate_x_client_build(timestamp_ms: u64) -> String {
+    generate_x_client_build_with_salt(timestamp_ms, "", "")
+}
+
+pub fn generate_gslb_sign(package_name: &str, device_id: &str) -> String {
+    let inner = sha256_hex(device_id.as_bytes());
+    sha256_hex(format!("{package_name}{inner}").as_bytes())
+}
+
+/// Appends `host=<host[:port]>` to the URL query string if not already present,
+/// matching the gateway interceptor used by MovieBox-compatible API hosts.
+pub fn append_host_query_param(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return url.to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return url.to_string();
+    };
+    if parsed.query_pairs().any(|(k, _)| k == "host") {
+        return url.to_string();
+    }
+    let netloc = if let Some(port) = parsed.port() {
+        format!("{host}:{port}")
+    } else {
+        host.to_string()
+    };
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}host={netloc}")
+}
+
+/// Builds the canonical v2 signing string with percent-decoded, key-sorted query
+/// parameters matching the MovieBox gateway (`parse_qsl(..., keep_blank_values=True)`).
 pub fn build_canonical_string(
     method: &str,
     accept: Option<&str>,
@@ -113,26 +156,54 @@ pub fn build_canonical_string(
     body: Option<&str>,
     timestamp_ms: u64,
 ) -> String {
-    let (path, query) = match Url::parse(url) {
+    let (path, mut pairs): (String, Vec<(String, String)>) = match Url::parse(url) {
         Ok(parsed) => (
             parsed.path().to_string(),
-            parsed.query().unwrap_or("").to_string(),
+            parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
         ),
         Err(_) => match url.split_once('?') {
-            Some((p, q)) => (p.to_string(), q.to_string()),
-            None => (url.to_string(), String::new()),
+            Some((p, q)) => (
+                p.to_string(),
+                url::form_urlencoded::parse(q.as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect(),
+            ),
+            None => (url.to_string(), Vec::new()),
         },
     };
-    build_canonical_v2_payload(
-        method,
-        accept.unwrap_or(""),
-        content_type.unwrap_or(""),
-        body.unwrap_or(""),
-        &timestamp_ms.to_string(),
-        SIGNATURE_BODY_MAX_BYTES,
-        &path,
-        &query,
-    )
+    let resource = if pairs.is_empty() {
+        path
+    } else {
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let query_string = pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{path}?{query_string}")
+    };
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let (body_len_str, body_md5_str) = if body_bytes.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let len_s = body_bytes.len().to_string();
+        let slice_len = body_bytes.len().min(SIGNATURE_BODY_MAX_BYTES);
+        let md5_s = md5_hex(&body_bytes[..slice_len]);
+        (len_s, md5_s)
+    };
+    [
+        method.to_ascii_uppercase(),
+        accept.unwrap_or("").to_string(),
+        content_type.unwrap_or("").to_string(),
+        body_len_str,
+        timestamp_ms.to_string(),
+        body_md5_str,
+        resource,
+    ]
+    .join("\n")
 }
 
 pub fn sign_canonical_v2(
@@ -218,16 +289,16 @@ pub fn is_deprecation_notice_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("1c7de0bd3393702d9191801f15f88f8d")
         || lower.contains("9a0461bc39da389663bf3dbb17091d3f")
+        || lower.contains("80da52722ee7de7a4303290af6783424")
         || lower.contains("b164fbfb4347792950bdfbfb563d39d9")
         || lower.contains("/notice.mp4")
         || (lower.contains("macdn.aoneroom.com") && lower.contains("/other/"))
 }
 
 pub fn placeholder_stream_count(payload: &Value) -> usize {
-    payload
-        .get("data")
-        .unwrap_or(payload)
-        .get("streams")
+    let data = payload.get("data").unwrap_or(payload);
+    data.get("streams")
+        .or_else(|| data.get("streamList"))
         .and_then(Value::as_array)
         .map_or(0, |arr| {
             arr.iter()
@@ -237,81 +308,299 @@ pub fn placeholder_stream_count(payload: &Value) -> usize {
         })
 }
 
-pub fn parse_search_json(payload: &Value) -> Vec<ProviderMediaItem> {
-    let subjects = payload
-        .get("data")
-        .and_then(|d| d.get("results"))
-        .or_else(|| payload.get("results"))
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|first| first.get("subjects"))
-        .and_then(Value::as_array)
-        .or_else(|| {
-            payload
-                .get("data")
-                .and_then(|d| d.get("list"))
-                .or_else(|| payload.get("list"))
-                .and_then(Value::as_array)
-        });
+fn normalize_image_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(normalized)
+    } else {
+        None
+    }
+}
 
-    let Some(slice) = subjects else {
-        return Vec::new();
+fn value_image_url(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return normalize_image_url(s);
+    }
+    if let Some(u) = val.get("url").and_then(Value::as_str) {
+        return normalize_image_url(u);
+    }
+    None
+}
+
+pub fn extract_poster_url(s: &Value) -> String {
+    for key in [
+        "poster",
+        "cover",
+        "coverUrl",
+        "posterUrl",
+        "thumb",
+        "thumbnail",
+        "image",
+        "img",
+        "horizontalPoster",
+        "horizontalCover",
+    ] {
+        if let Some(val) = s.get(key) {
+            if let Some(url) = value_image_url(val) {
+                return url;
+            }
+        }
+    }
+    if let Some(banner) = s.get("banner") {
+        if let Some(img) = banner.get("image") {
+            if let Some(url) = value_image_url(img) {
+                return url;
+            }
+        }
+        if let Some(url) = value_image_url(banner) {
+            return url;
+        }
+    }
+    String::new()
+}
+
+fn extract_title_str(s: &Value) -> Option<String> {
+    for key in [
+        "title",
+        "name",
+        "subjectName",
+        "subject_name",
+        "showTitle",
+        "titleName",
+        "title_en",
+    ] {
+        if let Some(t) = s.get(key).and_then(Value::as_str).map(str::trim) {
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_subject_item(s: &Value) -> Option<ProviderMediaItem> {
+    let inner = s
+        .get("subject")
+        .filter(|v| v.is_object())
+        .or_else(|| s.get("info").filter(|v| v.is_object()))
+        .unwrap_or(s);
+    let is_post = |obj: &Value| {
+        obj.get("isPost")
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n == 1)))
+            == Some(true)
+            || obj
+                .get("actionType")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("post"))
+    };
+    if is_post(inner) || is_post(s) {
+        return None;
+    }
+    let id = inner
+        .get("subjectId")
+        .or_else(|| inner.get("id"))
+        .and_then(value_id_str)?;
+    let title = extract_title_str(inner)
+        .or_else(|| extract_title_str(s))
+        .unwrap_or_else(|| "Unknown".to_string());
+    let has_series_counts = inner
+        .get("episodeCount")
+        .or_else(|| inner.get("seasonCount"))
+        .and_then(num_i64)
+        .is_some_and(|n| n > 0);
+    let stype = inner
+        .get("subjectType")
+        .or_else(|| inner.get("stype"))
+        .or_else(|| inner.get("type"))
+        .or_else(|| inner.get("subject_type"))
+        .and_then(num_i64)
+        .unwrap_or(if has_series_counts { 2 } else { 1 });
+    if stype == 10 {
+        return None;
+    }
+    let year = inner
+        .get("releaseDate")
+        .or_else(|| inner.get("releaseTime"))
+        .or_else(|| inner.get("year"))
+        .or_else(|| inner.get("releaseInfo"))
+        .and_then(Value::as_str)
+        .and_then(extract_4digit_year)
+        .or_else(|| inner.get("year").and_then(num_i64).map(|y| y as i32));
+    let poster = {
+        let primary = extract_poster_url(inner);
+        if primary.is_empty() {
+            extract_poster_url(s)
+        } else {
+            primary
+        }
+    };
+    let genres = match inner.get("genre").or_else(|| inner.get("genres")) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        Some(Value::String(raw)) => raw
+            .split([',', '/'])
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        _ => Vec::new(),
     };
 
-    slice
-        .iter()
-        .filter_map(|s| {
-            let id = s.get("subjectId").or_else(|| s.get("id")).and_then(value_id_str)?;
-            let title = s
-                .get("title")
-                .or_else(|| s.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown")
-                .to_string();
-            let stype = s
-                .get("subjectType")
-                .or_else(|| s.get("stype"))
-                .and_then(num_i64)
-                .unwrap_or(1);
-            let year = s
-                .get("releaseDate")
-                .or_else(|| s.get("year"))
-                .or_else(|| s.get("releaseInfo"))
-                .and_then(Value::as_str)
-                .and_then(extract_4digit_year)
-                .or_else(|| s.get("year").and_then(num_i64).map(|y| y as i32));
-            let poster = s
-                .get("cover")
-                .and_then(|c| c.get("url"))
-                .or_else(|| s.get("coverUrl"))
-                .or_else(|| s.get("poster"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let genres = s
-                .get("genre")
-                .or_else(|| s.get("genres"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+    Some(ProviderMediaItem {
+        id,
+        title,
+        poster,
+        media_type: if stype == 2 { "tv" } else { "movie" }.to_string(),
+        year,
+        genres,
+        section: None,
+        language: None,
+    })
+}
 
-            Some(ProviderMediaItem {
-                id,
-                title,
-                poster,
-                media_type: if stype == 2 { "tv" } else { "movie" }.to_string(),
-                year,
-                genres,
-                section: None,
-                language: None,
-            })
-        })
-        .collect()
+fn collect_subject_items_with_section(
+    val: &Value,
+    depth: usize,
+    current_section: Option<&str>,
+    attach_section: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<ProviderMediaItem>,
+) {
+    const CONTAINER_KEYS: &[&str] = &[
+        "data",
+        "results",
+        "operatingList",
+        "subjects",
+        "items",
+        "list",
+        "movieList",
+        "customData",
+        "banner",
+        "banners",
+    ];
+    if depth > 6 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for elem in arr {
+                collect_subject_items_with_section(
+                    elem,
+                    depth + 1,
+                    current_section,
+                    attach_section,
+                    seen,
+                    out,
+                );
+            }
+        }
+        Value::Object(map) => {
+            let mut descended = false;
+            if let Some(sub) = map.get("subject").filter(|v| v.is_object()) {
+                if let Some(mut item) = parse_subject_item(sub) {
+                    if attach_section {
+                        item.section = current_section.map(ToString::to_string);
+                    }
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                    descended = true;
+                }
+            }
+            if let Some(info) = map.get("info").filter(|v| v.is_object()) {
+                if let Some(mut item) = parse_subject_item(info) {
+                    if attach_section {
+                        item.section = current_section.map(ToString::to_string);
+                    }
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                    descended = true;
+                }
+            }
+            let has_section_container = CONTAINER_KEYS.iter().any(|k| {
+                !matches!(*k, "data" | "results")
+                    && map
+                        .get(*k)
+                        .is_some_and(|child| child.is_array() || child.is_object())
+            });
+            let row_title = if has_section_container {
+                map.get("title")
+                    .or_else(|| map.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| {
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("section")
+                            && !t.eq_ignore_ascii_case("content")
+                    })
+            } else {
+                None
+            };
+            let next_section = row_title.or(current_section);
+            for key in CONTAINER_KEYS {
+                if let Some(child) = map.get(*key) {
+                    if child.is_array() || child.is_object() {
+                        descended = true;
+                        collect_subject_items_with_section(
+                            child,
+                            depth + 1,
+                            next_section,
+                            attach_section,
+                            seen,
+                            out,
+                        );
+                    }
+                }
+            }
+            if !descended {
+                let has_id = map
+                    .get("subjectId")
+                    .or_else(|| map.get("id"))
+                    .and_then(value_id_str)
+                    .is_some();
+                if has_id && extract_title_str(val).is_some() {
+                    if let Some(mut item) = parse_subject_item(val) {
+                        if attach_section {
+                            item.section = current_section.map(ToString::to_string);
+                        }
+                        if seen.insert(item.id.clone()) {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn parse_search_json(payload: &Value) -> Vec<ProviderMediaItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    collect_subject_items_with_section(payload, 0, None, false, &mut seen, &mut items);
+    items
+}
+
+pub fn parse_home_feed_json(payload: &Value) -> Vec<ProviderMediaItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    collect_subject_items_with_section(payload, 0, None, true, &mut seen, &mut items);
+    items
 }
 
 pub fn parse_details_json(payload: &Value) -> Result<ProviderMediaDetails, String> {
@@ -336,13 +625,7 @@ pub fn parse_details_json(payload: &Value) -> Result<ProviderMediaDetails, Strin
         .or_else(|| subject.get("stype"))
         .and_then(num_i64)
         .unwrap_or(1);
-    let poster = subject
-        .get("cover")
-        .and_then(|c| c.get("url"))
-        .or_else(|| subject.get("coverUrl"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let poster = extract_poster_url(subject);
     let description = subject
         .get("description")
         .or_else(|| subject.get("intro"))
@@ -351,21 +634,23 @@ pub fn parse_details_json(payload: &Value) -> Result<ProviderMediaDetails, Strin
         .to_string();
 
     let mut episodes = Vec::new();
-    if let Some(seasons_arr) = subject
+    let seasons_arr = subject
         .get("seasons")
-        .and_then(|s| s.get("seasons").or(Some(s)))
-        .and_then(Value::as_array)
-    {
+        .and_then(|s| s.get("seasons").or_else(|| s.get("seasonList")).or(Some(s)))
+        .or_else(|| subject.get("seasonList"))
+        .and_then(Value::as_array);
+    if let Some(seasons_arr) = seasons_arr {
         for s in seasons_arr.iter().take(100) {
             let Some(se_num) = s
                 .get("se")
+                .or_else(|| s.get("seasonNumber"))
                 .and_then(num_i64)
                 .and_then(|n| u32::try_from(n).ok())
             else {
                 continue;
             };
+            let mut seen = HashSet::new();
             if let Some(eps) = s.get("episodeNumbers").and_then(Value::as_array) {
-                let mut seen = HashSet::new();
                 for ep in eps.iter().take(10_000) {
                     if let Some(ep_num) = num_i64(ep).and_then(|n| u32::try_from(n).ok()) {
                         if seen.insert(ep_num) {
@@ -391,6 +676,51 @@ pub fn parse_details_json(payload: &Value) -> Result<ProviderMediaDetails, Strin
                         episode: ep_num,
                         title: format!("Episode {ep_num}"),
                     });
+                }
+            } else if let Some(all_ep) = s.get("allEp").and_then(Value::as_str) {
+                for part in all_ep.split(',').take(10_000) {
+                    if let Ok(ep_num) = part.trim().parse::<u32>() {
+                        if ep_num > 0 && seen.insert(ep_num) {
+                            episodes.push(ProviderEpisode {
+                                id: format!("{se_num}:{ep_num}"),
+                                season: se_num,
+                                episode: ep_num,
+                                title: format!("Episode {ep_num}"),
+                            });
+                        }
+                    }
+                }
+            } else if let Some(ep_arr) = s
+                .get("epList")
+                .or_else(|| s.get("episodeList"))
+                .or_else(|| s.get("episodes"))
+                .and_then(Value::as_array)
+            {
+                for item in ep_arr.iter().take(10_000) {
+                    let ep_num = item
+                        .get("ep")
+                        .or_else(|| item.get("episodeNumber"))
+                        .or_else(|| item.get("episode"))
+                        .and_then(num_i64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or_else(|| num_i64(item).and_then(|n| u32::try_from(n).ok()));
+                    if let Some(ep_num) = ep_num {
+                        if ep_num > 0 && seen.insert(ep_num) {
+                            let ep_title = item
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| format!("Episode {ep_num}"));
+                            episodes.push(ProviderEpisode {
+                                id: format!("{se_num}:{ep_num}"),
+                                season: se_num,
+                                episode: ep_num,
+                                title: ep_title,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -438,9 +768,15 @@ pub fn parse_details_json(payload: &Value) -> Result<ProviderMediaDetails, Strin
 }
 
 pub fn parse_captions_json(payload: &Value) -> Vec<ProviderSubtitleTrack> {
-    let Some(caps) = payload
+    let data = payload.get("data").unwrap_or(payload);
+    let Some(caps) = data
         .get("extCaptions")
-        .or_else(|| payload.get("data").and_then(|d| d.get("extCaptions")))
+        .or_else(|| data.get("subTitleList"))
+        .or_else(|| data.get("subtitles"))
+        .or_else(|| data.get("list"))
+        .or_else(|| payload.get("extCaptions"))
+        .or_else(|| payload.get("subTitleList"))
+        .or_else(|| payload.get("subtitles"))
         .and_then(Value::as_array)
     else {
         return Vec::new();
@@ -467,6 +803,7 @@ pub fn parse_captions_json(payload: &Value) -> Vec<ProviderSubtitleTrack> {
                 .get("lanName")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| cap.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
                 .or_else(|| cap.get("lan").and_then(Value::as_str))
                 .unwrap_or("Subtitle");
             if lang.eq_ignore_ascii_case("in") && (size == 0 || size <= 100) {
@@ -567,42 +904,192 @@ pub fn resolve_dash_manifest_from_cookie(sign_cookie: &str, allow_private: bool)
     None
 }
 
+pub fn parse_duration_secs(obj: &Value) -> u64 {
+    for key in ["duration", "durationSecs", "playDuration", "totalTime"] {
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        let parsed = val
+            .as_u64()
+            .or_else(|| val.as_i64().and_then(|n| u64::try_from(n).ok()))
+            .or_else(|| {
+                val.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+            .or_else(|| {
+                val.as_str().and_then(|s| {
+                    let t = s.trim();
+                    t.parse::<u64>().ok().or_else(|| {
+                        t.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+                })
+            });
+        if let Some(secs) = parsed.filter(|&n| n > 0) {
+            return if secs > 86_400 { secs / 1000 } else { secs };
+        }
+    }
+    0
+}
+
+pub fn format_duration_label(secs: u64) -> Option<String> {
+    if secs == 0 {
+        return None;
+    }
+    if secs < 60 {
+        return Some(format!("{secs}s"));
+    }
+    if secs < 3600 {
+        return Some(format!("{}m", secs / 60));
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    if m == 0 {
+        Some(format!("{h}h"))
+    } else {
+        Some(format!("{h}h {m}m"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedStreamEntry {
     pub source: ProviderStreamSource,
     pub resource_id: Option<String>,
     pub resolution: u32,
     pub size_bytes: u64,
+    pub duration_secs: u64,
 }
 
-pub fn parse_play_info_json(
+fn clean_sign_cookie_header(sign_cookie: &str) -> Option<String> {
+    let clean = sign_cookie
+        .trim_end_matches(';')
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!clean.is_empty()).then_some(clean)
+}
+
+pub fn url_has_sign_param(url: &str) -> bool {
+    const SIGN_KEYS: &[&str] = &[
+        "sign",
+        "signature",
+        "token",
+        "auth_key",
+        "policy",
+        "key-pair-id",
+        "x-amz-signature",
+        "hdnts",
+    ];
+    if let Ok(parsed) = Url::parse(url) {
+        return parsed.query_pairs().any(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            SIGN_KEYS.contains(&lower.as_str())
+        });
+    }
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        SIGN_KEYS.contains(&key.as_str())
+    })
+}
+
+pub fn format_stream_cookie(raw_cookie: &str, stream_url: &str) -> Option<String> {
+    if url_has_sign_param(stream_url) {
+        return None;
+    }
+    let clean = clean_sign_cookie_header(raw_cookie)?;
+    if clean.contains('=') {
+        Some(clean)
+    } else {
+        Some(format!("signCookie={clean}"))
+    }
+}
+
+pub fn resolve_stream_referer(referer: &str, stream_url: &str) -> Option<String> {
+    let trimmed = referer.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_lower = Url::parse(stream_url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            stream_url
+                .split('?')
+                .next()
+                .unwrap_or(stream_url)
+                .to_ascii_lowercase()
+        });
+    if path_lower.ends_with(".mpd") || path_lower.ends_with(".m3u8") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_play_info_with_notices(
     payload: &Value,
     referer: &str,
     user_agent: Option<&str>,
+    fallback_cookie: Option<&str>,
     allow_private: bool,
-) -> Vec<ParsedStreamEntry> {
+) -> (Vec<ParsedStreamEntry>, Vec<(String, String)>) {
     let data = payload.get("data").unwrap_or(payload);
-    let Some(streams) = data.get("streams").and_then(Value::as_array) else {
-        return Vec::new();
+    let root_cookie = data
+        .get("signCookie")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            payload
+                .get("signCookie")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| fallback_cookie.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
+    let inline_subs = parse_captions_json(payload);
+    let Some(streams) = data
+        .get("streams")
+        .or_else(|| data.get("streamList"))
+        .and_then(Value::as_array)
+    else {
+        return (Vec::new(), Vec::new());
     };
     let mut out = Vec::new();
+    let mut recoverable_notices = Vec::new();
     for stream in streams {
-        let sign_cookie = stream
+        let resource_id = stream
+            .get("id")
+            .or_else(|| stream.get("resourceId"))
+            .and_then(value_id_str);
+        let item_cookie = stream
             .get("signCookie")
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(root_cookie);
         let raw_url = stream.get("url").and_then(Value::as_str).unwrap_or("");
-        let playable_url = resolve_dash_manifest_from_cookie(sign_cookie, allow_private).or_else(
-            || {
-                if !is_deprecation_notice_url(raw_url)
-                    && is_public_https_or_http_url(raw_url, false, allow_private)
-                {
-                    Some(raw_url.to_string())
-                } else {
-                    None
-                }
-            },
-        );
+        let playable_url = if !raw_url.is_empty()
+            && !is_deprecation_notice_url(raw_url)
+            && is_public_https_or_http_url(raw_url, false, allow_private)
+        {
+            Some(raw_url.to_string())
+        } else if let Some(mpd) = resolve_dash_manifest_from_cookie(item_cookie, allow_private) {
+            Some(mpd)
+        } else if is_deprecation_notice_url(raw_url) {
+            if let Some(ref rid) = resource_id {
+                recoverable_notices.push((rid.clone(), raw_url.to_string()));
+            }
+            None
+        } else {
+            None
+        };
         let Some(url) = playable_url else {
             continue;
         };
@@ -623,6 +1110,7 @@ pub fn parse_play_info_json(
             .get("size")
             .and_then(|s| s.as_u64().or_else(|| s.as_str().and_then(|t| t.parse().ok())))
             .unwrap_or(0);
+        let duration_secs = parse_duration_secs(stream);
 
         let mut parts = Vec::new();
         if resolution > 0 {
@@ -633,6 +1121,9 @@ pub fn parse_play_info_json(
         }
         if size_bytes > 0 {
             parts.push(format_size_label(size_bytes));
+        }
+        if let Some(dur_label) = format_duration_label(duration_secs) {
+            parts.push(dur_label);
         }
         if url.to_ascii_lowercase().ends_with(".mpd") {
             parts.push("DASH".to_string());
@@ -649,43 +1140,60 @@ pub fn parse_play_info_json(
         };
 
         let mut headers = HashMap::new();
-        if !sign_cookie.trim().is_empty() {
-            let clean_cookie = sign_cookie
-                .trim_end_matches(';')
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            if !clean_cookie.is_empty() {
-                headers.insert("Cookie".to_string(), clean_cookie);
-            }
+        if let Some(clean_cookie) = format_stream_cookie(item_cookie, &url) {
+            headers.insert("Cookie".to_string(), clean_cookie);
         }
 
         out.push(ParsedStreamEntry {
             source: ProviderStreamSource {
+                referer: resolve_stream_referer(referer, &url),
                 url,
                 quality,
-                referer: (!referer.trim().is_empty()).then(|| referer.to_string()),
                 user_agent: user_agent.filter(|s| !s.trim().is_empty()).map(ToString::to_string),
                 headers,
-                subtitles: Vec::new(),
+                subtitles: inline_subs.clone(),
             },
-            resource_id: stream.get("id").and_then(value_id_str),
+            resource_id,
             resolution,
             size_bytes,
+            duration_secs,
         });
     }
-    out
+    (out, recoverable_notices)
 }
 
-pub fn parse_resource_items_json(
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_play_info_json(
+    payload: &Value,
+    referer: &str,
+    user_agent: Option<&str>,
+    allow_private: bool,
+) -> Vec<ParsedStreamEntry> {
+    parse_play_info_with_notices(payload, referer, user_agent, None, allow_private).0
+}
+
+pub fn parse_resource_items_with_referer(
     payload: &Value,
     target_season: u32,
     target_episode: u32,
+    referer: &str,
     user_agent: Option<&str>,
+    fallback_cookie: Option<&str>,
     allow_private: bool,
 ) -> (Vec<ParsedStreamEntry>, Vec<(String, String)>) {
+    let data = payload.get("data").unwrap_or(payload);
+    let root_cookie = data
+        .get("signCookie")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            payload
+                .get("signCookie")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| fallback_cookie.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
     let items = payload
         .get("list")
         .or_else(|| payload.get("data").and_then(|d| d.get("list")))
@@ -698,8 +1206,16 @@ pub fn parse_resource_items_json(
     let mut recoverable_notices = Vec::new();
 
     for item in items {
-        let se = item.get("se").and_then(num_i64).and_then(|n| u32::try_from(n).ok());
-        let ep = item.get("ep").and_then(num_i64).and_then(|n| u32::try_from(n).ok());
+        let se = item
+            .get("se")
+            .or_else(|| item.get("season"))
+            .and_then(num_i64)
+            .and_then(|n| u32::try_from(n).ok());
+        let ep = item
+            .get("ep")
+            .or_else(|| item.get("episode"))
+            .and_then(num_i64)
+            .and_then(|n| u32::try_from(n).ok());
         if (target_season > 0 || target_episode > 0)
             && (se.is_some_and(|s| s != target_season) || ep.is_some_and(|e| e != target_episode))
         {
@@ -709,23 +1225,37 @@ pub fn parse_resource_items_json(
             .get("resourceId")
             .or_else(|| item.get("id"))
             .and_then(value_id_str);
+        let sign_cookie = item
+            .get("signCookie")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(root_cookie);
         let raw_url = item
             .get("resourceLink")
+            .or_else(|| item.get("downloadUrl"))
             .or_else(|| item.get("url"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if raw_url.is_empty() {
-            continue;
-        }
-        if is_deprecation_notice_url(raw_url) {
-            if let Some(rid) = resource_id {
-                recoverable_notices.push((rid, raw_url.to_string()));
+
+        let playable_url = if !raw_url.is_empty()
+            && !is_deprecation_notice_url(raw_url)
+            && is_public_https_or_http_url(raw_url, false, allow_private)
+        {
+            Some(raw_url.to_string())
+        } else if let Some(mpd) = resolve_dash_manifest_from_cookie(sign_cookie, allow_private) {
+            Some(mpd)
+        } else if !raw_url.is_empty() && is_deprecation_notice_url(raw_url) {
+            if let Some(ref rid) = resource_id {
+                recoverable_notices.push((rid.clone(), raw_url.to_string()));
             }
+            None
+        } else {
+            None
+        };
+        let Some(url) = playable_url else {
             continue;
-        }
-        if !is_public_https_or_http_url(raw_url, false, allow_private) {
-            continue;
-        }
+        };
+
         let resolution = item
             .get("resolution")
             .and_then(num_i64)
@@ -740,6 +1270,7 @@ pub fn parse_resource_items_json(
             .get("size")
             .and_then(|s| s.as_u64().or_else(|| s.as_str().and_then(|t| t.parse().ok())))
             .unwrap_or(0);
+        let duration_secs = parse_duration_secs(item);
         let uploader = item
             .get("uploadBy")
             .or_else(|| item.get("source"))
@@ -756,24 +1287,188 @@ pub fn parse_resource_items_json(
         if size_bytes > 0 {
             parts.push(format_size_label(size_bytes));
         }
+        if let Some(dur_label) = format_duration_label(duration_secs) {
+            parts.push(dur_label);
+        }
+        if url.to_ascii_lowercase().ends_with(".mpd") {
+            parts.push("DASH".to_string());
+        }
         parts.push(uploader.to_string());
+
+        let mut headers = HashMap::new();
+        if let Some(clean_cookie) = format_stream_cookie(sign_cookie, &url) {
+            headers.insert("Cookie".to_string(), clean_cookie);
+        }
 
         entries.push(ParsedStreamEntry {
             source: ProviderStreamSource {
-                url: raw_url.to_string(),
+                referer: resolve_stream_referer(referer, &url),
+                url,
                 quality: parts.join(" · "),
-                referer: None,
                 user_agent: user_agent.filter(|s| !s.trim().is_empty()).map(ToString::to_string),
-                headers: HashMap::new(),
+                headers,
                 subtitles: Vec::new(),
             },
             resource_id,
             resolution,
             size_bytes,
+            duration_secs,
         });
     }
 
     (entries, recoverable_notices)
+}
+
+#[allow(dead_code)]
+pub fn parse_resource_items_json(
+    payload: &Value,
+    target_season: u32,
+    target_episode: u32,
+    user_agent: Option<&str>,
+    allow_private: bool,
+) -> (Vec<ParsedStreamEntry>, Vec<(String, String)>) {
+    parse_resource_items_with_referer(
+        payload,
+        target_season,
+        target_episode,
+        "",
+        user_agent,
+        None,
+        allow_private,
+    )
+}
+
+pub fn parse_resource_detectors_json(
+    payload: &Value,
+    target_season: u32,
+    target_episode: u32,
+    referer: &str,
+    user_agent: Option<&str>,
+    fallback_cookie: Option<&str>,
+    allow_private: bool,
+) -> Vec<ParsedStreamEntry> {
+    let data = payload.get("data").unwrap_or(payload);
+    let subject = data.get("subject").unwrap_or(data);
+    let root_cookie = data
+        .get("signCookie")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| fallback_cookie.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
+    let detectors = subject
+        .get("resourceDetectors")
+        .or_else(|| data.get("resourceDetectors"))
+        .and_then(Value::as_array);
+    let Some(detectors) = detectors else {
+        return Vec::new();
+    };
+
+    let mut entries = Vec::new();
+    for det in detectors {
+        let rid = det
+            .get("resourceId")
+            .or_else(|| det.get("id"))
+            .and_then(value_id_str);
+        let det_name = det
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Resource");
+
+        let mut candidates: Vec<&Value> = Vec::new();
+        if let Some(res_list) = det.get("resolutionList").and_then(Value::as_array) {
+            for r in res_list {
+                candidates.push(r);
+            }
+        }
+        candidates.push(det);
+
+        for cand in candidates {
+            let se = cand
+                .get("se")
+                .or_else(|| cand.get("season"))
+                .and_then(num_i64)
+                .and_then(|n| u32::try_from(n).ok());
+            let ep = cand
+                .get("ep")
+                .or_else(|| cand.get("episode"))
+                .and_then(num_i64)
+                .and_then(|n| u32::try_from(n).ok());
+            if (target_season > 0 || target_episode > 0)
+                && (se.is_some_and(|s| s != target_season)
+                    || ep.is_some_and(|e| e != target_episode))
+            {
+                continue;
+            }
+            let raw_url = cand
+                .get("resourceLink")
+                .or_else(|| cand.get("downloadUrl"))
+                .or_else(|| cand.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if raw_url.is_empty()
+                || is_deprecation_notice_url(raw_url)
+                || !is_public_https_or_http_url(raw_url, false, allow_private)
+            {
+                continue;
+            }
+            let resolution = cand
+                .get("resolution")
+                .and_then(num_i64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let size_bytes = cand
+                .get("size")
+                .and_then(|s| s.as_u64().or_else(|| s.as_str().and_then(|t| t.parse().ok())))
+                .unwrap_or(0);
+            let duration_secs = {
+                let d = parse_duration_secs(cand);
+                if d > 0 { d } else { parse_duration_secs(det) }
+            };
+            let mut parts = Vec::new();
+            if resolution > 0 {
+                parts.push(format!("{resolution}p"));
+            }
+            if size_bytes > 0 {
+                parts.push(format_size_label(size_bytes));
+            }
+            if let Some(dur_label) = format_duration_label(duration_secs) {
+                parts.push(dur_label);
+            }
+            parts.push(det_name.to_string());
+
+            let item_cookie = cand
+                .get("signCookie")
+                .or_else(|| det.get("signCookie"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(root_cookie);
+            let mut headers = HashMap::new();
+            if let Some(clean_cookie) = format_stream_cookie(item_cookie, raw_url) {
+                headers.insert("Cookie".to_string(), clean_cookie);
+            }
+
+            entries.push(ParsedStreamEntry {
+                source: ProviderStreamSource {
+                    referer: resolve_stream_referer(referer, raw_url),
+                    url: raw_url.to_string(),
+                    quality: parts.join(" · "),
+                    user_agent: user_agent
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string),
+                    headers,
+                    subtitles: Vec::new(),
+                },
+                resource_id: rid.clone(),
+                resolution,
+                size_bytes,
+                duration_secs,
+            });
+        }
+    }
+
+    entries
 }
 
 #[cfg(test)]
@@ -804,8 +1499,8 @@ mod tests {
         assert_eq!(parts[1], "2");
         assert!(!parts[2].is_empty());
 
-        // Exact parity with configurable::build_canonical_v2_payload (including raw percent-encoded query)
-        let url = "https://api.example.com/search?z=a%20b&a=1";
+        // MovieBox gateway decodes query values before sorting & signing.
+        let url = "https://api.example.com/search?z=a%20b&failUrl=https%3A%2F%2Fcdn.example.com%2Fv.mp4%3Fa%3D1%26b%3D2&a=1";
         let via_moviebox = build_canonical_string(
             "POST",
             Some("application/json"),
@@ -814,17 +1509,21 @@ mod tests {
             Some(r#"{"q":"hi"}"#),
             1_700_000_000_000,
         );
-        let via_configurable = build_canonical_v2_payload(
-            "POST",
-            "application/json",
-            "application/json",
-            r#"{"q":"hi"}"#,
-            "1700000000000",
-            SIGNATURE_BODY_MAX_BYTES,
-            "/search",
-            "z=a%20b&a=1",
+        let expected_body_md5 = md5_hex(r#"{"q":"hi"}"#.as_bytes());
+        assert_eq!(
+            via_moviebox,
+            format!(
+                "POST\napplication/json\napplication/json\n10\n1700000000000\n{expected_body_md5}\n/search?a=1&failUrl=https://cdn.example.com/v.mp4?a=1&b=2&z=a b"
+            )
         );
-        assert_eq!(via_moviebox, via_configurable);
+        assert_eq!(
+            append_host_query_param("https://api.example.com:8443/v1/search?a=1"),
+            "https://api.example.com:8443/v1/search?a=1&host=api.example.com:8443"
+        );
+        assert_eq!(
+            append_host_query_param("https://api.example.com/v1/search?host=keep.example"),
+            "https://api.example.com/v1/search?host=keep.example"
+        );
     }
 
     #[test]
@@ -929,5 +1628,425 @@ mod tests {
         assert_eq!(session.user_id.as_deref(), Some("42"));
         assert!(session.is_valid());
         assert_eq!(clean_moviebox_title("[Dub] Dune (2021)_1080p"), "Dune (2021)");
+    }
+
+    #[test]
+    fn detects_trap_hash_builds_client_tag_and_parses_notices_from_play_info_and_resources() {
+        let trap_url = "https://cdn.example.com/80da52722ee7de7a4303290af6783424.mp4";
+        assert!(is_deprecation_notice_url(trap_url));
+
+        let build_tag = generate_x_client_build(1_700_000_000_123);
+        let (stamp, md5) = build_tag.split_once('.').expect("stamp.md5");
+        assert!(stamp.starts_with("1700000000123"));
+        assert_eq!(md5.len(), 32);
+        assert_eq!(md5, md5_hex(stamp.as_bytes()));
+
+        let play_payload = json!({
+            "data": {
+                "streamList": [
+                    { "id": "res-7", "url": trap_url, "resolutions": "1080" }
+                ]
+            }
+        });
+        assert_eq!(placeholder_stream_count(&play_payload), 1);
+        let (entries, notices) =
+            parse_play_info_with_notices(&play_payload, "https://ref.example/", None, None, false);
+        assert!(entries.is_empty());
+        assert_eq!(notices, vec![("res-7".to_string(), trap_url.to_string())]);
+
+        let prefix_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(b"https://dash.example.com/media/1/");
+        let resource_payload = json!({
+            "data": {
+                "list": [
+                    {
+                        "resourceId": "r1",
+                        "season": 1,
+                        "episode": 2,
+                        "downloadUrl": "https://cdn.example.com/ep2.mp4",
+                        "resolution": 720,
+                        "signCookie": "Token=xyz;"
+                    },
+                    {
+                        "resourceId": "r2",
+                        "season": 1,
+                        "episode": 2,
+                        "url": trap_url,
+                        "signCookie": format!("urlprefix={prefix_b64}:sig")
+                    }
+                ]
+            }
+        });
+        let (res_entries, res_notices) = parse_resource_items_with_referer(
+            &resource_payload,
+            1,
+            2,
+            "https://ref.example/",
+            Some("TestUA/1.0"),
+            None,
+            false,
+        );
+        assert!(res_notices.is_empty());
+        assert_eq!(res_entries.len(), 2);
+        assert_eq!(res_entries[0].source.referer, None);
+        assert_eq!(
+            res_entries[0].source.headers.get("Cookie").map(String::as_str),
+            Some("Token=xyz")
+        );
+        assert_eq!(
+            res_entries[1].source.url,
+            "https://dash.example.com/media/1/index.mpd"
+        );
+        assert_eq!(res_entries[1].source.referer.as_deref(), Some("https://ref.example/"));
+    }
+
+    #[test]
+    fn parses_all_ep_string_resource_detectors_and_home_feed() {
+        let details = parse_details_json(&json!({
+            "data": {
+                "subject": {
+                    "subjectId": "500",
+                    "title": "Show",
+                    "subjectType": 2,
+                    "seasonList": [{ "seasonNumber": 1, "allEp": "1, 2, 3, 2" }]
+                }
+            }
+        }))
+        .expect("details");
+        assert_eq!(details.episodes.len(), 3);
+        assert_eq!(details.episodes[2].id, "1:3");
+
+        let detectors = parse_resource_detectors_json(
+            &json!({
+                "data": {
+                    "subject": {
+                        "resourceDetectors": [{
+                            "resourceId": "d1",
+                            "name": "MirrorA",
+                            "resolutionList": [
+                                { "resolution": 1080, "resourceLink": "https://cdn.example.com/m1080.mp4", "size": 900_000_000_u64 },
+                                { "resolution": 720, "resourceLink": "https://macdn.aoneroom.com/other/trap.mp4" }
+                            ]
+                        }]
+                    }
+                }
+            }),
+            0,
+            0,
+            "https://ref.example/",
+            Some("UA/1.0"),
+            None,
+            false,
+        );
+        assert_eq!(detectors.len(), 1);
+        assert_eq!(detectors[0].source.url, "https://cdn.example.com/m1080.mp4");
+        assert!(detectors[0].source.quality.contains("MirrorA"));
+
+        let ep_detectors = parse_resource_detectors_json(
+            &json!({
+                "data": {
+                    "subject": {
+                        "resourceDetectors": [{
+                            "resourceId": "d2",
+                            "name": "SeriesMirror",
+                            "resolutionList": [
+                                { "se": 1, "ep": 1, "resolution": 720, "resourceLink": "https://cdn.example.com/s1e1.mp4" },
+                                { "se": 1, "ep": 2, "resolution": 1080, "resourceLink": "https://cdn.example.com/s1e2.mp4" }
+                            ]
+                        }]
+                    }
+                }
+            }),
+            1,
+            2,
+            "https://ref.example/",
+            Some("UA/1.0"),
+            None,
+            false,
+        );
+        assert_eq!(ep_detectors.len(), 1);
+        assert_eq!(ep_detectors[0].source.url, "https://cdn.example.com/s1e2.mp4");
+
+        let feed = parse_home_feed_json(&json!({
+            "data": {
+                "operatingList": [
+                    {
+                        "title": "Trending Movies",
+                        "subjects": [
+                            { "subjectId": "1", "title": "Movie A", "subjectType": 1, "genre": "Comedy,Romance" },
+                            { "subjectId": "90", "title": "Mini Game", "subjectType": 10 },
+                            { "subjectId": "91", "title": "Community Post", "isPost": true },
+                            { "subjectId": "92", "title": "Action Post", "actionType": "post" }
+                        ]
+                    },
+                    {
+                        "title": "Featured",
+                        "banner": {
+                            "banners": [
+                                { "subjectId": "3", "title": "Banner Hit", "subjectType": 1 }
+                            ]
+                        }
+                    },
+                    {
+                        "title": "Top Series",
+                        "customData": {
+                            "items": [
+                                { "subjectId": "1", "title": "Movie A Dup", "subjectType": 1 },
+                                { "subjectId": "2", "title": "Series B", "subjectType": 2 }
+                            ]
+                        }
+                    },
+                    {
+                        "title": "Section",
+                        "list": [
+                            { "subjectId": "4", "title": "Untitled Row Movie", "subjectType": 1 }
+                        ]
+                    }
+                ]
+            }
+        }));
+        assert_eq!(feed.len(), 4);
+        assert_eq!(feed[0].media_type, "movie");
+        assert_eq!(feed[0].section.as_deref(), Some("Trending Movies"));
+        assert_eq!(feed[0].genres, vec!["Comedy".to_string(), "Romance".to_string()]);
+        assert_eq!(feed[1].id, "3");
+        assert_eq!(feed[1].section.as_deref(), Some("Featured"));
+        assert_eq!(feed[2].id, "2");
+        assert_eq!(feed[2].media_type, "tv");
+        assert_eq!(feed[2].section.as_deref(), Some("Top Series"));
+        assert_eq!(feed[3].id, "4");
+        assert_eq!(feed[3].section, None);
+    }
+
+    #[test]
+    fn generates_salted_client_build_and_gslb_sign() {
+        let ts = 1_700_000_000_456_u64;
+        let cert = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let salt = "sample-build-salt";
+
+        let unsalted = generate_x_client_build_with_salt(ts, "", "");
+        assert_eq!(unsalted, generate_x_client_build(ts));
+        let (unsalted_stamp, unsalted_md5) = unsalted.split_once('.').expect("stamp.md5");
+        assert_eq!(unsalted_md5, md5_hex(unsalted_stamp.as_bytes()));
+
+        let salted = generate_x_client_build_with_salt(ts, cert, salt);
+        let (stamp, md5) = salted.split_once('.').expect("stamp.md5");
+        assert_eq!(stamp, "1700000000456000456");
+        assert_eq!(
+            md5,
+            md5_hex(format!("{cert}{salt}{stamp}").as_bytes())
+        );
+        assert_ne!(md5, unsalted_md5);
+
+        let pkg = "com.example.app";
+        let dev = "0123456789abcdef0123456789abcdef";
+        let expected_gslb = sha256_hex(format!("{pkg}{}", sha256_hex(dev.as_bytes())).as_bytes());
+        assert_eq!(generate_gslb_sign(pkg, dev), expected_gslb);
+        assert_eq!(expected_gslb.len(), 64);
+    }
+
+    #[test]
+    fn collects_nested_search_groups_posters_and_applies_cookie_referer_rules() {
+        let search_payload = json!({
+            "data": {
+                "results": [
+                    { "subjects": [] },
+                    {
+                        "subjects": [
+                            {
+                                "subjectId": "11",
+                                "title": "First Hit",
+                                "poster": { "url": "//img.example.com/first.jpg" },
+                                "episodeCount": 8
+                            },
+                            {
+                                "subject": {
+                                    "id": "22",
+                                    "subjectName": "Wrapped Hit",
+                                    "banner": { "image": { "url": "https://img.example.com/wrapped.jpg" } }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let found = parse_search_json(&search_payload);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].poster, "https://img.example.com/first.jpg");
+        assert_eq!(found[0].media_type, "tv");
+        assert_eq!(found[1].title, "Wrapped Hit");
+        assert_eq!(found[1].poster, "https://img.example.com/wrapped.jpg");
+
+        // Cookie formatting and signed URL suppression
+        assert_eq!(
+            format_stream_cookie("rawtok123", "https://cdn.example.com/v.mp4").as_deref(),
+            Some("signCookie=rawtok123")
+        );
+        assert_eq!(
+            format_stream_cookie("CloudFront-Policy=abc; Signature=xyz;", "https://cdn.example.com/v.mpd").as_deref(),
+            Some("CloudFront-Policy=abc; Signature=xyz")
+        );
+        assert_eq!(
+            format_stream_cookie("rawtok123", "https://cdn.example.com/v.mp4?sign=deadbeef"),
+            None
+        );
+
+        // Referer sent only on .mpd (DASH) and .m3u8 (HLS) manifest URLs
+        assert_eq!(
+            resolve_stream_referer("https://ref.example/", "https://cdn.example.com/v.mp4?sign=deadbeef"),
+            None
+        );
+        assert_eq!(
+            resolve_stream_referer("https://ref.example/", "https://cdn.example.com/v.mp4"),
+            None
+        );
+        assert_eq!(
+            resolve_stream_referer("https://ref.example/", "https://cdn.example.com/v.m3u8?sign=deadbeef").as_deref(),
+            Some("https://ref.example/")
+        );
+        assert_eq!(
+            resolve_stream_referer("https://ref.example/", "https://cdn.example.com/v.mpd").as_deref(),
+            Some("https://ref.example/")
+        );
+
+        // Top-level data.signCookie and inline subTitleList propagation
+        let play_payload = json!({
+            "data": {
+                "signCookie": "opaque_token",
+                "streams": [
+                    { "id": "s1", "url": "https://cdn.example.com/movie.mp4", "resolutions": "1080" },
+                    { "id": "s2", "url": "https://cdn.example.com/signed.mp4?sign=abc123", "resolutions": "720" }
+                ],
+                "subTitleList": [
+                    { "url": "https://cdn.example.com/en.srt", "language": "English", "size": 10000 }
+                ]
+            }
+        });
+        let (streams, _) = parse_play_info_with_notices(
+            &play_payload,
+            "https://ref.example/",
+            Some("ExoPlayerLib/2.19.1"),
+            None,
+            false,
+        );
+        assert_eq!(streams.len(), 2);
+        assert_eq!(
+            streams[0].source.headers.get("Cookie").map(String::as_str),
+            Some("signCookie=opaque_token")
+        );
+        assert_eq!(streams[0].source.referer, None);
+        assert_eq!(streams[0].source.subtitles.len(), 1);
+        assert!(!streams[1].source.headers.contains_key("Cookie"));
+        assert_eq!(streams[1].source.referer, None);
+
+        // Query-signed detection covers common CDN signature/token parameter names.
+        assert!(url_has_sign_param("https://cdn.example.com/v.mp4?Signature=abc"));
+        assert!(url_has_sign_param("https://cdn.example.com/v.mp4?token=xyz"));
+        assert!(url_has_sign_param("https://cdn.example.com/v.mp4?auth_key=123"));
+        assert!(url_has_sign_param("https://cdn.example.com/v.mp4?sign=abc"));
+        assert!(url_has_sign_param("https://cdn.example.com/v.mp4?hdnts=exp=1~hmac=abc"));
+        assert!(!url_has_sign_param("https://cdn.example.com/v.mp4?resolution=1080"));
+
+        // Valid non-notice raw_url must NOT be overwritten by urlprefix/CloudFront-Policy cookie.
+        let prefix_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(b"https://dash.example.com/media/9/");
+        let prefer_raw = json!({
+            "data": {
+                "streams": [
+                    {
+                        "id": "raw1",
+                        "url": "https://cdn.example.com/direct-1080.mp4",
+                        "resolutions": "1080",
+                        "signCookie": format!("urlprefix={prefix_b64}:sig")
+                    },
+                    {
+                        "id": "trap1",
+                        "url": "https://macdn.aoneroom.com/other/2026/10/10/notice.mp4",
+                        "resolutions": "720",
+                        "signCookie": format!("urlprefix={prefix_b64}:sig")
+                    }
+                ]
+            }
+        });
+        let (pref_entries, _) =
+            parse_play_info_with_notices(&prefer_raw, "https://ref.example/", None, None, false);
+        assert_eq!(pref_entries.len(), 2);
+        assert_eq!(
+            pref_entries[0].source.url,
+            "https://cdn.example.com/direct-1080.mp4"
+        );
+        assert_eq!(pref_entries[0].source.referer, None);
+        assert_eq!(
+            pref_entries[1].source.url,
+            "https://dash.example.com/media/9/index.mpd"
+        );
+        assert_eq!(
+            pref_entries[1].source.referer.as_deref(),
+            Some("https://ref.example/")
+        );
+    }
+
+    #[test]
+    fn parses_duration_secs_and_includes_duration_labels() {
+        assert_eq!(parse_duration_secs(&json!({ "duration": 900 })), 900);
+        assert_eq!(parse_duration_secs(&json!({ "duration": "9300" })), 9300);
+        assert_eq!(parse_duration_secs(&json!({ "totalTime": 9_300_000 })), 9300);
+        assert_eq!(parse_duration_secs(&json!({ "duration": 0 })), 0);
+        assert_eq!(parse_duration_secs(&json!({})), 0);
+
+        assert_eq!(format_duration_label(0), None);
+        assert_eq!(format_duration_label(45).as_deref(), Some("45s"));
+        assert_eq!(format_duration_label(900).as_deref(), Some("15m"));
+        assert_eq!(format_duration_label(7200).as_deref(), Some("2h"));
+        assert_eq!(format_duration_label(9300).as_deref(), Some("2h 35m"));
+
+        let (play_entries, _) = parse_play_info_with_notices(
+            &json!({
+                "data": {
+                    "streams": [{
+                        "id": "p1",
+                        "url": "https://cdn.example.com/preview.mpd",
+                        "resolutions": "480",
+                        "codecName": "hevc",
+                        "size": "53477376",
+                        "duration": 900
+                    }]
+                }
+            }),
+            "https://ref.example/",
+            None,
+            None,
+            false,
+        );
+        assert_eq!(play_entries.len(), 1);
+        assert_eq!(play_entries[0].duration_secs, 900);
+        assert!(play_entries[0].source.quality.contains("15m"));
+        assert!(play_entries[0].source.quality.contains("DASH"));
+
+        let (res_entries, _) = parse_resource_items_with_referer(
+            &json!({
+                "data": {
+                    "list": [{
+                        "resourceId": "r1",
+                        "resourceLink": "https://cdn.example.com/full.mp4",
+                        "resolution": 480,
+                        "size": 1_288_490_188_u64,
+                        "duration": 9300,
+                        "uploadBy": "MirrorOne"
+                    }]
+                }
+            }),
+            0,
+            0,
+            "https://ref.example/",
+            None,
+            None,
+            false,
+        );
+        assert_eq!(res_entries.len(), 1);
+        assert_eq!(res_entries[0].duration_secs, 9300);
+        assert!(res_entries[0].source.quality.contains("2h 35m"));
+        assert!(res_entries[0].source.quality.contains("MirrorOne"));
     }
 }

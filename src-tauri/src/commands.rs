@@ -1642,20 +1642,10 @@ pub fn get_moviebox_config(state: State<'_, AppState>) -> MovieBoxConfigStatus {
 #[tauri::command]
 pub fn save_moviebox_config(
     state: State<'_, AppState>,
-    hosts: Vec<String>,
-    secret: Option<String>,
-    secret_encoding: Option<String>,
-    user_agent: Option<String>,
-    stream_referer: Option<String>,
+    config: crate::providers::MovieBoxConfigInput,
 ) -> Result<Vec<NativeProviderStatus>, String> {
     state.stream_cache.clear();
-    state.providers.save_moviebox_config(
-        hosts,
-        secret,
-        secret_encoding,
-        user_agent,
-        stream_referer,
-    )
+    state.providers.save_moviebox_config(config)
 }
 
 #[tauri::command]

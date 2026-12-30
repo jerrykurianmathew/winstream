@@ -92,6 +92,7 @@ export function BrowseView() {
   } = useSyncStore();
 
   const [activeSection, setActiveSection] = useState<string | null>(null);
+  const [activeApiRailKey, setActiveApiRailKey] = useState<string | null>(null);
   const [refreshingRows, setRefreshingRows] = useState(false);
   const [visibleRailCount, setVisibleRailCount] = useState(4);
   const [visibleApiRailCount, setVisibleApiRailCount] = useState(4);
@@ -375,6 +376,7 @@ export function BrowseView() {
   useEffect(() => {
     if (debouncedQuery || categoryFilter !== "all" || languageFilter !== "all") {
       setActiveSection(null);
+      setActiveApiRailKey(null);
       setVisibleRailCount(4);
       setVisibleApiRailCount(4);
     }
@@ -476,6 +478,11 @@ export function BrowseView() {
     return rails;
   }, [feedBundles]);
 
+  const activeApiRail = useMemo(
+    () => (activeApiRailKey ? apiRails.find((r) => r.key === activeApiRailKey) ?? null : null),
+    [activeApiRailKey, apiRails]
+  );
+
   const totalApiFeedItems = useMemo(
     () =>
       feedBundles.reduce(
@@ -544,7 +551,8 @@ export function BrowseView() {
     !debouncedQuery &&
     categoryFilter === "all" &&
     languageFilter === "all" &&
-    !activeSectionGroup;
+    !activeSectionGroup &&
+    !activeApiRail;
 
   useEffect(() => {
     const el = railSentinelRef.current;
@@ -834,6 +842,69 @@ export function BrowseView() {
                   <span>{refreshingRows ? "Syncing..." : "Sync Genres"}</span>
                 </button>
               )}
+
+              {hasFeedProviders && (
+                <button
+                  type="button"
+                  disabled={apiFeedsLoading}
+                  onClick={() => void loadApiFeeds()}
+                  title="Refresh live catalog feeds from enabled API providers"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${apiFeedsLoading ? "animate-spin" : ""}`} />
+                  <span>{apiFeedsLoading ? "Refreshing..." : "Refresh API"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {sectionRails.length === 0 && hasFeedProviders && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={apiFeedsLoading}
+              onClick={() => void loadApiFeeds()}
+              title="Refresh live catalog feeds from enabled API providers"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${apiFeedsLoading ? "animate-spin" : ""}`} />
+              <span>{apiFeedsLoading ? "Refreshing..." : "Refresh API"}</span>
+            </button>
+          </div>
+        )}
+
+        {hasFeedProviders && totalApiFeedItems === 0 && apiFeedsLoading && (
+          <div className="inline-flex items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] text-[#a1a1aa]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+            <span>Loading API catalog feeds...</span>
+          </div>
+        )}
+
+        {hasFeedProviders && totalApiFeedItems === 0 && !apiFeedsLoading && apiFeedError && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-[#18181b] px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-[13px] font-medium text-[#fafafa]">
+                Unable to load API catalog feeds
+              </p>
+              <p className="truncate text-[12px] text-[#a1a1aa]">{apiFeedError}</p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadApiFeeds()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3 text-[12px] font-semibold text-white transition-colors hover:bg-[#4f46e5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveView("plugins")}
+                className="inline-flex h-8 items-center rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                Plugins
+              </button>
             </div>
           </div>
         )}
@@ -913,10 +984,26 @@ export function BrowseView() {
         {apiRails.slice(0, visibleApiRailCount).map((rail) => (
           <section key={rail.key} className="rail-auto space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[16px] font-semibold text-[#fafafa]">{rail.title}</h2>
-              <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-                {rail.items.length}
-              </span>
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="truncate text-[16px] font-semibold text-[#fafafa]">
+                  {rail.title}
+                </h2>
+                {!rail.title.includes(rail.provider.name) && (
+                  <span className="shrink-0 rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+                    {rail.provider.name}
+                  </span>
+                )}
+                <span className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                  {rail.items.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveApiRailKey(rail.key)}
+                className="shrink-0 text-[12px] font-medium text-indigo-400 transition-colors hover:text-indigo-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                See All
+              </button>
             </div>
             <div className="scrollbar-none flex gap-3 overflow-x-auto pb-2 pt-0.5">
               {rail.items.map((item) => (
@@ -964,6 +1051,59 @@ export function BrowseView() {
           <div ref={railSentinelRef} className="h-4" aria-hidden="true" />
         )}
       </div>
+    );
+  }
+
+  if (activeApiRail) {
+    return (
+      <section ref={scrollAnchorRef} aria-labelledby="api-rail-heading" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setActiveApiRailKey(null)}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Home</span>
+            </button>
+            <h1 id="api-rail-heading" className="truncate text-[20px] font-semibold text-[#fafafa]">
+              {activeApiRail.title}
+            </h1>
+            {!activeApiRail.title.includes(activeApiRail.provider.name) && (
+              <span className="shrink-0 rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+                {activeApiRail.provider.name}
+              </span>
+            )}
+            <span className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+              {activeApiRail.items.length}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveApiRailKey(null);
+              resetFilters();
+            }}
+            className="text-[12px] font-medium text-indigo-400 hover:text-indigo-300"
+          >
+            Back to Home
+          </button>
+        </div>
+
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+          {activeApiRail.items.map((item) => (
+            <ProviderMediaCard
+              key={`${activeApiRail.key}-grid-${item.id}`}
+              item={item}
+              onSelect={() =>
+                setSelectedProviderDetail({ provider: activeApiRail.provider, item })
+              }
+            />
+          ))}
+        </div>
+      </section>
     );
   }
 

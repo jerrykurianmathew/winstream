@@ -6,9 +6,10 @@ use crate::models::{
     LaunchResult, MpvChapterInfo, MpvProgressEvent, MpvTrackInfo, PlayRequest, SubtitleTrack,
 };
 use crate::player::mpv::{
-    build_language_preference_args, cleanup_temp_files, compute_pct, detect_mpv,
-    estimate_cmd_length, format_mpv_conf_line, lang_matches_code, prioritize_subtitles_for_pref,
-    WindowsMpvPlayer, INSTALL_COMMAND, WINDOWS_SAFE_CMD_LIMIT,
+    append_mpv_conf_headers, append_mpv_header_args, build_language_preference_args,
+    cleanup_temp_files, compute_pct, detect_mpv, estimate_cmd_length, format_mpv_conf_line,
+    lang_matches_code, prioritize_subtitles_for_pref, WindowsMpvPlayer, INSTALL_COMMAND,
+    WINDOWS_SAFE_CMD_LIMIT,
 };
 use crate::player::PlayerBackend;
 use crate::repo::{sanitize_headers, sanitize_title, validate_http_url};
@@ -716,13 +717,9 @@ pub fn build_embedded_mpv_args(
     if let Some(headers) = &request.headers {
         let clean_headers = sanitize_headers(headers)
             .map_err(|reason| AppError::InvalidStreamUrl { reason })?;
-        for (k, v) in clean_headers {
-            match k.as_str() {
-                "User-Agent" => args.push(format!("--user-agent={v}")),
-                "Referer" => args.push(format!("--referrer={v}")),
-                _ => args.push(format!("--http-header-fields-append={k}: {v}")),
-            }
-        }
+        append_mpv_header_args(&mut args, &clean_headers, &valid_url);
+    } else {
+        append_mpv_header_args(&mut args, &[], &valid_url);
     }
 
     if let Some(subtitles) = &request.subtitles {
@@ -765,16 +762,9 @@ fn prepare_embedded_spawn_args(
     if let Some(headers) = &request.headers {
         let clean_headers = sanitize_headers(headers)
             .map_err(|reason| AppError::InvalidStreamUrl { reason })?;
-        for (k, v) in clean_headers {
-            match k.as_str() {
-                "User-Agent" => conf_body.push_str(&format_mpv_conf_line("user-agent", &v)),
-                "Referer" => conf_body.push_str(&format_mpv_conf_line("referrer", &v)),
-                _ => {
-                    let field = format!("{k}: {v}");
-                    conf_body.push_str(&format_mpv_conf_line("http-header-fields-append", &field));
-                }
-            }
-        }
+        append_mpv_conf_headers(&mut conf_body, &clean_headers, &valid_url);
+    } else {
+        append_mpv_conf_headers(&mut conf_body, &[], &valid_url);
     }
 
     if let Some(subtitles) = &request.subtitles {

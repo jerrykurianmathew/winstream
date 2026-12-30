@@ -253,6 +253,9 @@ impl StreamProxy {
             Vec::new()
         };
 
+        let is_mpd = Url::parse(&valid_url)
+            .ok()
+            .is_some_and(|u| u.path().to_ascii_lowercase().ends_with(".mpd"));
         let allow_bdix = locked_bdix_scope.is_some();
         let port = self.ensure_running().await?;
         let token = Uuid::new_v4().simple().to_string();
@@ -289,6 +292,8 @@ impl StreamProxy {
 
         let short_url = if convert_srt {
             format!("http://127.0.0.1:{port}/s/{token}.vtt")
+        } else if is_mpd {
+            format!("http://127.0.0.1:{port}/s/{token}/__manifest__.mpd")
         } else {
             format!("http://127.0.0.1:{port}/s/{token}")
         };
@@ -296,15 +301,35 @@ impl StreamProxy {
     }
 }
 
-pub fn parse_short_proxy_token(raw_path: &str) -> Option<&str> {
-    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
-    let rest = path_only.strip_prefix("/s/")?;
-    let token = rest.split(['.', '/']).next().unwrap_or("").trim();
-    if token.is_empty() {
-        None
+pub fn parse_short_proxy_path(raw_path: &str) -> Option<(&str, Option<&str>)> {
+    let rest = raw_path.strip_prefix("/s/")?;
+    let path_only = rest.split('?').next().unwrap_or(rest);
+    if let Some((tok_part, sub_with_leading)) = path_only.split_once('/') {
+        let token = tok_part.split('.').next().unwrap_or("").trim();
+        if token.is_empty() {
+            return None;
+        }
+        let full_sub_start = tok_part.len() + 1;
+        let subpath = &rest[full_sub_start..];
+        let clean_sub = if sub_with_leading.is_empty() {
+            None
+        } else {
+            Some(subpath)
+        };
+        Some((token, clean_sub))
     } else {
-        Some(token)
+        let token = path_only.split('.').next().unwrap_or("").trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some((token, None))
+        }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_short_proxy_token(raw_path: &str) -> Option<&str> {
+    parse_short_proxy_path(raw_path).map(|(tok, _)| tok)
 }
 
 fn allowed_cors_origin(origin: Option<&str>) -> Option<&'static str> {
@@ -524,7 +549,7 @@ async fn handle_connection(
     }
 
     let (token_val, session, valid_target, convert_srt) =
-        if let Some(short_tok) = parse_short_proxy_token(raw_path) {
+        if let Some((short_tok, subpath)) = parse_short_proxy_path(raw_path) {
             let sess_opt = {
                 let guard = sessions.read().await;
                 guard.get(short_tok).cloned()
@@ -534,15 +559,48 @@ async fn handle_connection(
                     .await?;
                 return Ok(());
             };
-            let Ok(target) = validate_session_target(
-                &sess.default_target,
-                "streamUrl",
-                None,
-                sess.locked_bdix_scope.as_ref(),
-            ) else {
-                write_simple_response(&mut writer, 400, "Bad Request", "Invalid or disallowed target URL")
-                    .await?;
-                return Ok(());
+            let target = match subpath {
+                None | Some("__manifest__.mpd") => {
+                    let Ok(t) = validate_session_target(
+                        &sess.default_target,
+                        "streamUrl",
+                        None,
+                        sess.locked_bdix_scope.as_ref(),
+                    ) else {
+                        write_simple_response(&mut writer, 400, "Bad Request", "Invalid or disallowed target URL")
+                            .await?;
+                        return Ok(());
+                    };
+                    t
+                }
+                Some(rel) => {
+                    if rel.contains("..") || rel.contains('\\') || has_path_traversal(rel) {
+                        write_simple_response(&mut writer, 400, "Bad Request", "Invalid segment path")
+                            .await?;
+                        return Ok(());
+                    }
+                    let Ok(base) = Url::parse(&sess.default_target) else {
+                        write_simple_response(&mut writer, 400, "Bad Request", "Invalid base target URL")
+                            .await?;
+                        return Ok(());
+                    };
+                    let Ok(resolved) = base.join(rel) else {
+                        write_simple_response(&mut writer, 400, "Bad Request", "Invalid relative segment URL")
+                            .await?;
+                        return Ok(());
+                    };
+                    let Ok(t) = validate_session_target(
+                        resolved.as_str(),
+                        "streamSegment",
+                        Some(base.scheme()),
+                        sess.locked_bdix_scope.as_ref(),
+                    ) else {
+                        write_simple_response(&mut writer, 400, "Bad Request", "Invalid or disallowed segment URL")
+                            .await?;
+                        return Ok(());
+                    };
+                    t
+                }
             };
             let srt_flag = sess.default_convert_srt;
             (short_tok.to_string(), sess, target, srt_flag)
@@ -1278,5 +1336,25 @@ mod tests {
             false,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn dash_short_proxy_routes_manifest_and_relative_segments() {
+        let proxy = StreamProxy::new();
+        let mpd_proxy = proxy
+            .register_stream("https://cdn.example.com/media/1/index.mpd", None, false)
+            .await
+            .expect("register mpd");
+        assert!(mpd_proxy.ends_with("/__manifest__.mpd"));
+        let path_part = Url::parse(&mpd_proxy).unwrap().path().to_string();
+        let (tok, sub) = parse_short_proxy_path(&path_part).expect("parse manifest path");
+        assert_eq!(sub, Some("__manifest__.mpd"));
+
+        let seg_req = format!("/s/{tok}/video/seg_1.m4s?q=1");
+        let (seg_tok, seg_sub) = parse_short_proxy_path(&seg_req).expect("parse segment path");
+        assert_eq!(seg_tok, tok);
+        assert_eq!(seg_sub, Some("video/seg_1.m4s?q=1"));
+        assert!(parse_short_proxy_path("/s/abc123").is_some_and(|(t, s)| t == "abc123" && s.is_none()));
+        assert!(parse_short_proxy_path("/s/abc123.vtt").is_some_and(|(t, s)| t == "abc123" && s.is_none()));
     }
 }

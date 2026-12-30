@@ -91,7 +91,14 @@ export function PluginsView() {
   const [mbHostsText, setMbHostsText] = useState("");
   const [mbSecret, setMbSecret] = useState("");
   const [mbEncoding, setMbEncoding] = useState<"utf8" | "base64">("utf8");
+  const [mbCertSha256, setMbCertSha256] = useState("");
+  const [mbBuildSalt, setMbBuildSalt] = useState("");
+  const [mbPackageName, setMbPackageName] = useState("");
+  const [mbDeviceId, setMbDeviceId] = useState("");
+  const [mbAppId, setMbAppId] = useState("");
+  const [mbRegion, setMbRegion] = useState("");
   const [mbUserAgent, setMbUserAgent] = useState("");
+  const [mbStreamUserAgent, setMbStreamUserAgent] = useState("");
   const [mbReferer, setMbReferer] = useState("");
   const [mbError, setMbError] = useState<string | null>(null);
   const [mbAdvancedOpen, setMbAdvancedOpen] = useState(false);
@@ -258,14 +265,28 @@ export function PluginsView() {
   const handleOpenMovieBoxConfig = async () => {
     setMbError(null);
     setMbSecret("");
-    setMbAdvancedOpen(false);
     try {
       const status = await getMovieBoxConfig();
       setMbStatus(status);
       setMbHostsText(status.hosts.join("\n"));
       setMbEncoding(status.secretEncoding === "base64" ? "base64" : "utf8");
+      setMbCertSha256(status.clientBuildCertSha256 ?? "");
+      setMbBuildSalt(status.clientBuildSalt ?? "");
+      setMbPackageName(status.gslbPackageName ?? "");
+      setMbDeviceId(status.gslbDeviceId ?? "");
+      setMbAppId(status.appId ?? "");
+      setMbRegion(status.region ?? "");
       setMbUserAgent(status.userAgent);
+      setMbStreamUserAgent(status.streamUserAgent ?? "");
       setMbReferer(status.streamReferer);
+      setMbAdvancedOpen(
+        Boolean(
+          status.appId?.trim() ||
+            status.region?.trim() ||
+            status.streamUserAgent?.trim() ||
+            status.streamReferer?.trim()
+        )
+      );
       setMbModalOpen(true);
     } catch (err: unknown) {
       pushToast(
@@ -288,7 +309,14 @@ export function PluginsView() {
         hosts,
         secret: mbSecret.trim().length > 0 ? mbSecret.trim() : null,
         secretEncoding: mbEncoding,
+        clientBuildCertSha256: mbCertSha256.trim().length > 0 ? mbCertSha256.trim() : null,
+        clientBuildSalt: mbBuildSalt.trim().length > 0 ? mbBuildSalt.trim() : null,
+        gslbPackageName: mbPackageName.trim().length > 0 ? mbPackageName.trim() : null,
+        gslbDeviceId: mbDeviceId.trim().length > 0 ? mbDeviceId.trim() : null,
+        appId: mbAppId.trim().length > 0 ? mbAppId.trim() : null,
+        region: mbRegion.trim().length > 0 ? mbRegion.trim() : null,
         userAgent: mbUserAgent.trim().length > 0 ? mbUserAgent.trim() : null,
+        streamUserAgent: mbStreamUserAgent.trim().length > 0 ? mbStreamUserAgent.trim() : null,
         streamReferer: mbReferer.trim().length > 0 ? mbReferer.trim() : null,
       });
       setBuiltinProviders(updated);
@@ -315,8 +343,16 @@ export function PluginsView() {
       setMbHostsText(nextStatus.hosts.join("\n"));
       setMbSecret("");
       setMbEncoding(nextStatus.secretEncoding === "base64" ? "base64" : "utf8");
+      setMbCertSha256(nextStatus.clientBuildCertSha256 ?? "");
+      setMbBuildSalt(nextStatus.clientBuildSalt ?? "");
+      setMbPackageName(nextStatus.gslbPackageName ?? "");
+      setMbDeviceId(nextStatus.gslbDeviceId ?? "");
+      setMbAppId(nextStatus.appId ?? "");
+      setMbRegion(nextStatus.region ?? "");
       setMbUserAgent(nextStatus.userAgent);
+      setMbStreamUserAgent(nextStatus.streamUserAgent ?? "");
       setMbReferer(nextStatus.streamReferer);
+      setMbAdvancedOpen(false);
       pushToast("success", "Cleared saved MovieBox-Compatible API (Custom) configuration");
     } catch (err: unknown) {
       setMbError(err instanceof Error ? err.message : String(err));
@@ -1071,7 +1107,7 @@ export function PluginsView() {
           onClick={() => setMbModalOpen(false)}
         >
           <div
-            className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] shadow-2xl"
+            className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[#27272a] px-5 py-3.5">
@@ -1101,11 +1137,11 @@ export function PluginsView() {
               <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
                 Requires an authorized compatible API endpoint you control or have permission to
                 access. This adapter is <strong>not</strong> automatically connected to the public
-                MovieBox service, and WinStream does not embed third-party signing secrets or spoof
-                device/IP identities. Secrets are saved in OS Credential Manager / Keychain on
-                Windows &amp; macOS (or an app-private encrypted file whose key sits in{" "}
-                <code className="font-mono">app_data_dir</code> on Android/Linux) and apply
-                immediately without restarting.
+                MovieBox service, and WinStream does not embed third-party signing secrets,
+                certificates, or salts. The main HMAC secret is saved in OS Credential Manager /
+                Keychain on Windows &amp; macOS (or an app-private encrypted file inside{" "}
+                <code className="font-mono">app_data_dir</code> on Android/Linux). Non-secret
+                protocol parameters are stored in <code className="font-mono">native_providers.json</code>.
               </p>
 
               {mbStatus?.configError && (
@@ -1131,22 +1167,124 @@ export function PluginsView() {
                 />
               </label>
 
-              <label className="space-y-1">
-                <span className="text-[12px] font-medium text-[#fafafa]">
-                  Signing Secret{" "}
-                  <span className="text-[11px] font-normal text-[#71717a]">
-                    ({mbStatus?.hasSecret ? "leave blank to keep current" : "required"})
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-[12px] font-medium text-[#fafafa]">
+                    Main HMAC Gateway Secret (<code className="font-mono text-[11px] text-[#a1a1aa]">x-tr-signature</code>){" "}
+                    <span className="text-[11px] font-normal text-[#71717a]">
+                      ({mbStatus?.hasSecret ? "blank keeps current" : "required"})
+                    </span>
                   </span>
-                </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={mbSecret}
-                  onChange={(e) => setMbSecret(e.target.value)}
-                  placeholder={mbStatus?.hasSecret ? "•••••••• (stored)" : "Enter signing key"}
-                  className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-                />
-              </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    value={mbSecret}
+                    onChange={(e) => setMbSecret(e.target.value)}
+                    placeholder={mbStatus?.hasSecret ? "•••••••• (stored)" : "Enter signing key"}
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[12px] font-medium text-[#fafafa]">Secret Encoding</span>
+                  <select
+                    value={mbEncoding}
+                    onChange={(e) =>
+                      setMbEncoding(e.target.value === "base64" ? "base64" : "utf8")
+                    }
+                    className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  >
+                    <option value="base64">base64</option>
+                    <option value="utf8">utf8</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="space-y-2.5 rounded-lg border border-[#27272a] bg-[#111114] p-3">
+                <div>
+                  <h3 className="text-[12px] font-semibold text-[#fafafa]">
+                    Client-Build Signing (<code className="font-mono text-[11px] text-[#a1a1aa]">X-Client-Build</code>)
+                  </h3>
+                  <p className="text-[11px] text-[#71717a]">
+                    Optional. Computes <code className="font-mono">MD5(cert_sha256 + salt + stamp)</code>.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-medium text-[#fafafa]">
+                      Certificate SHA-256{" "}
+                      <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                    </span>
+                    <input
+                      type="text"
+                      spellCheck={false}
+                      value={mbCertSha256}
+                      onChange={(e) => setMbCertSha256(e.target.value)}
+                      placeholder="64-char SHA-256 hex"
+                      className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-medium text-[#fafafa]">
+                      Build Tag Salt{" "}
+                      <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                    </span>
+                    <input
+                      type="text"
+                      spellCheck={false}
+                      value={mbBuildSalt}
+                      onChange={(e) => setMbBuildSalt(e.target.value)}
+                      placeholder="Build salt string"
+                      className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 rounded-lg border border-[#27272a] bg-[#111114] p-3">
+                <div>
+                  <h3 className="text-[12px] font-semibold text-[#fafafa]">
+                    GSLB Signature (<code className="font-mono text-[11px] text-[#a1a1aa]">X-Gslb-Sign</code>)
+                  </h3>
+                  <p className="text-[11px] text-[#71717a]">
+                    Optional. Sent when Package Name is set as{" "}
+                    <code className="font-mono">SHA256(package + SHA256(device_id))</code>.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-medium text-[#fafafa]">
+                      Package Name{" "}
+                      <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
+                    </span>
+                    <input
+                      type="text"
+                      spellCheck={false}
+                      value={mbPackageName}
+                      onChange={(e) => setMbPackageName(e.target.value)}
+                      placeholder="com.example.app"
+                      className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-medium text-[#fafafa]">
+                      Device ID{" "}
+                      <span className="text-[11px] font-normal text-[#71717a]">
+                        (auto 32-hex if blank)
+                      </span>
+                    </span>
+                    <input
+                      type="text"
+                      spellCheck={false}
+                      value={mbDeviceId}
+                      onChange={(e) => setMbDeviceId(e.target.value)}
+                      placeholder="Auto-generated per session"
+                      className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                    />
+                  </label>
+                </div>
+              </div>
 
               <div className="rounded-lg border border-[#27272a] bg-[#111114]">
                 <button
@@ -1156,7 +1294,7 @@ export function PluginsView() {
                   onClick={() => setMbAdvancedOpen((open) => !open)}
                   className="flex w-full items-center justify-between px-3 py-2 text-left text-[12px] font-medium text-[#a1a1aa] hover:text-[#fafafa]"
                 >
-                  <span>Advanced Options</span>
+                  <span>Advanced Options (App ID, Region, Headers)</span>
                   {mbAdvancedOpen ? (
                     <ChevronUp className="h-4 w-4 shrink-0" />
                   ) : (
@@ -1168,35 +1306,68 @@ export function PluginsView() {
                     id="mb-advanced-options"
                     className="space-y-3 border-t border-[#27272a] p-3"
                   >
-                    <label className="block space-y-1">
-                      <span className="text-[12px] font-medium text-[#fafafa]">
-                        Secret Encoding{" "}
-                        <span className="text-[11px] font-normal text-[#71717a]">
-                          (default: utf8)
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="block space-y-1">
+                        <span className="text-[12px] font-medium text-[#fafafa]">
+                          App ID{" "}
+                          <span className="text-[11px] font-normal text-[#71717a]">
+                            (<code className="font-mono">appid</code> header)
+                          </span>
                         </span>
-                      </span>
-                      <select
-                        value={mbEncoding}
-                        onChange={(e) =>
-                          setMbEncoding(e.target.value === "base64" ? "base64" : "utf8")
-                        }
-                        className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-                      >
-                        <option value="utf8">utf8</option>
-                        <option value="base64">base64</option>
-                      </select>
-                    </label>
+                        <input
+                          type="text"
+                          spellCheck={false}
+                          value={mbAppId}
+                          onChange={(e) => setMbAppId(e.target.value)}
+                          placeholder="Optional app ID"
+                          className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                        />
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-[12px] font-medium text-[#fafafa]">
+                          Region{" "}
+                          <span className="text-[11px] font-normal text-[#71717a]">
+                            (<code className="font-mono">region</code> header)
+                          </span>
+                        </span>
+                        <input
+                          type="text"
+                          spellCheck={false}
+                          value={mbRegion}
+                          onChange={(e) => setMbRegion(e.target.value)}
+                          placeholder="e.g. US"
+                          className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                        />
+                      </label>
+                    </div>
 
                     <label className="block space-y-1">
                       <span className="text-[12px] font-medium text-[#fafafa]">
                         User-Agent{" "}
+                        <span className="text-[11px] font-normal text-[#71717a]">(API gateway, optional)</span>
+                      </span>
+                      <input
+                        type="text"
+                        spellCheck={false}
+                        value={mbUserAgent}
+                        onChange={(e) => setMbUserAgent(e.target.value)}
+                        placeholder="WinStream/..."
+                        className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-[#fafafa]">
+                        Stream Playback User-Agent{" "}
                         <span className="text-[11px] font-normal text-[#71717a]">(optional)</span>
                       </span>
                       <input
                         type="text"
-                        value={mbUserAgent}
-                        onChange={(e) => setMbUserAgent(e.target.value)}
-                        placeholder="WinStream/..."
+                        spellCheck={false}
+                        value={mbStreamUserAgent}
+                        onChange={(e) => setMbStreamUserAgent(e.target.value)}
+                        placeholder="ExoPlayerLib/2.19.1"
                         className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-2.5 font-mono text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
                       />
                     </label>
@@ -1208,6 +1379,7 @@ export function PluginsView() {
                       </span>
                       <input
                         type="text"
+                        spellCheck={false}
                         value={mbReferer}
                         onChange={(e) => setMbReferer(e.target.value)}
                         placeholder="https://example.com/"
