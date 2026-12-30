@@ -10,9 +10,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
-import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
 import { MediaGrid } from "../components/MediaGrid";
-import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
 import {
   deleteDownload,
   formatBytes,
@@ -27,9 +25,8 @@ import { formatSimklStatusLabel } from "../lib/format";
 import {
   listProviders,
   type ProviderInfo,
-  type ProviderMediaItem,
 } from "../lib/tauriApi";
-import { useAppStore } from "../store/useAppStore";
+import { useAppActivity, useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
 import {
   EXTENSIONS_UPDATED_EVENT,
@@ -57,17 +54,18 @@ export function LibraryView() {
     library,
     repositories,
     simklStatus,
-    simklSyncState,
     setSimklModalOpen,
     syncSimkl,
     setActiveView,
     playCatalogItem,
     playStreamRequest,
     openDetail,
+    openProviderDetail,
+    openExtensionDetail,
     updateSimklItemStatus,
-    playingItemId,
     pushToast,
   } = useAppStore();
+  const { simklSyncState, playingItemId } = useAppActivity();
   const {
     activeSyncProfile,
     activeProfilePlaylists,
@@ -79,16 +77,6 @@ export function LibraryView() {
   const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [installedExtensions, setInstalledExtensions] = useState<ExtInstalledEntry[]>([]);
-  const [selectedProviderDetail, setSelectedProviderDetail] = useState<{
-    provider: ProviderInfo;
-    item: ProviderMediaItem;
-  } | null>(null);
-  const [selectedExtDetail, setSelectedExtDetail] = useState<{
-    extension: ExtInstalledEntry;
-    itemUrl: string;
-    itemTitle: string;
-    itemPoster?: string;
-  } | null>(null);
 
   useEffect(() => {
     void listProviders()
@@ -219,11 +207,9 @@ export function LibraryView() {
         );
         return;
       }
-      setSelectedExtDetail({
-        extension: ext,
-        itemUrl: entry.media_id,
-        itemTitle: entry.title,
+      openExtensionDetail(ext, entry.media_id, entry.title, {
         itemPoster: entry.poster_url ?? undefined,
+        backLabel: "Back to Library",
       });
       return;
     }
@@ -240,9 +226,9 @@ export function LibraryView() {
         kind: "json_rest",
       };
       const lowerType = entry.media_type.toLowerCase();
-      setSelectedProviderDetail({
+      openProviderDetail(
         provider,
-        item: {
+        {
           id: entry.media_id,
           title: entry.title,
           poster: entry.poster_url ?? "",
@@ -251,7 +237,8 @@ export function LibraryView() {
               ? "tv"
               : "movie",
         },
-      });
+        { backLabel: "Back to Library" }
+      );
       return;
     }
 
@@ -340,30 +327,6 @@ export function LibraryView() {
       </div>
     );
   };
-
-  if (selectedExtDetail) {
-    return (
-      <ExtensionDetailPanel
-        extension={selectedExtDetail.extension}
-        itemUrl={selectedExtDetail.itemUrl}
-        itemTitle={selectedExtDetail.itemTitle}
-        itemPoster={selectedExtDetail.itemPoster}
-        backLabel="Back to Library"
-        onBack={() => setSelectedExtDetail(null)}
-      />
-    );
-  }
-
-  if (selectedProviderDetail) {
-    return (
-      <ProviderDetailPanel
-        provider={selectedProviderDetail.provider}
-        item={selectedProviderDetail.item}
-        backLabel="Back to Library"
-        onBack={() => setSelectedProviderDetail(null)}
-      />
-    );
-  }
 
   return (
     <section aria-labelledby="library-heading" className="space-y-5">

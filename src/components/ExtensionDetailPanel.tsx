@@ -1,5 +1,17 @@
-import { ArrowLeft, Check, Film, Loader2, Play, Star, Tv } from "lucide-react";
+import {
+  ArrowLeft,
+  Bookmark,
+  Check,
+  ExternalLink,
+  Film,
+  Loader2,
+  Play,
+  Search,
+  Star,
+  Tv,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { openInExternalAndroidPlayer } from "../lib/androidPlayer";
 import {
   inferExtStreamType,
   mapExtVideoToStreamSource,
@@ -11,7 +23,9 @@ import {
   markEpisodeWatched,
   type EnrichedMetadata,
 } from "../lib/features";
-import { formatProgressPct, formatSeconds } from "../lib/format";
+import { formatProgressPct, formatSeconds, formatSimklStatusLabel } from "../lib/format";
+import { isAndroidPlatform } from "../lib/platform";
+import { parseProviderYear } from "../lib/providerHelpers";
 import {
   extGetDetail,
   extGetVideoList,
@@ -20,9 +34,19 @@ import {
   type ExtInstalledEntry,
   type ExtVideoSource,
 } from "../types/extensions";
-import type { StreamSource } from "../types/media";
+import type { SimklStatus, StreamSource } from "../types/media";
 import { useAppStore } from "../store/useAppStore";
+import { useSyncStore } from "../store/useSyncStore";
+import { CrossSourceFallbackBox } from "./CrossSourceFallbackBox";
 import { PlaylistPickerButton } from "./PlaylistPickerButton";
+
+const SIMKL_STATUS_OPTIONS: SimklStatus[] = [
+  "watching",
+  "plantowatch",
+  "completed",
+  "hold",
+  "dropped",
+];
 
 interface ExtensionDetailPanelProps {
   extension: ExtInstalledEntry;
@@ -43,12 +67,29 @@ export function ExtensionDetailPanel({
   backLabel = "Back",
   onBack,
 }: ExtensionDetailPanelProps) {
-  const { history, playStreamRequest, refreshAll, pushToast } = useAppStore();
+  const {
+    history,
+    simklStatus,
+    setSimklModalOpen,
+    updateSimklItemStatus,
+    playStreamRequest,
+    searchAcrossSources,
+    refreshAll,
+    pushToast,
+  } = useAppStore();
+  const {
+    activeSyncProfile,
+    activeProfilePlaylists,
+    upsertSyncedPlaylistItem,
+    softDeleteSyncedPlaylistItem,
+    setSyncModalOpen,
+  } = useSyncStore();
 
   const pluginId = `ext:${extension.id}`;
 
   const [detail, setDetail] = useState<ExtDetail | null>(null);
   const [enriched, setEnriched] = useState<EnrichedMetadata | null>(null);
+  const [simklSelectedStatus, setSimklSelectedStatus] = useState<SimklStatus | "">("");
   const [loadingDetail, setLoadingDetail] = useState(true);
   const [detailError, setDetailError] = useState<string | null>(null);
 
@@ -63,6 +104,7 @@ export function ExtensionDetailPanel({
     setDetailError(null);
     setDetail(null);
     setEnriched(null);
+    setSimklSelectedStatus("");
     setSelectedEpisode(null);
     setVideos([]);
     setVideoError(null);
@@ -173,7 +215,7 @@ export function ExtensionDetailPanel({
     }
   };
 
-  const handlePlay = async (source: ExtVideoSource) => {
+  const handlePlay = async (source: ExtVideoSource, forceExternal = false) => {
     const mappedSources: StreamSource[] = videos.map(mapExtVideoToStreamSource);
     const sourceMapped = mapExtVideoToStreamSource(source);
 
@@ -226,6 +268,7 @@ export function ExtensionDetailPanel({
           externalIds: enriched?.imdbId ? { imdbId: enriched.imdbId } : {},
         },
         {
+          forceExternal,
           sources: mappedSources,
           episodes: mappedEpisodes,
         }
@@ -235,12 +278,89 @@ export function ExtensionDetailPanel({
     }
   };
 
+  const selectedEpIdx = selectedEpisode
+    ? (detail?.episodes ?? []).findIndex((e) => e.url === selectedEpisode.url)
+    : -1;
+  const selectedEpNumber =
+    selectedEpisode && selectedEpIdx >= 0
+      ? parseExtEpisodeNumber(selectedEpisode.name, selectedEpIdx)
+      : undefined;
+
+  const handlePlayAlternativeSource = async (
+    source: StreamSource,
+    allSources: StreamSource[],
+    forceExternal = false
+  ) => {
+    try {
+      await playStreamRequest(
+        {
+          pluginId,
+          pluginName: extension.name,
+          itemId: itemUrl,
+          title: displayTitle,
+          episodeKey: selectedEpisode?.url,
+          episodeTitle: selectedEpisode?.name,
+          seasonNumber: selectedEpNumber ? 1 : undefined,
+          episodeNumber: selectedEpNumber,
+          category: "anime",
+          streamUrl: source.url,
+          streamType: source.streamType,
+          quality: source.quality,
+          posterUrl: detail?.posterUrl || itemPoster,
+          resumeSecs,
+          headers: source.headers,
+          subtitles: source.subtitles,
+          externalIds: enriched?.imdbId ? { imdbId: enriched.imdbId } : {},
+        },
+        {
+          forceExternal,
+          sources: allSources,
+        }
+      );
+    } catch (err: unknown) {
+      pushToast("error", "Playback failed", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const favoriteEntry = useMemo(
+    () =>
+      activeProfilePlaylists.find(
+        (entry) =>
+          entry.playlist_name === "Favorites" &&
+          entry.provider_id === pluginId &&
+          entry.media_id === itemUrl
+      ) ?? null,
+    [activeProfilePlaylists, itemUrl, pluginId]
+  );
+
+  const handleToggleFavorite = () => {
+    if (!activeSyncProfile) {
+      pushToast("info", "Sign in to save favorites");
+      setSyncModalOpen(true);
+      return;
+    }
+    if (favoriteEntry) {
+      softDeleteSyncedPlaylistItem(favoriteEntry.id);
+      pushToast("info", "Removed from Favorites");
+    } else {
+      upsertSyncedPlaylistItem({
+        playlist_name: "Favorites",
+        provider_id: pluginId,
+        media_id: itemUrl,
+        title: displayTitle,
+        poster_url: detail?.posterUrl || itemPoster || null,
+        media_type: "anime",
+      });
+      pushToast("success", "Saved to Favorites");
+    }
+  };
+
   return (
     <div className="space-y-5">
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23] sm:h-8"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
         <span>{backLabel}</span>
@@ -317,17 +437,61 @@ export function ExtensionDetailPanel({
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             {videos.length > 0 && videos[0] && (
-              <button
-                type="button"
-                onClick={() => void handlePlay(videos[0]!)}
-                className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-4 text-[13px] font-semibold text-white hover:bg-[#4f46e5]"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                <span>
-                  {resumeSecs ? `Resume (${formatSeconds(resumeSecs)})` : "Play"}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handlePlay(videos[0]!, false)}
+                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-4 text-[13px] font-semibold text-white hover:bg-[#4f46e5]"
+                >
+                  <Play className="h-4 w-4 fill-current" />
+                  <span>
+                    {resumeSecs ? `Resume (${formatSeconds(resumeSecs)})` : "Play"}
+                  </span>
+                </button>
+                {isAndroidPlatform() ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ok = openInExternalAndroidPlayer(
+                        videos[0]!.url,
+                        displayTitle,
+                        inferExtStreamType(videos[0]!.url)
+                      );
+                      if (!ok) {
+                        pushToast("info", "No external player app handled this stream");
+                      }
+                    }}
+                    title="Open stream in VLC, mpv-android, or MX Player"
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>External Player</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handlePlay(videos[0]!, true)}
+                    title="Open stream directly in external mpv window"
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Open in mpv</span>
+                  </button>
+                )}
+              </>
             )}
+            <button
+              type="button"
+              onClick={handleToggleFavorite}
+              className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3.5 text-[12px] font-medium transition-colors ${
+                favoriteEntry
+                  ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-200"
+                  : "border-[#27272a] bg-[#18181b] text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+              }`}
+            >
+              <Bookmark className={`h-4 w-4 ${favoriteEntry ? "fill-current" : ""}`} />
+              <span>{favoriteEntry ? "Favorited" : "Favorite"}</span>
+            </button>
             <PlaylistPickerButton
               providerId={pluginId}
               mediaId={itemUrl}
@@ -335,6 +499,52 @@ export function ExtensionDetailPanel({
               posterUrl={detail?.posterUrl || itemPoster || null}
               mediaType="anime"
             />
+            <button
+              type="button"
+              onClick={() => searchAcrossSources(displayTitle)}
+              title="Search for this title across other providers and extensions"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+            >
+              <Search className="h-3.5 w-3.5 text-indigo-300" />
+              <span>Other Sources</span>
+            </button>
+            {simklStatus.connected ? (
+              enriched?.imdbId && (
+                <select
+                  aria-label="Simkl list status"
+                  value={simklSelectedStatus}
+                  onChange={(e) => {
+                    const val = e.target.value as SimklStatus | "";
+                    setSimklSelectedStatus(val);
+                    if (val && enriched.imdbId) {
+                      void updateSimklItemStatus(
+                        { imdbId: enriched.imdbId },
+                        displayTitle,
+                        parseProviderYear(enriched.year),
+                        "anime",
+                        val
+                      );
+                    }
+                  }}
+                  className="h-10 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                >
+                  <option value="">Set Simkl Status...</option>
+                  {SIMKL_STATUS_OPTIONS.map((st) => (
+                    <option key={st} value={st}>
+                      Simkl: {formatSimklStatusLabel(st)}
+                    </option>
+                  ))}
+                </select>
+              )
+            ) : (
+              <button
+                type="button"
+                onClick={() => setSimklModalOpen(true)}
+                className="inline-flex h-10 items-center rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-zinc-300 hover:border-[#3f3f46] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+              >
+                Connect Simkl
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -386,20 +596,66 @@ export function ExtensionDetailPanel({
                         {src.url}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handlePlay(src)}
-                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
-                    >
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      <span>Play</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handlePlay(src, false)}
+                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5] sm:h-8"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        <span>Play</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isAndroidPlatform()) {
+                            const ok = openInExternalAndroidPlayer(
+                              src.url,
+                              displayTitle,
+                              inferExtStreamType(src.url)
+                            );
+                            if (!ok) {
+                              pushToast("info", "No external player app handled this stream");
+                            }
+                          } else {
+                            void handlePlay(src, true);
+                          }
+                        }}
+                        title={
+                          isAndroidPlatform()
+                            ? "Open in external Android player"
+                            : "Open directly in external mpv window"
+                        }
+                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23] sm:h-8"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>{isAndroidPlatform() ? "External" : "mpv"}</span>
+                      </button>
+                    </div>
                   </div>
                 );
               })}
             </div>
           )}
         </div>
+      )}
+
+      {!loadingDetail && (
+        <CrossSourceFallbackBox
+          excludePluginId={pluginId}
+          title={displayTitle}
+          year={parseProviderYear(enriched?.year)}
+          category="anime"
+          imdbId={enriched?.imdbId ?? undefined}
+          season={selectedEpNumber ? 1 : undefined}
+          episode={selectedEpNumber}
+          highlightReason={
+            !loadingVideos && selectedEpisode && videos.length === 0 ? "empty" : null
+          }
+          resetKey={`${extension.id}:${itemUrl}:${selectedEpisode?.url ?? ""}`}
+          onPlaySource={handlePlayAlternativeSource}
+          onSearchOtherSources={() => searchAcrossSources(displayTitle)}
+        />
       )}
 
       {detail && detail.episodes.length > 0 && (
@@ -457,7 +713,7 @@ export function ExtensionDetailPanel({
                     onClick={() => void handleMarkEpisodeWatched(ep, idx)}
                     title={h?.completed ? "Watched" : "Mark as watched"}
                     aria-label={`Mark ${ep.name} watched`}
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors sm:h-7 sm:w-7 ${
                       h?.completed
                         ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                         : "border-[#27272a] bg-[#111114] text-[#71717a] hover:border-emerald-500/40 hover:text-emerald-300"

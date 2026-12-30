@@ -127,6 +127,12 @@
     background-color: #3f3f46;
   }
 
+  @media (hover: none), (pointer: coarse) {
+    .touch-reveal {
+      opacity: 1 !important;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

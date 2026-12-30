@@ -1,6 +1,6 @@
 import { Languages, Loader2 } from "lucide-react";
 import { UNTAGGED_LANGUAGE_FILTER } from "../lib/languages";
-import { useAppStore } from "../store/useAppStore";
+import { useAppActivity, useAppStore } from "../store/useAppStore";
 
 /**
  * Displays a compact action bar when filtering by a specific language while
@@ -13,9 +13,9 @@ export function LanguageFilterBanner() {
     untaggedLanguageCount,
     includeUntaggedInLanguageFilter,
     setIncludeUntaggedInLanguageFilter,
-    languageScanProgress,
     detectCatalogLanguages,
   } = useAppStore();
+  const { languageScanProgress } = useAppActivity();
 
   if (
     languageFilter === "all" ||

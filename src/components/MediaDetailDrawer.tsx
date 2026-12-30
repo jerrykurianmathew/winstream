@@ -21,6 +21,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { sortStreamSourcesByPreferredQuality, startDownload } from "../lib/features";
 import { formatProgressPct, formatSeconds, formatSimklStatusLabel } from "../lib/format";
+import { matchSeasonEpisodeIndex } from "../lib/historyDetail";
 import { PlaylistPickerButton } from "./PlaylistPickerButton";
 import {
   classifyStreamSubDub,
@@ -32,7 +33,7 @@ import {
 import { openInExternalAndroidPlayer } from "../lib/androidPlayer";
 import { getMediaDetail, parseIpcError, resolveMediaStreams } from "../lib/tauri";
 import { isAndroidPlatform } from "../lib/platform";
-import { useAppStore } from "../store/useAppStore";
+import { useAppActivity, useAppStore } from "../store/useAppStore";
 import type {
   AudioPreference,
   EpisodeDetail,
@@ -55,9 +56,8 @@ export function MediaDetailDrawer() {
     detailTarget,
     closeDetail,
     setActiveView,
+    searchAcrossSources,
     playStreamRequest,
-    setLaunchingPlayback,
-    playingItemId,
     catalog,
     history,
     settings,
@@ -69,6 +69,7 @@ export function MediaDetailDrawer() {
     setSimklModalOpen,
     updateSimklItemStatus,
   } = useAppStore();
+  const { setLaunchingPlayback, playingItemId } = useAppActivity();
 
   const [detail, setDetail] = useState<MediaDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -81,6 +82,7 @@ export function MediaDetailDrawer() {
   const [retryingSources, setRetryingSources] = useState(false);
   const [episodeFilter, setEpisodeFilter] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const scrolledToTargetEpRef = useRef<string | null>(null);
   const catalogRef = useRef(catalog);
   catalogRef.current = catalog;
 
@@ -89,6 +91,7 @@ export function MediaDetailDrawer() {
     setResolvingPrimary(false);
     setRetryingSources(false);
     setEpisodeFilter("");
+    scrolledToTargetEpRef.current = null;
     if (!detailTarget) {
       setDetail(null);
       setErrorMsg(null);
@@ -108,8 +111,11 @@ export function MediaDetailDrawer() {
         const res = await getMediaDetail(detailTarget.pluginId, detailTarget.itemId);
         if (active) {
           setDetail(res);
+          const targeted = matchSeasonEpisodeIndex(res.seasons, detailTarget.episodeKey);
           const firstRegularIdx = res.seasons.findIndex((s) => s.seasonNumber >= 1);
-          setSelectedSeasonIdx(firstRegularIdx >= 0 ? firstRegularIdx : 0);
+          setSelectedSeasonIdx(
+            targeted ? targeted.seasonIndex : firstRegularIdx >= 0 ? firstRegularIdx : 0
+          );
           const fetchedLangs = res.item.audioLanguages ?? [];
           if (fetchedLangs.length > 0) {
             const existing = catalogRef.current.find(
@@ -215,10 +221,31 @@ export function MediaDetailDrawer() {
     }));
   }, [detail, itemHistory]);
 
-  // Smart target: resume in-progress episode, else next after last completed, else first unwatched
+  // Smart target: explicit target episode from History/Continue Watching, else resume in-progress, next after completed, or first unwatched
+  const targetedEpisodeKey = useMemo(() => {
+    if (!detailTarget?.episodeKey) return null;
+    return matchSeasonEpisodeIndex(mergedSeasons, detailTarget.episodeKey)?.episode.episodeKey ?? null;
+  }, [detailTarget?.episodeKey, mergedSeasons]);
+
+  useEffect(() => {
+    if (!detail || !targetedEpisodeKey || scrolledToTargetEpRef.current === targetedEpisodeKey) {
+      return;
+    }
+    const safeKey = targetedEpisodeKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const el = rootRef.current?.querySelector(`[data-episode-key="${safeKey}"]`);
+    if (el instanceof HTMLElement) {
+      scrolledToTargetEpRef.current = targetedEpisodeKey;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [detail, selectedSeasonIdx, targetedEpisodeKey]);
+
   const primaryEpisode = useMemo<EpisodeDetail | null>(() => {
     const all = mergedSeasons.flatMap((s) => s.episodes);
     if (all.length === 0) return null;
+    if (targetedEpisodeKey) {
+      const explicit = all.find((e) => e.episodeKey === targetedEpisodeKey);
+      if (explicit) return explicit;
+    }
     const lastKey = itemHistory.find((h) => h.episodeKey)?.episodeKey;
     if (lastKey) {
       const idx = all.findIndex((e) => e.episodeKey === lastKey);
@@ -237,7 +264,7 @@ export function MediaDetailDrawer() {
       all[0] ??
       null
     );
-  }, [itemHistory, mergedSeasons]);
+  }, [itemHistory, mergedSeasons, targetedEpisodeKey]);
 
   const fallbackItem = useMemo(
     () =>
@@ -677,11 +704,11 @@ export function MediaDetailDrawer() {
         <button
           type="button"
           onClick={closeDetail}
-          aria-label="Back to catalog"
+          aria-label={detailTarget.backLabel ?? "Back to catalog"}
           className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[13px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
         >
           <ArrowLeft className="h-4 w-4" />
-          <span>Back</span>
+          <span>{detailTarget.backLabel ?? "Back"}</span>
         </button>
 
         <span className="truncate text-[12px] font-medium uppercase tracking-wider text-[#71717a]">
@@ -923,6 +950,16 @@ export function MediaDetailDrawer() {
                     mediaType={item.category}
                   />
 
+                  <button
+                    type="button"
+                    onClick={() => searchAcrossSources(item.title)}
+                    title="Search for this title across other providers and extensions"
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181b]/85 px-3.5 text-[12px] font-medium text-[#fafafa] backdrop-blur-sm transition-colors duration-150 hover:border-white/30 hover:bg-[#27272a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    <Search className="h-3.5 w-3.5 text-indigo-300" />
+                    <span>Other Sources</span>
+                  </button>
+
                   {(activeSource?.url ?? item.streamUrl) && (
                     <button
                       type="button"
@@ -1057,6 +1094,14 @@ export function MediaDetailDrawer() {
                   </p>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => searchAcrossSources(item.title)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#3f3f46] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-indigo-500/50 hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    <Search className="h-3.5 w-3.5 text-indigo-300" />
+                    <span>Other Sources</span>
+                  </button>
                   {detail.noStreamAddonsInstalled && (
                     <button
                       type="button"
@@ -1271,13 +1316,17 @@ export function MediaDetailDrawer() {
                         : 0;
                     const inProgress = !ep.completed && (pct > 0 || ep.positionSecs >= 10);
                     const isNextUp = primaryEpisode?.episodeKey === ep.episodeKey;
+                    const isTargeted = targetedEpisodeKey === ep.episodeKey;
                     return (
                       <div
                         key={ep.episodeKey}
+                        data-episode-key={ep.episodeKey}
                         className={`flex items-center justify-between gap-3 rounded-xl border p-3.5 ${
-                          isNextUp
-                            ? "border-indigo-500/40 bg-indigo-500/[0.06]"
-                            : "border-[#27272a] bg-[#18181b]"
+                          isTargeted
+                            ? "border-indigo-500/60 bg-indigo-500/[0.08] ring-1 ring-indigo-400/70"
+                            : isNextUp
+                              ? "border-indigo-500/40 bg-indigo-500/[0.06]"
+                              : "border-[#27272a] bg-[#18181b]"
                         }`}
                       >
                         <div className="min-w-0 flex-1">

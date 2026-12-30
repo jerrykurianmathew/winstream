@@ -409,9 +409,10 @@ fn parse_subject_item(s: &Value) -> Option<ProviderMediaItem> {
         .get("subjectId")
         .or_else(|| inner.get("id"))
         .and_then(value_id_str)?;
-    let title = extract_title_str(inner)
-        .or_else(|| extract_title_str(s))
-        .unwrap_or_else(|| "Unknown".to_string());
+    let title = extract_title_str(inner).or_else(|| extract_title_str(s))?;
+    if title.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
     let has_series_counts = inner
         .get("episodeCount")
         .or_else(|| inner.get("seasonCount"))
@@ -424,7 +425,7 @@ fn parse_subject_item(s: &Value) -> Option<ProviderMediaItem> {
         .or_else(|| inner.get("subject_type"))
         .and_then(num_i64)
         .unwrap_or(if has_series_counts { 2 } else { 1 });
-    if stype == 10 {
+    if !matches!(stype, 1 | 2) {
         return None;
     }
     let year = inner
@@ -509,6 +510,38 @@ fn collect_subject_items_with_section(
             }
         }
         Value::Object(map) => {
+            if let Some(row_type) = map
+                .get("type")
+                .or_else(|| map.get("dataType"))
+                .or_else(|| map.get("moduleType"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                const SKIPPED_ROW_TYPES: &[&str] = &[
+                    "SPORT_LIVE",
+                    "SPORTS",
+                    "MUSIC",
+                    "GAME",
+                    "MINI_GAME",
+                    "AD",
+                    "ADVERT",
+                    "FILTER",
+                    "CATEGORY",
+                    "RANK_TAB",
+                    "LINK",
+                    "SHORT_TV",
+                    "REELS",
+                    "NOVEL",
+                    "BOOK",
+                    "AUDIO",
+                ];
+                if SKIPPED_ROW_TYPES
+                    .iter()
+                    .any(|skipped| row_type.eq_ignore_ascii_case(skipped))
+                {
+                    return;
+                }
+            }
             let mut descended = false;
             if let Some(sub) = map.get("subject").filter(|v| v.is_object()) {
                 if let Some(mut item) = parse_subject_item(sub) {
@@ -1162,7 +1195,7 @@ pub fn parse_play_info_with_notices(
     (out, recoverable_notices)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn parse_play_info_json(
     payload: &Value,
     referer: &str,
@@ -1317,25 +1350,6 @@ pub fn parse_resource_items_with_referer(
     }
 
     (entries, recoverable_notices)
-}
-
-#[allow(dead_code)]
-pub fn parse_resource_items_json(
-    payload: &Value,
-    target_season: u32,
-    target_episode: u32,
-    user_agent: Option<&str>,
-    allow_private: bool,
-) -> (Vec<ParsedStreamEntry>, Vec<(String, String)>) {
-    parse_resource_items_with_referer(
-        payload,
-        target_season,
-        target_episode,
-        "",
-        user_agent,
-        None,
-        allow_private,
-    )
 }
 
 pub fn parse_resource_detectors_json(
@@ -1816,6 +1830,51 @@ mod tests {
         assert_eq!(feed[2].section.as_deref(), Some("Top Series"));
         assert_eq!(feed[3].id, "4");
         assert_eq!(feed[3].section, None);
+    }
+
+    #[test]
+    fn filters_non_vod_subject_types_and_operating_rows() {
+        let feed = parse_home_feed_json(&json!({
+            "data": {
+                "operatingList": [
+                    {
+                        "title": "Mixed Items",
+                        "subjects": [
+                            { "subjectId": "1", "title": "Valid Movie", "subjectType": 1 },
+                            { "subjectId": "2", "title": "Valid Series", "subjectType": 2 },
+                            { "subjectId": "3", "title": "Music Track", "subjectType": 3 },
+                            { "subjectId": "6", "title": "Short Clip", "subjectType": 6 },
+                            { "subjectId": "7", "title": "Other Item", "subjectType": 7 },
+                            { "subjectId": "10", "title": "Mini Game", "subjectType": 10 },
+                            { "subjectId": "11", "title": "Unknown", "subjectType": 1 },
+                            { "subjectId": "12", "title": "   ", "subjectType": 1 }
+                        ]
+                    },
+                    {
+                        "title": "Live Sports",
+                        "type": "SPORT_LIVE",
+                        "subjects": [{ "subjectId": "20", "title": "Match", "subjectType": 1 }]
+                    },
+                    {
+                        "title": "Music Row",
+                        "dataType": "MUSIC",
+                        "subjects": [{ "subjectId": "21", "title": "Album", "subjectType": 1 }]
+                    },
+                    {
+                        "title": "Promo",
+                        "moduleType": "AD",
+                        "subjects": [{ "subjectId": "22", "title": "Sponsor", "subjectType": 1 }]
+                    },
+                    {
+                        "title": "Short Drama",
+                        "type": "SHORT_TV",
+                        "subjects": [{ "subjectId": "23", "title": "Reel", "subjectType": 2 }]
+                    }
+                ]
+            }
+        }));
+        let ids: Vec<&str> = feed.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2"]);
     }
 
     #[test]

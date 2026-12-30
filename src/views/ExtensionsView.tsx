@@ -23,6 +23,11 @@ import {
   toggleSelectAllVisible,
   toggleSelection,
 } from "../lib/selection";
+import {
+  HOME_PREFS_UPDATED_EVENT,
+  getHideNsfw,
+  setHideNsfw as persistHideNsfw,
+} from "../lib/homePreferences";
 import { useAppStore } from "../store/useAppStore";
 import {
   extAddRepo,
@@ -85,7 +90,12 @@ export function ExtensionsView() {
   const [installed, setInstalled] = useState<ExtInstalledEntry[]>([]);
   const [catalog, setCatalog] = useState<ExtCatalogEntry[]>([]);
   const [repoInput, setRepoInput] = useState("");
-  const [hideNsfw, setHideNsfw] = useState(true);
+  const [hideNsfw, setHideNsfw] = useState<boolean>(() => getHideNsfw());
+  useEffect(() => {
+    const syncPrefs = () => setHideNsfw(getHideNsfw());
+    window.addEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
+    return () => window.removeEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
+  }, []);
   const [catalogQuery, setCatalogQuery] = useState("");
   const [installedQuery, setInstalledQuery] = useState("");
   const [catalogKindFilter, setCatalogKindFilter] = useState<"all" | "mangayomi" | "nuvio">("all");
@@ -1209,7 +1219,11 @@ export function ExtensionsView() {
           <input
             type="checkbox"
             checked={hideNsfw}
-            onChange={(e) => setHideNsfw(e.target.checked)}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setHideNsfw(checked);
+              persistHideNsfw(checked);
+            }}
             className="h-4 w-4 accent-indigo-500"
           />
           <span>Hide NSFW</span>

@@ -327,7 +327,7 @@ pub fn parse_short_proxy_path(raw_path: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn parse_short_proxy_token(raw_path: &str) -> Option<&str> {
     parse_short_proxy_path(raw_path).map(|(tok, _)| tok)
 }

@@ -21,10 +21,23 @@ import {
   providerQualityRank,
   resolveEpisodeStreamSources,
 } from "../lib/episodeStreams";
-import { fetchSkipTimes } from "../lib/features";
+import { fetchSkipTimes, markEpisodeWatched } from "../lib/features";
 import { isWindowsPlatform } from "../lib/platform";
-import { getStreams, mapProviderStreamToStreamSource } from "../lib/tauriApi";
-import { extGetDetail, extGetVideoList } from "../types/extensions";
+import { cleanSearchTitle } from "../lib/contentFilter";
+import { parseSeasonEpisodeKey, resolveHistoryDetailTarget } from "../lib/historyDetail";
+import {
+  getStreams,
+  listProviders,
+  mapProviderStreamToStreamSource,
+  type ProviderInfo,
+  type ProviderMediaItem,
+} from "../lib/tauriApi";
+import {
+  extGetDetail,
+  extGetVideoList,
+  extListInstalled,
+  type ExtInstalledEntry,
+} from "../types/extensions";
 import {
   addRepoFromJson,
   addRepoFromUrl,
@@ -87,14 +100,66 @@ import type {
   SimklStatus,
   StorageDiagnostics,
   StreamSource,
+  ToastAction,
   ToastItem,
   WatchHistoryEntry,
 } from "../types/media";
+
+export interface CatalogDetailTarget {
+  pluginId: string;
+  itemId: string;
+  episodeKey?: string;
+  backLabel?: string;
+}
+
+export interface OpenDetailOptions {
+  episodeKey?: string;
+  backLabel?: string;
+}
+
+export type GlobalSecondaryDetail =
+  | {
+      kind: "provider";
+      provider: ProviderInfo;
+      item: ProviderMediaItem;
+      initialEpisodeKey?: string;
+      backLabel: string;
+      relatedItems?: ProviderMediaItem[];
+    }
+  | {
+      kind: "extension";
+      extension: ExtInstalledEntry;
+      itemUrl: string;
+      itemTitle: string;
+      itemPoster?: string;
+      initialEpisodeKey?: string;
+      backLabel: string;
+    };
+
+export interface OpenProviderDetailOptions {
+  initialEpisodeKey?: string;
+  backLabel?: string;
+  relatedItems?: ProviderMediaItem[];
+}
+
+export interface OpenExtensionDetailOptions {
+  itemPoster?: string;
+  initialEpisodeKey?: string;
+  backLabel?: string;
+}
 
 export interface LaunchingPlaybackState {
   title: string;
   subtitle?: string;
   stage: string;
+}
+
+export interface AppActivityContextValue {
+  playingItemId: string | null;
+  launchingPlayback: LaunchingPlaybackState | null;
+  languageScanProgress: LanguageScanProgressEvent | null;
+  simklSyncState: "idle" | "syncing" | "error" | "offline";
+  setLaunchingPlayback: (state: LaunchingPlaybackState | null) => void;
 }
 
 interface PlayOptions {
@@ -121,7 +186,6 @@ interface AppStoreValue {
   availableLanguages: LanguageFilterOption[];
   untaggedLanguageCount: number;
   includeUntaggedInLanguageFilter: boolean;
-  languageScanProgress: LanguageScanProgressEvent | null;
   repositories: RepositorySummary[];
   catalog: CatalogItem[];
   history: WatchHistoryEntry[];
@@ -129,12 +193,10 @@ interface AppStoreValue {
   settings: AppSettings;
   mpvStatus: MpvStatus;
   simklStatus: SimklAccountStatus;
-  simklSyncState: "idle" | "syncing" | "error" | "offline";
   diagnostics: StorageDiagnostics;
-  playingItemId: string | null;
-  launchingPlayback: LaunchingPlaybackState | null;
   activePlayback: ActivePlaybackSession | null;
-  detailTarget: { pluginId: string; itemId: string } | null;
+  detailTarget: CatalogDetailTarget | null;
+  secondaryDetailTarget: GlobalSecondaryDetail | null;
   mpvDialogOpen: boolean;
   addRepoModalOpen: boolean;
   simklModalOpen: boolean;
@@ -147,10 +209,22 @@ interface AppStoreValue {
   setLanguageFilter: (lang: string) => void;
   setIncludeUntaggedInLanguageFilter: (include: boolean) => void;
   setProviderLanguageItems: (items: CatalogItem[]) => void;
-  setLaunchingPlayback: (state: LaunchingPlaybackState | null) => void;
   resetFilters: () => void;
+  searchAcrossSources: (rawTitle: string) => void;
   detectCatalogLanguages: () => Promise<void>;
-  openDetail: (pluginId: string, itemId: string) => void;
+  openDetail: (pluginId: string, itemId: string, options?: OpenDetailOptions) => void;
+  openProviderDetail: (
+    provider: ProviderInfo,
+    item: ProviderMediaItem,
+    options?: OpenProviderDetailOptions
+  ) => void;
+  openExtensionDetail: (
+    extension: ExtInstalledEntry,
+    itemUrl: string,
+    itemTitle: string,
+    options?: OpenExtensionDetailOptions
+  ) => void;
+  openHistoryDetail: (entry: WatchHistoryEntry, backLabel: string) => Promise<void>;
   closeDetail: () => void;
   openBuiltInPlayer: (session: ActivePlaybackSession) => void;
   closeBuiltInPlayer: () => void;
@@ -158,7 +232,12 @@ interface AppStoreValue {
   setMpvDialogOpen: (open: boolean) => void;
   setAddRepoModalOpen: (open: boolean) => void;
   setSimklModalOpen: (open: boolean) => void;
-  pushToast: (variant: ToastItem["variant"], title: string, detail?: string) => void;
+  pushToast: (
+    variant: ToastItem["variant"],
+    title: string,
+    detail?: string,
+    action?: ToastAction
+  ) => void;
   dismissToast: (id: string) => void;
 
   refreshAll: () => Promise<void>;
@@ -166,6 +245,7 @@ interface AppStoreValue {
   playCatalogItem: (item: CatalogItem, forceExternal?: boolean) => Promise<void>;
   playStreamRequest: (request: PlayRequest, options?: PlayOptions) => Promise<void>;
   resumeHistoryItem: (entry: WatchHistoryEntry) => Promise<void>;
+  markHistoryItemWatched: (entry: WatchHistoryEntry) => Promise<void>;
   deleteHistoryItem: (historyId: string) => Promise<void>;
   clearAllHistory: () => Promise<void>;
   toggleItemFavorite: (pluginId: string, itemId: string) => Promise<boolean>;
@@ -226,6 +306,7 @@ const DEFAULT_DIAG: StorageDiagnostics = {
 };
 
 const AppStoreContext = createContext<AppStoreValue | null>(null);
+const AppActivityContext = createContext<AppActivityContextValue | null>(null);
 const SearchInputContext = createContext<SearchInputContextValue | null>(null);
 
 export function AppStoreProvider({ children }: { children: ReactNode }) {
@@ -257,9 +338,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [playingItemId, setPlayingItemId] = useState<string | null>(null);
   const [launchingPlayback, setLaunchingPlayback] = useState<LaunchingPlaybackState | null>(null);
   const [activePlayback, setActivePlayback] = useState<ActivePlaybackSession | null>(null);
-  const [detailTarget, setDetailTarget] = useState<{ pluginId: string; itemId: string } | null>(
-    null
-  );
+  const [detailTarget, setDetailTarget] = useState<CatalogDetailTarget | null>(null);
+  const [secondaryDetailTarget, setSecondaryDetailTarget] =
+    useState<GlobalSecondaryDetail | null>(null);
   const [mpvDialogOpen, setMpvDialogOpen] = useState(false);
   const [addRepoModalOpen, setAddRepoModalOpen] = useState(false);
   const [simklModalOpen, setSimklModalOpen] = useState(false);
@@ -270,11 +351,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const categoryRef = useRef(categoryFilter);
   const historyRef = useRef(history);
   const rawCatalogRef = useRef(rawCatalog);
+  const repositoriesRef = useRef(repositories);
   const libraryRef = useRef(library);
   queryRef.current = debouncedQuery;
   categoryRef.current = categoryFilter;
   historyRef.current = history;
   rawCatalogRef.current = rawCatalog;
+  repositoriesRef.current = repositories;
   libraryRef.current = library;
 
   const refreshCatalog = useCallback(async (q: string, cat: CategoryFilter) => {
@@ -529,17 +612,100 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [languageScanProgress, pushToast, refreshAll, untaggedLanguageCount]);
 
-  const openDetail = useCallback((pluginId: string, itemId: string) => {
-    setDetailTarget({ pluginId, itemId });
-  }, []);
+  const openDetail = useCallback(
+    (pluginId: string, itemId: string, options?: OpenDetailOptions) => {
+      setSecondaryDetailTarget(null);
+      setDetailTarget({
+        pluginId,
+        itemId,
+        episodeKey: options?.episodeKey,
+        backLabel: options?.backLabel,
+      });
+    },
+    []
+  );
+
+  const openHistoryDetail = useCallback(
+    async (entry: WatchHistoryEntry, backLabel: string) => {
+      let extensions: ExtInstalledEntry[] = [];
+      let providers: ProviderInfo[] = [];
+      if (entry.pluginId.startsWith("ext:")) {
+        try {
+          extensions = await extListInstalled();
+        } catch {
+          extensions = [];
+        }
+      } else if (entry.pluginId.startsWith("provider:")) {
+        try {
+          providers = await listProviders();
+        } catch {
+          providers = [];
+        }
+      }
+      const res = resolveHistoryDetailTarget(entry, {
+        extensions,
+        providers,
+        repositories: repositoriesRef.current,
+        catalog: rawCatalogRef.current,
+      });
+      if (res.kind === "extension") {
+        setDetailTarget(null);
+        setSecondaryDetailTarget({
+          kind: "extension",
+          extension: res.extension,
+          itemUrl: res.itemUrl,
+          itemTitle: res.itemTitle,
+          itemPoster: res.itemPoster,
+          initialEpisodeKey: res.initialEpisodeKey,
+          backLabel,
+        });
+        return;
+      }
+      if (res.kind === "provider") {
+        setDetailTarget(null);
+        setSecondaryDetailTarget({
+          kind: "provider",
+          provider: res.provider,
+          item: res.item,
+          initialEpisodeKey: res.initialEpisodeKey,
+          backLabel,
+        });
+        return;
+      }
+      if (res.kind === "catalog") {
+        setSecondaryDetailTarget(null);
+        setDetailTarget({
+          pluginId: res.pluginId,
+          itemId: res.itemId,
+          episodeKey: res.episodeKey,
+          backLabel,
+        });
+        return;
+      }
+      pushToast("info", res.title, res.detail, {
+        label: "Search Title",
+        onClick: () => {
+          setDetailTarget(null);
+          setSecondaryDetailTarget(null);
+          setSearchInputState(res.searchTitle);
+          startTransition(() => {
+            setActiveViewState("search");
+          });
+        },
+      });
+    },
+    [pushToast]
+  );
 
   const closeDetail = useCallback(() => {
     setDetailTarget(null);
+    setSecondaryDetailTarget(null);
   }, []);
 
   const setActiveView = useCallback((view: NavView) => {
     startTransition(() => {
       setDetailTarget(null);
+      setSecondaryDetailTarget(null);
       setActiveViewState(view);
     });
   }, []);
@@ -548,16 +714,19 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setSearchInputState(value);
     if (value.trim().length > 0) {
       setDetailTarget(null);
+      setSecondaryDetailTarget(null);
     }
   }, []);
 
   const setCategoryFilter = useCallback((cat: CategoryFilter) => {
     setDetailTarget(null);
+    setSecondaryDetailTarget(null);
     setCategoryFilterState(cat);
   }, []);
 
   const setLanguageFilter = useCallback((lang: string) => {
     setDetailTarget(null);
+    setSecondaryDetailTarget(null);
     setLanguageFilterState(lang);
   }, []);
 
@@ -1172,6 +1341,86 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     [playStreamRequest, settings.audioPreference, settings.preferredAudioLang]
   );
 
+  const openProviderDetail = useCallback(
+    (
+      provider: ProviderInfo,
+      item: ProviderMediaItem,
+      options?: OpenProviderDetailOptions
+    ) => {
+      setDetailTarget(null);
+      setSecondaryDetailTarget({
+        kind: "provider",
+        provider,
+        item,
+        initialEpisodeKey: options?.initialEpisodeKey,
+        backLabel: options?.backLabel ?? "Back",
+        relatedItems: options?.relatedItems,
+      });
+    },
+    []
+  );
+
+  const openExtensionDetail = useCallback(
+    (
+      extension: ExtInstalledEntry,
+      itemUrl: string,
+      itemTitle: string,
+      options?: OpenExtensionDetailOptions
+    ) => {
+      setDetailTarget(null);
+      setSecondaryDetailTarget({
+        kind: "extension",
+        extension,
+        itemUrl,
+        itemTitle,
+        itemPoster: options?.itemPoster,
+        initialEpisodeKey: options?.initialEpisodeKey,
+        backLabel: options?.backLabel ?? "Back",
+      });
+    },
+    []
+  );
+
+  const searchAcrossSources = useCallback(
+    (rawTitle: string) => {
+      const cleaned = cleanSearchTitle(rawTitle);
+      setDetailTarget(null);
+      setSecondaryDetailTarget(null);
+      setSearchInput(cleaned);
+      setActiveView("search");
+    },
+    [setActiveView, setSearchInput]
+  );
+
+  const markHistoryItemWatched = useCallback(
+    async (entry: WatchHistoryEntry) => {
+      try {
+        const parsedEp = parseSeasonEpisodeKey(entry.episodeKey);
+        const synced = await markEpisodeWatched({
+          pluginId: entry.pluginId,
+          itemId: entry.itemId,
+          episodeKey: entry.episodeKey,
+          title: entry.title,
+          episodeTitle: entry.episodeTitle,
+          category: entry.category,
+          seasonNumber: parsedEp?.season,
+          episodeNumber: parsedEp?.episode,
+          posterUrl: entry.posterUrl,
+        });
+        const nextHistory = await listHistory();
+        setHistory(nextHistory);
+        pushToast(
+          "success",
+          "Marked as watched",
+          synced ? `${entry.title} · Synced to Simkl` : entry.title
+        );
+      } catch (err) {
+        pushToast("error", "Failed to mark watched", parseIpcError(err).message);
+      }
+    },
+    [pushToast]
+  );
+
   const deleteHistoryItem = useCallback(
     async (historyId: string) => {
       try {
@@ -1406,7 +1655,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       availableLanguages,
       untaggedLanguageCount,
       includeUntaggedInLanguageFilter,
-      languageScanProgress,
       repositories,
       catalog,
       history,
@@ -1414,12 +1662,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       settings,
       mpvStatus,
       simklStatus,
-      simklSyncState,
       diagnostics,
-      playingItemId,
-      launchingPlayback,
       activePlayback,
       detailTarget,
+      secondaryDetailTarget,
       mpvDialogOpen,
       addRepoModalOpen,
       simklModalOpen,
@@ -1432,10 +1678,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setLanguageFilter,
       setIncludeUntaggedInLanguageFilter,
       setProviderLanguageItems,
-      setLaunchingPlayback,
       resetFilters,
+      searchAcrossSources,
       detectCatalogLanguages,
       openDetail,
+      openProviderDetail,
+      openExtensionDetail,
+      openHistoryDetail,
       closeDetail,
       openBuiltInPlayer,
       closeBuiltInPlayer,
@@ -1451,6 +1700,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       playCatalogItem,
       playStreamRequest,
       resumeHistoryItem,
+      markHistoryItemWatched,
       deleteHistoryItem,
       clearAllHistory,
       toggleItemFavorite,
@@ -1479,7 +1729,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       availableLanguages,
       untaggedLanguageCount,
       includeUntaggedInLanguageFilter,
-      languageScanProgress,
       repositories,
       catalog,
       history,
@@ -1487,12 +1736,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       settings,
       mpvStatus,
       simklStatus,
-      simklSyncState,
       diagnostics,
-      playingItemId,
-      launchingPlayback,
       activePlayback,
       detailTarget,
+      secondaryDetailTarget,
       mpvDialogOpen,
       addRepoModalOpen,
       simklModalOpen,
@@ -1501,8 +1748,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setCategoryFilter,
       setLanguageFilter,
       resetFilters,
+      searchAcrossSources,
       detectCatalogLanguages,
       openDetail,
+      openProviderDetail,
+      openExtensionDetail,
+      openHistoryDetail,
       closeDetail,
       openBuiltInPlayer,
       closeBuiltInPlayer,
@@ -1514,6 +1765,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       playCatalogItem,
       playStreamRequest,
       resumeHistoryItem,
+      markHistoryItemWatched,
       deleteHistoryItem,
       clearAllHistory,
       toggleItemFavorite,
@@ -1531,6 +1783,17 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     ]
   );
 
+  const activityValue = useMemo<AppActivityContextValue>(
+    () => ({
+      playingItemId,
+      launchingPlayback,
+      languageScanProgress,
+      simklSyncState,
+      setLaunchingPlayback,
+    }),
+    [playingItemId, launchingPlayback, languageScanProgress, simklSyncState]
+  );
+
   const searchInputValue = useMemo<SearchInputContextValue>(
     () => ({
       searchInput,
@@ -1542,9 +1805,19 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   return (
     <SearchInputContext.Provider value={searchInputValue}>
-      <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>
+      <AppActivityContext.Provider value={activityValue}>
+        <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>
+      </AppActivityContext.Provider>
     </SearchInputContext.Provider>
   );
+}
+
+export function useAppActivity(): AppActivityContextValue {
+  const ctx = useContext(AppActivityContext);
+  if (!ctx) {
+    throw new Error("useAppActivity must be used inside AppStoreProvider");
+  }
+  return ctx;
 }
 
 export function useSearchInput(): SearchInputContextValue {

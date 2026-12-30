@@ -54,7 +54,8 @@ describe("providerHelpers", () => {
     expect(isSeriesMediaItem({ mediaType: "movie" })).toBe(false);
 
     expect(isAnimeMediaItem({ mediaType: "anime" })).toBe(true);
-    expect(isAnimeMediaItem({ mediaType: "series", genres: ["Animation", "Action"] })).toBe(true);
+    expect(isAnimeMediaItem({ mediaType: "series", genres: ["Animation", "Action"] })).toBe(false);
+    expect(isAnimeMediaItem({ mediaType: "series", genres: ["Anime", "Action"] })).toBe(true);
     expect(isAnimeMediaItem({ mediaType: "movie", section: "Featured Anime" })).toBe(true);
     expect(isAnimeMediaItem({ mediaType: "movie", genres: ["Drama"] })).toBe(false);
 

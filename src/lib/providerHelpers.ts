@@ -57,25 +57,28 @@ export function getFailedEndpointErrors(
     }));
 }
 
+export function parseProviderYear(value?: number | string | null): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (!value) return undefined;
+  const match = /\b(19|20)\d{2}\b/.exec(value);
+  return match ? Number(match[0]) : undefined;
+}
+
 export function isSeriesMediaItem(item: Pick<ProviderMediaItem, "mediaType">): boolean {
   const lower = item.mediaType.toLowerCase();
   return lower === "tv" || lower === "series";
 }
 
+const ANIME_TAG_PATTERN = /\b(anime|donghua|shonen|seinen|isekai|ova)\b/i;
+
 export function isAnimeMediaItem(
   item: Pick<ProviderMediaItem, "mediaType" | "genres" | "section">
 ): boolean {
   if (item.mediaType.toLowerCase() === "anime") return true;
-  if (
-    item.genres?.some((g) => {
-      const lower = g.toLowerCase();
-      return lower.includes("anime") || lower.includes("animation");
-    })
-  ) {
+  if (item.genres?.some((g) => ANIME_TAG_PATTERN.test(g))) {
     return true;
   }
-  const lowerSection = item.section?.toLowerCase() ?? "";
-  return lowerSection.includes("anime") || lowerSection.includes("animation");
+  return item.section ? ANIME_TAG_PATTERN.test(item.section) : false;
 }
 
 export function isLiveMediaItem(

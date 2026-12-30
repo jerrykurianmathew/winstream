@@ -32,6 +32,7 @@ import type {
   SimklStatus,
   SimklSyncStatusEvent,
   SimklSyncSummary,
+  StreamSource,
   WatchHistoryEntry,
 } from "../types/media";
 
@@ -355,6 +356,18 @@ export function onHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
 
 export function testDnsMode(dnsMode: DnsMode): Promise<string> {
   return callCommand<string>("test_dns_mode", { dnsMode });
+}
+
+export function resolveCrossSourceStreams(params: {
+  excludePluginId: string;
+  title: string;
+  year?: number;
+  category: MediaCategory;
+  imdbId?: string;
+  season?: number;
+  episode?: number;
+}): Promise<StreamSource[]> {
+  return callCommand<StreamSource[]>("resolve_cross_source_streams", params);
 }
 
 export function onDefaultCatalogSeeded(handler: () => void): Promise<UnlistenFn> {

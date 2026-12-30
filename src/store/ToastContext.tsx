@@ -6,10 +6,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { ToastItem } from "../types/media";
+import type { ToastAction, ToastItem } from "../types/media";
 
 interface ToastActionsValue {
-  pushToast: (variant: ToastItem["variant"], title: string, detail?: string) => void;
+  pushToast: (
+    variant: ToastItem["variant"],
+    title: string,
+    detail?: string,
+    action?: ToastAction
+  ) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -24,12 +29,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const pushToast = useCallback(
-    (variant: ToastItem["variant"], title: string, detail?: string) => {
+    (
+      variant: ToastItem["variant"],
+      title: string,
+      detail?: string,
+      action?: ToastAction
+    ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-2), { id, variant, title, detail }]);
+      const timeoutMs = action ? 6500 : 4200;
+      setToasts((prev) => [...prev.slice(-2), { id, variant, title, detail, action }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4200);
+      }, timeoutMs);
     },
     []
   );

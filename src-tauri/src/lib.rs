@@ -136,6 +136,7 @@ pub fn run() {
             commands::search_stremio_catalogs,
             commands::get_media_detail,
             commands::resolve_media_streams,
+            commands::resolve_cross_source_streams,
             commands::add_repo_from_url,
             commands::add_repo_from_json,
             commands::toggle_repo,

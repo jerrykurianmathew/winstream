@@ -124,17 +124,14 @@ pub fn record_log(level: &str, scope: &str, message: impl AsRef<str>) {
     }
 }
 
-#[allow(dead_code)]
 pub fn log_info(scope: &str, message: impl AsRef<str>) {
     record_log("info", scope, message);
 }
 
-#[allow(dead_code)]
 pub fn log_warn(scope: &str, message: impl AsRef<str>) {
     record_log("warn", scope, message);
 }
 
-#[allow(dead_code)]
 pub fn log_error(scope: &str, message: impl AsRef<str>) {
     record_log("error", scope, message);
 }
@@ -324,11 +321,14 @@ struct GithubReleaseResponse {
 #[tauri::command]
 pub async fn check_for_updates() -> UpdateCheckResult {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = match Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("WinStream/{current}"))
-        .build()
-    {
+    static UPDATE_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    let client = match UPDATE_HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(format!("WinStream/{current}"))
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
         Ok(c) => c,
         Err(e) => {
             return UpdateCheckResult {

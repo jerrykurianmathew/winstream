@@ -373,11 +373,17 @@ export type AppErrorPayload =
       details: { provider: string; message: string; queued: boolean };
     };
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastItem {
   id: string;
   variant: "success" | "info" | "error";
   title: string;
   detail?: string;
+  action?: ToastAction;
 }
 
 export interface MpvTrackInfo {

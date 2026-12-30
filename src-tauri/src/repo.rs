@@ -1,6 +1,7 @@
 use crate::error::AppError;
 use crate::models::{MediaCategory, PluginRepository, StreamSource};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 
@@ -390,15 +391,21 @@ pub async fn fetch_remote_repo_json(url: &str) -> Result<String, AppError> {
             message,
         })?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(crate::providers::native::public_redirect_policy(5))
-        .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
-        .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| AppError::RepoFetchFailed {
+    static REPO_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let client = REPO_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(crate::providers::native::public_redirect_policy(5))
+                .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
+                .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|message| AppError::RepoFetchFailed {
             url: valid_url.clone(),
-            message: e.to_string(),
+            message: message.clone(),
         })?;
 
     let resp = client

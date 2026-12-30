@@ -1,14 +1,7 @@
 import { Film, Tv } from "lucide-react";
 import { memo, useState } from "react";
-import { isSeriesMediaItem } from "../lib/providerHelpers";
+import { isSeriesMediaItem, parseProviderYear } from "../lib/providerHelpers";
 import type { ProviderMediaItem } from "../lib/tauriApi";
-
-function parseProviderYear(value?: number | string | null): number | undefined {
-  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
-  if (!value) return undefined;
-  const match = /\b(19|20)\d{2}\b/.exec(value);
-  return match ? Number(match[0]) : undefined;
-}
 
 interface ProviderMediaCardProps {
   item: ProviderMediaItem;

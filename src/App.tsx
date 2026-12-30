@@ -16,7 +16,7 @@ import {
   shouldRunAutoUpdateCheck,
   shouldShowUpdateBanner,
 } from "./lib/updateCheck";
-import { AppStoreProvider, useAppStore } from "./store/useAppStore";
+import { AppStoreProvider, useAppActivity, useAppStore } from "./store/useAppStore";
 import { SyncStoreProvider, useSyncStore } from "./store/useSyncStore";
 import { BrowseView } from "./views/BrowseView";
 
@@ -80,6 +80,16 @@ const SettingsView = lazy(() =>
     default: m.SettingsView,
   }))
 );
+const ProviderDetailPanel = lazy(() =>
+  import("./components/ProviderDetailPanel").then((m) => ({
+    default: m.ProviderDetailPanel,
+  }))
+);
+const ExtensionDetailPanel = lazy(() =>
+  import("./components/ExtensionDetailPanel").then((m) => ({
+    default: m.ExtensionDetailPanel,
+  }))
+);
 
 function ViewFallback() {
   return (
@@ -94,9 +104,10 @@ function AppShell() {
     activeView,
     setActiveView,
     searchInputRef,
-    launchingPlayback,
     activePlayback,
     detailTarget,
+    secondaryDetailTarget,
+    openProviderDetail,
     closeDetail,
     mpvDialogOpen,
     setMpvDialogOpen,
@@ -105,6 +116,7 @@ function AppShell() {
     simklModalOpen,
     setSimklModalOpen,
   } = useAppStore();
+  const { launchingPlayback } = useAppActivity();
   const { syncModalOpen, setSyncModalOpen } = useSyncStore();
 
   const isTv = isAndroidTvPlatform();
@@ -114,7 +126,7 @@ function AppShell() {
   const mainRef = useRef<HTMLElement | null>(null);
   const savedScrollTopRef = useRef(0);
   const hadDetailRef = useRef(false);
-  const hasDetail = Boolean(detailTarget);
+  const hasDetail = Boolean(detailTarget || secondaryDetailTarget);
 
   useEffect(() => {
     const el = mainRef.current;
@@ -240,7 +252,7 @@ function AppShell() {
           setSyncModalOpen(false);
           return;
         }
-        if (detailTarget) {
+        if (hasDetail) {
           e.preventDefault();
           closeDetail();
           return;
@@ -295,7 +307,7 @@ function AppShell() {
     activeView,
     addRepoModalOpen,
     closeDetail,
-    detailTarget,
+    hasDetail,
     isTv,
     mpvDialogOpen,
     paletteOpen,
@@ -360,12 +372,12 @@ function AppShell() {
               </div>
             </div>
           )}
-          <div className={activeView === "browse" && !detailTarget ? "" : "hidden"}>
+          <div className={activeView === "browse" && !hasDetail ? "" : "hidden"}>
             <ErrorBoundary label="Home" onReset={() => setActiveView("browse")}>
               <BrowseView />
             </ErrorBoundary>
           </div>
-          <div className={activeView !== "browse" && !detailTarget ? "" : "hidden"}>
+          <div className={activeView !== "browse" && !hasDetail ? "" : "hidden"}>
             <ErrorBoundary label="View" onReset={() => setActiveView("browse")}>
               <Suspense fallback={<ViewFallback />}>
                 {activeView === "search" && <SearchView />}
@@ -381,6 +393,41 @@ function AppShell() {
             <ErrorBoundary label="Details" onReset={closeDetail}>
               <Suspense fallback={<ViewFallback />}>
                 <MediaDetailDrawer />
+              </Suspense>
+            </ErrorBoundary>
+          )}
+          {secondaryDetailTarget?.kind === "provider" && (
+            <ErrorBoundary label="Details" onReset={closeDetail}>
+              <Suspense fallback={<ViewFallback />}>
+                <ProviderDetailPanel
+                  provider={secondaryDetailTarget.provider}
+                  item={secondaryDetailTarget.item}
+                  initialEpisodeKey={secondaryDetailTarget.initialEpisodeKey}
+                  backLabel={secondaryDetailTarget.backLabel}
+                  relatedItems={secondaryDetailTarget.relatedItems}
+                  onSelectRelated={(rel) =>
+                    openProviderDetail(secondaryDetailTarget.provider, rel, {
+                      backLabel: secondaryDetailTarget.backLabel,
+                      relatedItems: secondaryDetailTarget.relatedItems,
+                    })
+                  }
+                  onBack={closeDetail}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
+          {secondaryDetailTarget?.kind === "extension" && (
+            <ErrorBoundary label="Details" onReset={closeDetail}>
+              <Suspense fallback={<ViewFallback />}>
+                <ExtensionDetailPanel
+                  extension={secondaryDetailTarget.extension}
+                  itemUrl={secondaryDetailTarget.itemUrl}
+                  itemTitle={secondaryDetailTarget.itemTitle}
+                  itemPoster={secondaryDetailTarget.itemPoster}
+                  initialEpisodeKey={secondaryDetailTarget.initialEpisodeKey}
+                  backLabel={secondaryDetailTarget.backLabel}
+                  onBack={closeDetail}
+                />
               </Suspense>
             </ErrorBoundary>
           )}

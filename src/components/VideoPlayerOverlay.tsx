@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   Check,
   ExternalLink,
-  Gauge,
   Languages,
   ListVideo,
   Loader2,
@@ -16,10 +15,10 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Search,
   SkipForward,
   SlidersHorizontal,
   Subtitles,
-  Upload,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -39,6 +38,7 @@ import {
   isMacPlatform,
   isMobilePlatform,
 } from "../lib/platform";
+import { resolveInPlayerFallbackSources } from "../lib/playerRecovery";
 import {
   MAX_AUTO_FAILOVER_ATTEMPTS,
   extractSourceHost,
@@ -49,11 +49,6 @@ import {
 import { convertSrtToVtt } from "../lib/subtitles";
 import {
   DEFAULT_SUBTITLE_STYLE,
-  SUBTITLE_BG_OPTIONS,
-  SUBTITLE_COLOR_OPTIONS,
-  SUBTITLE_EDGE_OPTIONS,
-  SUBTITLE_POSITION_OPTIONS,
-  SUBTITLE_SIZE_OPTIONS,
   buildWebCueCss,
   getVttCueLinePct,
   loadSubtitleStyle,
@@ -65,11 +60,14 @@ import {
   parseIpcError,
   recordPlaybackStart,
   reportPlaybackProgress,
-  resolveMediaStreams,
 } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { EpisodeDetail, PlayRequest, StreamSource } from "../types/media";
+import { PlayerCenterControls, PlayerSkipButton } from "./player/PlayerCenterControls";
 import { PlayerEpisodesMenu } from "./PlayerEpisodesMenu";
+import { PlayerPlaybackIssueCard } from "./player/PlayerPlaybackIssueCard";
+import { PlayerSpeedMenu } from "./player/PlayerSpeedMenu";
+import { PlayerSubtitleStyleControls } from "./player/PlayerSubtitleStyleControls";
 
 type ActiveMenu = "quality" | "audio" | "subtitles" | "speed" | "episodes" | null;
 
@@ -79,8 +77,6 @@ interface ResolvedTrack {
   lang?: string;
   url: string;
 }
-
-const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 export function VideoPlayerOverlay() {
   const {
@@ -458,26 +454,16 @@ export function VideoPlayerOverlay() {
         const currentEpVideoId = request.episodeKey
           ? episodes.find((e) => e.episodeKey === request.episodeKey)?.stremioVideoId
           : undefined;
-        const resolved = await resolveMediaStreams(
-          request.pluginId,
-          request.itemId,
-          request.category,
-          currentEpVideoId,
-          activePlayback?.stremioType,
-          {
-            forceRefresh: true,
-            excludeHosts: Array.from(hostSet),
-            failedSourceLabels: Array.from(failedLabels),
-          }
-        );
-        const sorted = sortSourcesByAudioPreference(
-          resolved.sources,
-          settings.audioPreference,
-          settings.preferredAudioLang
-        );
-        const fresh = sorted.filter(
-          (s) => !allFailedUrls.has(s.url) && s.url !== request.streamUrl
-        );
+        const fresh = await resolveInPlayerFallbackSources({
+          request,
+          stremioVideoId: currentEpVideoId,
+          stremioType: activePlayback?.stremioType,
+          excludeHosts: Array.from(hostSet),
+          failedSourceLabels: Array.from(failedLabels),
+          audioPreference: settings.audioPreference,
+          preferredAudioLang: settings.preferredAudioLang,
+          excludedUrls: allFailedUrls,
+        });
         const firstFresh = fresh[0];
         if (!firstFresh) {
           setBuffering(false);
@@ -1536,7 +1522,7 @@ export function VideoPlayerOverlay() {
 
         {/* Top right quick settings + mpv handoff */}
         <div className="relative flex shrink-0 items-center gap-2">
-          {(sources.length > 1 || hlsLevels.length > 0) && (
+          {(sources.length > 0 || hlsLevels.length > 0) && (
             <div className="relative">
               <button
                 type="button"
@@ -1606,6 +1592,23 @@ export function VideoPlayerOverlay() {
                       ))}
                     </div>
                   )}
+
+                  <div className="mt-2 border-t border-[#27272a] pt-2">
+                    <button
+                      type="button"
+                      disabled={searchingMoreSources}
+                      onClick={() => {
+                        setActiveMenu(null);
+                        void handleFindMoreSources(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-indigo-300 hover:bg-[#27272a] disabled:opacity-60"
+                    >
+                      <Search className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {searchingMoreSources ? "Searching..." : "Find More Sources"}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1743,235 +1746,34 @@ export function VideoPlayerOverlay() {
                   </button>
                 ))}
 
-                <div className="mt-2 space-y-2 border-t border-[#27272a] pt-2">
-                  <button
-                    type="button"
-                    onClick={() => subFileInputRef.current?.click()}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-indigo-300 hover:bg-[#27272a]"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    <span>Load Local .srt / .vtt</span>
-                  </button>
-
-                  <div className="px-1">
-                    <div className="mb-1 flex items-center justify-between text-[11px] text-[#71717a]">
-                      <span>Timing Delay</span>
-                      <span className="font-mono text-[#d4d4d8] tabular-nums">
-                        {subDelaySecs.toFixed(1)}s
-                      </span>
-                    </div>
-                    <div className="flex gap-1">
-                      {[
-                        { label: "-0.5", delta: -0.5 },
-                        { label: "-0.1", delta: -0.1 },
-                        { label: "0", delta: null },
-                        { label: "+0.1", delta: 0.1 },
-                        { label: "+0.5", delta: 0.5 },
-                      ].map((btn) => (
-                        <button
-                          key={btn.label}
-                          type="button"
-                          onClick={() => {
-                            const next =
-                              btn.delta === null
-                                ? 0
-                                : Math.round((subDelaySecs + btn.delta) * 10) / 10;
-                            setSubDelaySecs(next);
-                            showOsd(`Sub delay: ${next.toFixed(1)}s`);
-                          }}
-                          className={`h-7 flex-1 rounded text-[11px] tabular-nums hover:bg-[#27272a] ${
-                            btn.delta === null
-                              ? "bg-[#111114] text-[#a1a1aa] hover:text-[#fafafa]"
-                              : "bg-[#111114] text-[#fafafa]"
-                          }`}
-                        >
-                          {btn.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="px-1">
-                    <span className="mb-1 block text-[11px] text-[#71717a]">Font Size</span>
-                    <div className="grid grid-cols-6 gap-1">
-                      {SUBTITLE_SIZE_OPTIONS.map((sz) => (
-                        <button
-                          key={sz.id}
-                          type="button"
-                          onClick={() => {
-                            updateSubStyle({ size: sz.id });
-                            showOsd(`Sub size: ${sz.label}`);
-                          }}
-                          className={`h-7 rounded text-[10px] font-medium ${
-                            subStyle.size === sz.id
-                              ? "bg-[#6366f1] text-white"
-                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
-                          }`}
-                        >
-                          {sz.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="px-1">
-                    <span className="mb-1 block text-[11px] text-[#71717a]">Background</span>
-                    <div className="grid grid-cols-4 gap-1">
-                      {SUBTITLE_BG_OPTIONS.map((bg) => (
-                        <button
-                          key={bg.id}
-                          type="button"
-                          onClick={() => {
-                            updateSubStyle({ background: bg.id });
-                            showOsd(`Sub BG: ${bg.label}`);
-                          }}
-                          className={`h-7 rounded text-[11px] font-medium ${
-                            subStyle.background === bg.id
-                              ? "bg-[#6366f1] text-white"
-                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
-                          }`}
-                        >
-                          {bg.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="px-1">
-                    <span className="mb-1 block text-[11px] text-[#71717a]">Text Color</span>
-                    <div className="flex items-center gap-1.5">
-                      {SUBTITLE_COLOR_OPTIONS.map((c) => (
-                        <button
-                          key={c.id}
-                          type="button"
-                          title={c.label}
-                          aria-label={`Subtitle color ${c.label}`}
-                          onClick={() => {
-                            updateSubStyle({ color: c.id });
-                            showOsd(`Sub color: ${c.label}`);
-                          }}
-                          className={`h-7 flex-1 rounded border text-[10px] font-semibold ${
-                            subStyle.color === c.id
-                              ? "border-indigo-400 ring-1 ring-indigo-400"
-                              : "border-[#27272a] hover:border-[#3f3f46]"
-                          }`}
-                          style={{ backgroundColor: c.hex }}
-                        />
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="px-1">
-                    <span className="mb-1 block text-[11px] text-[#71717a]">Edge Style</span>
-                    <div className="grid grid-cols-3 gap-1">
-                      {SUBTITLE_EDGE_OPTIONS.map((edge) => (
-                        <button
-                          key={edge.id}
-                          type="button"
-                          onClick={() => {
-                            updateSubStyle({ edge: edge.id });
-                            showOsd(`Sub edge: ${edge.label}`);
-                          }}
-                          className={`h-7 rounded text-[11px] font-medium ${
-                            subStyle.edge === edge.id
-                              ? "bg-[#6366f1] text-white"
-                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
-                          }`}
-                        >
-                          {edge.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="px-1">
-                    <span className="mb-1 block text-[11px] text-[#71717a]">Position</span>
-                    <div className="grid grid-cols-4 gap-1">
-                      {SUBTITLE_POSITION_OPTIONS.map((pos) => (
-                        <button
-                          key={pos.id}
-                          type="button"
-                          onClick={() => {
-                            updateSubStyle({ position: pos.id });
-                            showOsd(`Sub position: ${pos.label}`);
-                          }}
-                          className={`h-7 rounded text-[10px] font-medium ${
-                            subStyle.position === pos.id
-                              ? "bg-[#6366f1] text-white"
-                              : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
-                          }`}
-                        >
-                          {pos.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex gap-1.5 px-1 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateSubStyle({ bold: !subStyle.bold });
-                        showOsd(`Sub bold: ${!subStyle.bold ? "On" : "Off"}`);
-                      }}
-                      className={`h-7 flex-1 rounded text-[11px] font-semibold ${
-                        subStyle.bold
-                          ? "bg-[#6366f1] text-white"
-                          : "bg-[#111114] text-[#a1a1aa] hover:bg-[#27272a]"
-                      }`}
-                    >
-                      Bold
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSubStyle(DEFAULT_SUBTITLE_STYLE);
-                        saveSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
-                        setSubDelaySecs(0);
-                        showOsd("Subtitle style reset");
-                      }}
-                      className="h-7 flex-1 rounded border border-[#27272a] bg-[#111114] text-[11px] font-medium text-[#d4d4d8] hover:bg-[#27272a]"
-                    >
-                      Reset Style
-                    </button>
-                  </div>
-                </div>
+                <PlayerSubtitleStyleControls
+                  delaySecs={subDelaySecs}
+                  subStyle={subStyle}
+                  onLoadLocalClick={() => subFileInputRef.current?.click()}
+                  onChangeDelay={(next) => setSubDelaySecs(next)}
+                  onUpdateStyle={updateSubStyle}
+                  onResetStyle={() => {
+                    setSubStyle(DEFAULT_SUBTITLE_STYLE);
+                    saveSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
+                    setSubDelaySecs(0);
+                    showOsd("Subtitle style reset");
+                  }}
+                  onOsd={showOsd}
+                />
               </div>
             )}
           </div>
 
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setActiveMenu((prev) => (prev === "speed" ? null : "speed"))}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-black/55 px-3 text-[12px] font-medium text-white tabular-nums hover:bg-white/15"
-            >
-              <Gauge className="h-3.5 w-3.5 text-zinc-300" />
-              <span>{playbackRate}x</span>
-            </button>
-
-            {activeMenu === "speed" && (
-              <div className="absolute top-11 right-0 z-30 w-36 rounded-xl border border-[#27272a] bg-[#18181b] p-1.5 shadow-2xl">
-                {SPEED_OPTIONS.map((spd) => (
-                  <button
-                    key={spd}
-                    type="button"
-                    onClick={() => {
-                      setPlaybackRate(spd);
-                      setActiveMenu(null);
-                      showOsd(`Speed: ${spd}x`);
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] tabular-nums hover:bg-[#27272a]"
-                  >
-                    <span>{spd}x</span>
-                    {playbackRate === spd && (
-                      <Check className="h-3.5 w-3.5 text-indigo-400" />
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          <PlayerSpeedMenu
+            speed={playbackRate}
+            open={activeMenu === "speed"}
+            onToggle={() => setActiveMenu((prev) => (prev === "speed" ? null : "speed"))}
+            onSelectSpeed={(spd) => {
+              setPlaybackRate(spd);
+              setActiveMenu(null);
+              showOsd(`Speed: ${spd}x`);
+            }}
+          />
 
           {!isMobilePlatform() && (
             <>
@@ -2006,157 +1808,38 @@ export function VideoPlayerOverlay() {
       {/* Center overlay: spinner, OSD pill, center transport, or error recovery */}
       <div className="pointer-events-none relative z-10 flex flex-1 items-center justify-center">
         {errorMsg && !searchingMoreSources ? (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto mx-4 w-full max-w-lg rounded-xl border border-[#27272a] bg-[#18181b]/95 p-6 text-center shadow-2xl"
-          >
-            <h3 className="text-[15px] font-semibold text-[#fafafa]">Playback Issue</h3>
-            <p className="mt-2 break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[#a1a1aa]">
-              {errorMsg}
-            </p>
-            {failedSourceUrls.size > 1 && sources.length > 1 && (
-              <p className="mt-1.5 text-[11px] text-[#71717a] tabular-nums">
-                Tried {Math.min(failedSourceUrls.size, sources.length)} of {sources.length}{" "}
-                sources.
-              </p>
-            )}
-            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-              {nextUntriedSource ? (
-                <button
-                  type="button"
-                  onClick={() => handleSelectSource(nextUntriedSource)}
-                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
-                >
-                  Try Next Source
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleFindMoreSources()}
-                  className="h-9 rounded-lg bg-[#6366f1] px-4 text-[12px] font-semibold text-white hover:bg-[#4f46e5]"
-                >
-                  Find More Sources
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  skipAutoFailoverNextRef.current = true;
-                  failoverHandledUrlRef.current = null;
-                  setErrorMsg(null);
-                  setBuffering(true);
-                  setEngineOverride("auto");
-                  setUseProxyFallback(true);
-                  setRetryNonce((n) => n + 1);
-                }}
-                className="h-9 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
-              >
-                Retry Stream
-              </button>
-              {!isMobilePlatform() && (
-                <button
-                  type="button"
-                  onClick={() => void handleHandoffMpv()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-4 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Open in mpv</span>
-                </button>
-              )}
-            </div>
-            {sources.length > 1 && (
-              <div className="mt-5 border-t border-[#27272a] pt-4 text-left">
-                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
-                  Switch Source
-                </p>
-                <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
-                  {sources.map((src, idx) => {
-                    const isCurrent = src.url === request.streamUrl;
-                    const isFailed = failedSourceUrls.has(src.url);
-                    return (
-                      <button
-                        key={`${src.label}-${idx}`}
-                        type="button"
-                        disabled={isCurrent}
-                        onClick={() => handleSelectSource(src)}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-[12px] transition-colors ${
-                          isCurrent
-                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
-                            : "border-[#27272a] bg-[#111114] text-[#fafafa] hover:bg-[#27272a]"
-                        }`}
-                      >
-                        <span className="min-w-0 truncate">{src.label}</span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          <span className="rounded bg-[#27272a] px-1.5 py-0.5 font-mono text-[10px] text-[#d4d4d8]">
-                            {src.quality}
-                          </span>
-                          {isCurrent ? (
-                            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
-                              Current
-                            </span>
-                          ) : isFailed ? (
-                            <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-300">
-                              Failed
-                            </span>
-                          ) : null}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
+          <PlayerPlaybackIssueCard
+            errorMsg={errorMsg}
+            sources={sources}
+            currentStreamUrl={request.streamUrl}
+            failedSourceUrls={failedSourceUrls}
+            nextUntriedSource={nextUntriedSource}
+            searchingMoreSources={searchingMoreSources}
+            showOpenInMpv={!isMobilePlatform()}
+            onSelectSource={handleSelectSource}
+            onFindMoreSources={() => void handleFindMoreSources()}
+            onRetry={() => {
+              skipAutoFailoverNextRef.current = true;
+              failoverHandledUrlRef.current = null;
+              setErrorMsg(null);
+              setBuffering(true);
+              setEngineOverride("auto");
+              setUseProxyFallback(true);
+              setRetryNonce((n) => n + 1);
+            }}
+            onOpenInMpv={() => void handleHandoffMpv()}
+          />
         ) : buffering ? (
           <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/60 text-indigo-400 backdrop-blur-sm">
             <Loader2 className="h-7 w-7 animate-spin" />
           </div>
         ) : (
-          <div
-            className={`flex items-center gap-6 transition-opacity duration-200 ${
-              hudVisible ? "opacity-100" : "opacity-0"
-            }`}
-          >
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                seekRelative(-10);
-              }}
-              aria-label="Rewind 10 seconds"
-              className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-black/50 text-white transition-transform hover:scale-105 hover:bg-black/75"
-            >
-              <RotateCcw className="h-5 w-5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                togglePlayPause();
-              }}
-              aria-label={playing ? "Pause" : "Play"}
-              className="pointer-events-auto flex h-16 w-16 items-center justify-center rounded-full bg-[#6366f1] text-white shadow-2xl transition-transform hover:scale-105 hover:bg-[#4f46e5]"
-            >
-              {playing ? (
-                <Pause className="h-7 w-7 fill-current" />
-              ) : (
-                <Play className="ml-0.5 h-7 w-7 fill-current" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                seekRelative(10);
-              }}
-              aria-label="Forward 10 seconds"
-              className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-black/50 text-white transition-transform hover:scale-105 hover:bg-black/75"
-            >
-              <RotateCw className="h-5 w-5" />
-            </button>
-          </div>
+          <PlayerCenterControls
+            playing={playing}
+            hudVisible={hudVisible}
+            onTogglePlayPause={togglePlayPause}
+            onSeekRelative={seekRelative}
+          />
         )}
 
         {osdText && (
@@ -2166,10 +1849,9 @@ export function VideoPlayerOverlay() {
         )}
 
         {activeSkipInterval && !errorMsg && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
+          <PlayerSkipButton
+            interval={activeSkipInterval}
+            onSkip={() => {
               const v = videoRef.current;
               if (v) {
                 v.currentTime = activeSkipInterval.endSecs;
@@ -2177,11 +1859,7 @@ export function VideoPlayerOverlay() {
                 showOsd(activeSkipInterval.label);
               }
             }}
-            className="pointer-events-auto absolute right-6 bottom-4 inline-flex h-10 items-center gap-2 rounded-lg border border-white/25 bg-black/80 px-4 text-[13px] font-semibold text-white shadow-xl backdrop-blur-sm transition-colors hover:bg-[#6366f1]"
-          >
-            <SkipForward className="h-4 w-4" />
-            <span>{activeSkipInterval.label}</span>
-          </button>
+          />
         )}
       </div>
 

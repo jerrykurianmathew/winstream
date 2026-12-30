@@ -1,27 +1,57 @@
-import { Clock, Film, Play, RotateCcw, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Check, Clock, Film, Info, Play, RotateCcw, Search, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { HistoryListSkeleton } from "../components/Skeletons";
+import { computeUpNextEpisode } from "../lib/contentFilter";
 import {
   formatExactDate,
   formatProgressPct,
   formatRelativeTime,
   formatSeconds,
 } from "../lib/format";
-import { useAppStore } from "../store/useAppStore";
+import { useAppActivity, useAppStore } from "../store/useAppStore";
+
+type HistoryStatusFilter = "all" | "in_progress" | "watched";
+type HistoryTypeFilter = "all" | "movies" | "series";
 
 export function HistoryView() {
   const {
     bootstrapping,
     history,
-    playingItemId,
+    openHistoryDetail,
     resumeHistoryItem,
+    markHistoryItemWatched,
     deleteHistoryItem,
     clearAllHistory,
     setActiveView,
   } = useAppStore();
+  const { playingItemId } = useAppActivity();
 
   const [confirmClear, setConfirmClear] = useState(false);
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>("all");
+  const [typeFilter, setTypeFilter] = useState<HistoryTypeFilter>("all");
+
+  const filteredHistory = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return history.filter((entry) => {
+      if (statusFilter === "in_progress" && entry.completed) return false;
+      if (statusFilter === "watched" && !entry.completed) return false;
+      if (typeFilter === "movies" && entry.category !== "movies") return false;
+      if (typeFilter === "series" && entry.category !== "series" && entry.category !== "anime") {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.title.toLowerCase().includes(q) ||
+        (entry.episodeTitle?.toLowerCase().includes(q) ?? false) ||
+        entry.pluginName.toLowerCase().includes(q) ||
+        (entry.episodeKey?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [history, query, statusFilter, typeFilter]);
+
+  const hasFilters = Boolean(query.trim()) || statusFilter !== "all" || typeFilter !== "all";
 
   return (
     <section aria-labelledby="history-heading" className="space-y-5">
@@ -31,7 +61,7 @@ export function HistoryView() {
             Watch History
           </h1>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-            {history.length}
+            {hasFilters ? `${filteredHistory.length} / ${history.length}` : history.length}
           </span>
         </div>
 
@@ -72,6 +102,67 @@ export function HistoryView() {
         )}
       </div>
 
+      {!bootstrapping && history.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative min-w-[200px] flex-1 max-w-sm">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#71717a]" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter history..."
+              className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-3 pl-9 text-[12px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "in_progress", label: "In Progress" },
+                { id: "watched", label: "Watched" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStatusFilter(opt.id)}
+                className={`h-9 rounded-lg px-2.5 text-[12px] font-medium transition-colors sm:h-8 ${
+                  statusFilter === opt.id
+                    ? "bg-[#6366f1] text-white"
+                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-[#3f3f46] hover:text-[#fafafa]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "all", label: "All Types" },
+                { id: "movies", label: "Movies" },
+                { id: "series", label: "Series" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTypeFilter(opt.id)}
+                className={`h-9 rounded-lg px-2.5 text-[12px] font-medium transition-colors sm:h-8 ${
+                  typeFilter === opt.id
+                    ? "border border-indigo-400/50 bg-indigo-500/20 text-indigo-200"
+                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-[#3f3f46] hover:text-[#fafafa]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {bootstrapping ? (
         <HistoryListSkeleton />
       ) : history.length === 0 ? (
@@ -82,12 +173,28 @@ export function HistoryView() {
           actionLabel="Browse Streams"
           onAction={() => setActiveView("browse")}
         />
+      ) : filteredHistory.length === 0 ? (
+        <EmptyState
+          icon={Search}
+          title="No matching history entries"
+          description="Try clearing your search or switching status/type filters."
+          actionLabel="Clear Filters"
+          onAction={() => {
+            setQuery("");
+            setStatusFilter("all");
+            setTypeFilter("all");
+          }}
+        />
       ) : (
         <div className="space-y-3">
-          {history.map((entry) => {
+          {filteredHistory.map((entry) => {
             const pct = formatProgressPct(entry.positionSecs, entry.durationSecs);
             const canResume = !entry.completed && entry.positionSecs >= 10;
             const busy = playingItemId === entry.itemId;
+            const upNext =
+              entry.completed && (entry.category === "series" || entry.category === "anime")
+                ? computeUpNextEpisode(entry.episodeKey)
+                : null;
 
             return (
               <div
@@ -95,14 +202,19 @@ export function HistoryView() {
                 className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#27272a] bg-[#18181b] p-3"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-3.5">
-                  <div className="relative aspect-video w-28 shrink-0 overflow-hidden rounded-md border border-[#27272a] bg-[#111114]">
+                  <button
+                    type="button"
+                    onClick={() => void openHistoryDetail(entry, "Back to History")}
+                    aria-label={`Open details for ${entry.title}${entry.episodeKey ? ` ${entry.episodeKey}` : ""}`}
+                    className="group relative aspect-video w-28 shrink-0 overflow-hidden rounded-md border border-[#27272a] bg-[#111114] transition-colors hover:border-indigo-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
                     {entry.posterUrl ? (
                       <img
                         src={entry.posterUrl}
                         alt={entry.title}
                         loading="lazy"
                         decoding="async"
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-[1.03]"
                       />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center text-[#52525b]">
@@ -117,17 +229,30 @@ export function HistoryView() {
                         />
                       </div>
                     )}
-                  </div>
+                  </button>
 
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-2">
-                      <h2 className="truncate text-[14px] font-semibold text-[#fafafa]">
+                      <button
+                        type="button"
+                        onClick={() => void openHistoryDetail(entry, "Back to History")}
+                        className="min-w-0 truncate rounded text-left text-[14px] font-semibold text-[#fafafa] transition-colors hover:text-indigo-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      >
                         {entry.title}
-                      </h2>
+                      </button>
                       {entry.episodeKey && (
                         <span className="shrink-0 rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[11px] text-[#a1a1aa]">
                           {entry.episodeKey}
                         </span>
+                      )}
+                      {upNext && (
+                        <button
+                          type="button"
+                          onClick={() => void openHistoryDetail(entry, "Back to History")}
+                          className="shrink-0 rounded border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200 transition-colors hover:bg-indigo-500/25"
+                        >
+                          Up Next: {upNext}
+                        </button>
                       )}
                     </div>
 
@@ -164,7 +289,16 @@ export function HistoryView() {
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openHistoryDetail(entry, "Back to History")}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    <Info className="h-3.5 w-3.5 text-[#a1a1aa]" />
+                    <span>Details</span>
+                  </button>
+
                   <button
                     type="button"
                     disabled={busy}
@@ -184,6 +318,18 @@ export function HistoryView() {
                           : "Play Again"}
                     </span>
                   </button>
+
+                  {!entry.completed && (
+                    <button
+                      type="button"
+                      onClick={() => void markHistoryItemWatched(entry)}
+                      aria-label={`Mark ${entry.title} watched`}
+                      title="Mark as watched"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#27272a] bg-[#111114] text-[#a1a1aa] transition-colors hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-emerald-300"
+                    >
+                      <Check className="h-4 w-4" />
+                    </button>
+                  )}
 
                   <button
                     type="button"

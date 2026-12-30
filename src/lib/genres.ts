@@ -1,4 +1,6 @@
+import type { ProviderMediaItem } from "./tauriApi";
 import type { AspectRatio, CatalogItem } from "../types/media";
+import { isAnimeMediaItem, isSeriesMediaItem } from "./providerHelpers";
 
 export interface GenreRailGroup {
   key: string;
@@ -52,29 +54,43 @@ const GENRE_PRIORITY: string[] = [
   "New Release",
 ];
 
+const CANONICAL_GENRES = new Set([
+  "Anime",
+  "Action",
+  "Adventure",
+  "Drama",
+  "Comedy",
+  "Thriller",
+  "Crime",
+  "Sci-Fi",
+  "Romance",
+  "Fantasy",
+  "Horror",
+  "Mystery",
+  "Animation",
+  "Kids & Family",
+  "War",
+  "History",
+  "Music",
+  "Western",
+  "Documentary",
+  "Bollywood",
+  "Hollywood",
+]);
+
 const CATCHALL_RAILS = new Set(["Series", "Featured Movies"]);
 
 const KEYWORD_GENRE_RULES: { genre: string; pattern: RegExp }[] = [
-  { genre: "Anime", pattern: /\b(anime|shonen|seinen|isekai|manga|crunchyroll|subbed)\b/i },
-  {
-    genre: "Kids & Family",
-    pattern: /\b(kids|cocomelon|little angel|nursery|rhymes|cartoon|nunu|baby|toddlers?|family)\b/i,
-  },
-  { genre: "Action", pattern: /\b(action|mission|battle|agent|spy|assassin|fighter|combat|rescue)\b/i },
-  { genre: "Adventure", pattern: /\b(adventure|quest|expedition|journey|voyage|explorer)\b/i },
-  { genre: "Comedy", pattern: /\b(comedy|funny|hilarious|sitcom|panchayat|humor|parody|laugh)\b/i },
-  { genre: "Thriller", pattern: /\b(thriller|deception|undercover|suspense|conspiracy|espionage|hostage)\b/i },
-  { genre: "Crime", pattern: /\b(crime|detective|murder|mafia|gangster|police|heist|investigation)\b/i },
-  { genre: "Romance", pattern: /\b(romance|love story|romantic|wedding|heartbreak)\b/i },
-  { genre: "Sci-Fi", pattern: /\b(sci-fi|science fiction|space|alien|cyberpunk|android|futuristic|time travel|robot|robots|visual effects)\b/i },
-  { genre: "Horror", pattern: /\b(horror|ghost|haunted|zombie|vampire|demon|slasher|terror)\b/i },
-  { genre: "Fantasy", pattern: /\b(fantasy|magic|wizard|dragon|mythology|kingdom|sorcery)\b/i },
-  { genre: "Mystery", pattern: /\b(mystery|secret|clue|enigma|disappearance|whodunit)\b/i },
-  { genre: "Animation", pattern: /\b(animation|animated|pixar|blender|open movie|cgi)\b/i },
-  { genre: "War", pattern: /\b(war|army|military|soldier|battlefield|platoon)\b/i },
-  { genre: "History", pattern: /\b(history|historical|colonial|empire|dynasty|century)\b/i },
-  { genre: "Documentary", pattern: /\b(documentary|docuseries|biography|nature|wildlife)\b/i },
-  { genre: "Drama", pattern: /\b(drama|emotional|relationship|society|struggle)\b/i },
+  { genre: "Anime", pattern: /\b(anime|shonen|seinen|isekai|donghua)\b/i },
+  { genre: "Kids & Family", pattern: /\b(cocomelon|little angel|nursery rhymes)\b/i },
+  { genre: "Comedy", pattern: /\b(stand-up|comedy|rom-com|sitcom)\b/i },
+  { genre: "Thriller", pattern: /\b(thriller)\b/i },
+  { genre: "Crime", pattern: /\b(heist|murder mystery)\b/i },
+  { genre: "Sci-Fi", pattern: /\b(sci-fi|science fiction|cyberpunk)\b/i },
+  { genre: "Horror", pattern: /\b(horror|zombie|vampire)\b/i },
+  { genre: "Fantasy", pattern: /\b(fantasy)\b/i },
+  { genre: "Animation", pattern: /\b(animated)\b/i },
+  { genre: "Documentary", pattern: /\b(documentary|docuseries)\b/i },
 ];
 
 function toTitleCase(input: string): string {
@@ -147,7 +163,9 @@ export function resolveItemGenres(item: CatalogItem): string[] {
     const secTrimmed = item.section.trim();
     if (secTrimmed.toLowerCase() !== item.pluginName.toLowerCase()) {
       for (const token of normalizeGenreTokens(secTrimmed)) {
-        pushUnique(token);
+        if (CANONICAL_GENRES.has(token)) {
+          pushUnique(token);
+        }
       }
     }
   }
@@ -174,6 +192,73 @@ export function resolveItemGenres(item: CatalogItem): string[] {
   return resolved;
 }
 
+export function resolveProviderItemGenres(item: ProviderMediaItem): string[] {
+  const resolved: string[] = [];
+  const pushUnique = (genre: string) => {
+    if (genre && !resolved.includes(genre)) {
+      resolved.push(genre);
+    }
+  };
+
+  if (isAnimeMediaItem(item)) {
+    pushUnique("Anime");
+  }
+
+  for (const rawGenre of item.genres ?? []) {
+    for (const token of normalizeGenreTokens(rawGenre)) {
+      pushUnique(token);
+    }
+  }
+
+  if (item.section && (resolved.length === 0 || resolved.length < 4)) {
+    for (const token of normalizeGenreTokens(item.section)) {
+      if (CANONICAL_GENRES.has(token)) {
+        pushUnique(token);
+      }
+    }
+  }
+
+  if (resolved.length === 0) {
+    for (const rule of KEYWORD_GENRE_RULES) {
+      if (rule.pattern.test(item.title)) {
+        pushUnique(rule.genre);
+      }
+    }
+  }
+
+  if (resolved.length === 0) {
+    if (isAnimeMediaItem(item)) {
+      pushUnique("Anime");
+    } else if (isSeriesMediaItem(item)) {
+      pushUnique("Series");
+    } else {
+      pushUnique("Featured Movies");
+    }
+  }
+
+  return resolved;
+}
+
+export function compareGenreNames(
+  a: string,
+  b: string,
+  counts: Map<string, number>
+): number {
+  const aCatch = CATCHALL_RAILS.has(a);
+  const bCatch = CATCHALL_RAILS.has(b);
+  if (aCatch !== bCatch) return aCatch ? 1 : -1;
+
+  const aIdx = GENRE_PRIORITY.indexOf(a);
+  const bIdx = GENRE_PRIORITY.indexOf(b);
+  if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+  if (aIdx !== -1) return -1;
+  if (bIdx !== -1) return 1;
+
+  const countDiff = (counts.get(b) ?? 0) - (counts.get(a) ?? 0);
+  if (countDiff !== 0) return countDiff;
+  return a.localeCompare(b);
+}
+
 export function buildGenreRails(items: CatalogItem[]): GenreRailGroup[] {
   const byGenre = new Map<string, CatalogItem[]>();
 
@@ -190,21 +275,13 @@ export function buildGenreRails(items: CatalogItem[]): GenreRailGroup[] {
     }
   }
 
-  const orderedGenres = Array.from(byGenre.keys()).sort((a, b) => {
-    const aCatch = CATCHALL_RAILS.has(a);
-    const bCatch = CATCHALL_RAILS.has(b);
-    if (aCatch !== bCatch) return aCatch ? 1 : -1;
-
-    const aIdx = GENRE_PRIORITY.indexOf(a);
-    const bIdx = GENRE_PRIORITY.indexOf(b);
-    if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
-    if (aIdx !== -1) return -1;
-    if (bIdx !== -1) return 1;
-
-    const countDiff = (byGenre.get(b)?.length ?? 0) - (byGenre.get(a)?.length ?? 0);
-    if (countDiff !== 0) return countDiff;
-    return a.localeCompare(b);
-  });
+  const counts = new Map<string, number>();
+  for (const [genre, list] of byGenre.entries()) {
+    counts.set(genre, list.length);
+  }
+  const orderedGenres = Array.from(byGenre.keys()).sort((a, b) =>
+    compareGenreNames(a, b, counts)
+  );
 
   return orderedGenres.map((genre) => {
     const railItems = byGenre.get(genre) ?? [];

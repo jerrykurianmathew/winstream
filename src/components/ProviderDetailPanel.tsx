@@ -2,16 +2,19 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   ArrowLeft,
+  Bookmark,
   Check,
   Download,
   ExternalLink,
   Film,
   Loader2,
   Play,
+  Search,
   Star,
   Tv,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { openInExternalAndroidPlayer } from "../lib/androidPlayer";
 import {
   enrichTitleMetadata,
   markEpisodeWatched,
@@ -21,7 +24,9 @@ import {
   type EnrichedMetadata,
   type StreamHealthProbeResult,
 } from "../lib/features";
-import { formatSeconds } from "../lib/format";
+import { formatSeconds, formatSimklStatusLabel } from "../lib/format";
+import { isAndroidPlatform } from "../lib/platform";
+import { parseProviderYear } from "../lib/providerHelpers";
 import {
   buildProviderPlayRequest,
   getMediaDetails,
@@ -34,8 +39,18 @@ import {
   type ProviderStreamSource,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
-import type { EpisodeDetail } from "../types/media";
+import { useSyncStore } from "../store/useSyncStore";
+import type { EpisodeDetail, SimklStatus, StreamSource } from "../types/media";
+import { CrossSourceFallbackBox } from "./CrossSourceFallbackBox";
 import { PlaylistPickerButton } from "./PlaylistPickerButton";
+
+const SIMKL_STATUS_OPTIONS: SimklStatus[] = [
+  "watching",
+  "plantowatch",
+  "completed",
+  "hold",
+  "dropped",
+];
 
 function qualityScore(q: string): number {
   const lower = q.toLowerCase();
@@ -70,13 +85,24 @@ export function ProviderDetailPanel({
   const {
     history,
     settings,
-    activePlayback,
+    simklStatus,
+    setSimklModalOpen,
+    updateSimklItemStatus,
     playStreamRequest,
+    searchAcrossSources,
     refreshAll,
     pushToast,
   } = useAppStore();
+  const {
+    activeSyncProfile,
+    activeProfilePlaylists,
+    upsertSyncedPlaylistItem,
+    softDeleteSyncedPlaylistItem,
+    setSyncModalOpen,
+  } = useSyncStore();
 
   const [activeMediaId, setActiveMediaId] = useState(item.id);
+  const [simklSelectedStatus, setSimklSelectedStatus] = useState<SimklStatus | "">("");
   const [details, setDetails] = useState<ProviderMediaDetails | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(true);
   const [detailsError, setDetailsError] = useState<string | null>(null);
@@ -101,6 +127,7 @@ export function ProviderDetailPanel({
     pendingEpMatchRef.current = null;
     setActiveMediaId(item.id);
     setEnriched(null);
+    setSimklSelectedStatus("");
   }, [item.id, provider.id]);
 
   useEffect(() => {
@@ -212,19 +239,6 @@ export function ProviderDetailPanel({
     };
   }, [provider.id, activeMediaId, initialEpisodeKey, item.mediaType, item.title, item.year, pushToast]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (activePlayback) return;
-      if (e.key === "Escape" || e.key === "GoBack" || e.key === "BrowserBack") {
-        e.preventDefault();
-        e.stopPropagation();
-        onBack();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [activePlayback, onBack]);
-
   const selectEpisode = async (ep: ProviderEpisode) => {
     const reqId = ++streamReqIdRef.current;
     setSelectedEpisode(ep);
@@ -293,7 +307,7 @@ export function ProviderDetailPanel({
     });
   }, [activeMediaId, details, history, provider.id]);
 
-  const handlePlay = async (source: ProviderStreamSource) => {
+  const handlePlay = async (source: ProviderStreamSource, forceExternal = false) => {
     setPlayingStream(true);
     try {
       const { request } = buildProviderPlayRequest({
@@ -310,6 +324,7 @@ export function ProviderDetailPanel({
         mapProviderStreamToStreamSource(s, provider.name)
       );
       await playStreamRequest(request, {
+        forceExternal,
         sources: mappedSources,
         episodes: mappedEpisodes,
       });
@@ -317,6 +332,76 @@ export function ProviderDetailPanel({
       pushToast("error", "Playback failed", err instanceof Error ? err.message : String(err));
     } finally {
       setPlayingStream(false);
+    }
+  };
+
+  const handlePlayAlternativeSource = async (
+    source: StreamSource,
+    allSources: StreamSource[],
+    forceExternal = false
+  ) => {
+    try {
+      await playStreamRequest(
+        {
+          pluginId: `provider:${provider.id}`,
+          pluginName: provider.name,
+          itemId: activeMediaId,
+          title: details?.title ?? item.title,
+          episodeKey: selectedEpisode?.id,
+          episodeTitle: selectedEpisode?.title,
+          seasonNumber: selectedEpisode?.season,
+          episodeNumber: selectedEpisode?.episode,
+          category: isSeries ? "series" : "movies",
+          streamUrl: source.url,
+          streamType: source.streamType,
+          quality: source.quality,
+          posterUrl: details?.poster ?? item.poster,
+          resumeSecs,
+          headers: source.headers,
+          subtitles: source.subtitles,
+          externalIds: enriched?.imdbId ? { imdbId: enriched.imdbId } : {},
+        },
+        {
+          forceExternal,
+          sources: allSources,
+          episodes: mappedEpisodes,
+        }
+      );
+    } catch (err: unknown) {
+      pushToast("error", "Playback failed", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const favoriteEntry = useMemo(
+    () =>
+      activeProfilePlaylists.find(
+        (entry) =>
+          entry.playlist_name === "Favorites" &&
+          entry.provider_id === provider.id &&
+          entry.media_id === item.id
+      ) ?? null,
+    [activeProfilePlaylists, item.id, provider.id]
+  );
+
+  const handleToggleFavorite = () => {
+    if (!activeSyncProfile) {
+      pushToast("info", "Sign in to save favorites");
+      setSyncModalOpen(true);
+      return;
+    }
+    if (favoriteEntry) {
+      softDeleteSyncedPlaylistItem(favoriteEntry.id);
+      pushToast("info", "Removed from Favorites");
+    } else {
+      upsertSyncedPlaylistItem({
+        playlist_name: "Favorites",
+        provider_id: provider.id,
+        media_id: item.id,
+        title: details?.title ?? item.title,
+        poster_url: details?.poster ?? item.poster ?? null,
+        media_type: isSeries ? "series" : "movies",
+      });
+      pushToast("success", "Saved to Favorites");
     }
   };
 
@@ -433,6 +518,17 @@ export function ProviderDetailPanel({
       .map((s) => s.item);
   }, [activeMediaId, genres, item.id, item.mediaType, item.section, relatedItems]);
 
+  const allStreamsArePreview =
+    streams.length > 0 && streams.every((s) => /\bpreview\b/i.test(s.quality));
+  const fallbackHighlightReason: "empty" | "preview" | null =
+    !detailsLoading && !streamsLoading && (seasons.length === 0 || selectedEpisode !== null)
+      ? streams.length === 0
+        ? "empty"
+        : allStreamsArePreview
+          ? "preview"
+          : null
+      : null;
+
   const backdropUrl = enriched?.backdropUrl ?? details?.poster ?? item.poster;
 
   return (
@@ -440,7 +536,7 @@ export function ProviderDetailPanel({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:h-8"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
         <span>{backLabel}</span>
@@ -630,7 +726,7 @@ export function ProviderDetailPanel({
                       <button
                         type="button"
                         disabled={playingStream}
-                        onClick={() => void handlePlay(selectedStream)}
+                        onClick={() => void handlePlay(selectedStream, false)}
                         className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-5 text-[13px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
                       >
                         <Play className="h-4 w-4 fill-current" />
@@ -642,6 +738,39 @@ export function ProviderDetailPanel({
                               : `Play (${selectedStream.quality})`}
                         </span>
                       </button>
+
+                      {isAndroidPlatform() ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ok = openInExternalAndroidPlayer(
+                              selectedStream.url,
+                              details?.title ?? item.title,
+                              mapProviderStreamToStreamSource(selectedStream, provider.name)
+                                .streamType
+                            );
+                            if (!ok) {
+                              pushToast("info", "No external player app handled this stream");
+                            }
+                          }}
+                          title="Open stream in VLC, mpv-android, or MX Player"
+                          className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>External Player</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={playingStream}
+                          onClick={() => void handlePlay(selectedStream, true)}
+                          title="Open stream directly in external mpv window"
+                          className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23] disabled:opacity-60"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>Open in mpv</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"
@@ -700,6 +829,19 @@ export function ProviderDetailPanel({
                 )
               )}
 
+              <button
+                type="button"
+                onClick={handleToggleFavorite}
+                className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3.5 text-[12px] font-medium transition-colors ${
+                  favoriteEntry
+                    ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-200"
+                    : "border-[#27272a] bg-[#18181b] text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+                }`}
+              >
+                <Bookmark className={`h-4 w-4 ${favoriteEntry ? "fill-current" : ""}`} />
+                <span>{favoriteEntry ? "Favorited" : "Favorite"}</span>
+              </button>
+
               <PlaylistPickerButton
                 providerId={provider.id}
                 mediaId={item.id}
@@ -707,6 +849,54 @@ export function ProviderDetailPanel({
                 posterUrl={details?.poster ?? item.poster ?? null}
                 mediaType={isSeries ? "series" : "movies"}
               />
+
+              <button
+                type="button"
+                onClick={() => searchAcrossSources(details?.title ?? item.title)}
+                title="Search for this title across other providers and extensions"
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:border-[#3f3f46] hover:bg-[#1f1f23]"
+              >
+                <Search className="h-3.5 w-3.5 text-indigo-300" />
+                <span>Other Sources</span>
+              </button>
+
+              {simklStatus.connected ? (
+                enriched?.imdbId && (
+                  <select
+                    aria-label="Simkl list status"
+                    value={simklSelectedStatus}
+                    onChange={(e) => {
+                      const val = e.target.value as SimklStatus | "";
+                      setSimklSelectedStatus(val);
+                      if (val && enriched.imdbId) {
+                        void updateSimklItemStatus(
+                          { imdbId: enriched.imdbId },
+                          details?.title ?? item.title,
+                          parseProviderYear(enriched.year ?? item.year),
+                          isSeries ? "series" : "movies",
+                          val
+                        );
+                      }
+                    }}
+                    className="h-10 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  >
+                    <option value="">Set Simkl Status...</option>
+                    {SIMKL_STATUS_OPTIONS.map((st) => (
+                      <option key={st} value={st}>
+                        Simkl: {formatSimklStatusLabel(st)}
+                      </option>
+                    ))}
+                  </select>
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSimklModalOpen(true)}
+                  className="inline-flex h-10 items-center rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-zinc-300 hover:border-[#3f3f46] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                >
+                  Connect Simkl
+                </button>
+              )}
 
               {enriched?.trailerUrl && (
                 <button
@@ -722,6 +912,22 @@ export function ProviderDetailPanel({
           </div>
         </div>
       </div>
+
+      {!detailsLoading && (seasons.length === 0 || selectedEpisode !== null) && (
+        <CrossSourceFallbackBox
+          excludePluginId={`provider:${provider.id}`}
+          title={details?.title ?? item.title}
+          year={parseProviderYear(enriched?.year ?? item.year)}
+          category={isSeries ? "series" : "movies"}
+          imdbId={enriched?.imdbId ?? undefined}
+          season={selectedEpisode?.season}
+          episode={selectedEpisode?.episode}
+          highlightReason={fallbackHighlightReason}
+          resetKey={`${provider.id}:${activeMediaId}:${selectedEpisode?.id ?? ""}`}
+          onPlaySource={handlePlayAlternativeSource}
+          onSearchOtherSources={() => searchAcrossSources(details?.title ?? item.title)}
+        />
+      )}
 
       {seasons.length > 0 && (
         <div className="space-y-3">
@@ -811,7 +1017,7 @@ export function ProviderDetailPanel({
                           )
                         );
                     }}
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors sm:h-7 sm:w-7 ${
                       watched
                         ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                         : "border-[#27272a] bg-[#111114] text-[#71717a] hover:border-indigo-500/40 hover:text-indigo-300"

@@ -1,17 +1,16 @@
 import { Loader2, Puzzle, Search, Tv } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
-import { ExtensionDetailPanel } from "../components/ExtensionDetailPanel";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
 import { MediaGrid } from "../components/MediaGrid";
-import { ProviderDetailPanel } from "../components/ProviderDetailPanel";
 import { ProviderMediaCard } from "../components/ProviderMediaCard";
 import { MediaGridSkeleton } from "../components/Skeletons";
-import { useDetailScrollRestore } from "../hooks/useDetailScrollRestore";
 import {
   OPEN_EXT_DETAIL_EVENT,
   OPEN_PROVIDER_DETAIL_EVENT,
 } from "../lib/commandActions";
+import { isNsfwContent } from "../lib/contentFilter";
+import { HOME_PREFS_UPDATED_EVENT, getHideNsfw } from "../lib/homePreferences";
 import {
   UNTAGGED_LANGUAGE_FILTER,
   providerItemMatchesLanguage,
@@ -122,8 +121,18 @@ export function SearchView() {
     settings,
     resetFilters,
     setActiveView,
+    openProviderDetail,
+    openExtensionDetail,
+    closeDetail,
     searchInputRef,
   } = useAppStore();
+
+  const [hideNsfw, setHideNsfwState] = useState<boolean>(() => getHideNsfw());
+  useEffect(() => {
+    const syncPrefs = () => setHideNsfwState(getHideNsfw());
+    window.addEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
+    return () => window.removeEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
+  }, []);
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [extensions, setExtensions] = useState<ExtInstalledEntry[]>([]);
@@ -135,7 +144,6 @@ export function SearchView() {
   const [extHasNext, setExtHasNext] = useState(false);
   const [extLoading, setExtLoading] = useState(false);
   const [extError, setExtError] = useState<string | null>(null);
-  const [selectedExtDetail, setSelectedExtDetail] = useState<ExtSearchItem | null>(null);
   const [providerQuery, setProviderQuery] = useState("");
   const [activeFeed, setActiveFeed] = useState<ProviderFeedKind>("home");
   const [providerItems, setProviderItems] = useState<ProviderMediaItem[]>([]);
@@ -152,10 +160,6 @@ export function SearchView() {
   >([]);
   const [liveCatalogItems, setLiveCatalogItems] = useState<CatalogItem[]>([]);
   const [liveCatalogLoading, setLiveCatalogLoading] = useState(false);
-  const [selectedGlobalExtDetail, setSelectedGlobalExtDetail] = useState<{
-    ext: ExtInstalledEntry;
-    item: ExtSearchItem;
-  } | null>(null);
   const [showFailedSources, setShowFailedSources] = useState(false);
 
   useEffect(() => {
@@ -165,38 +169,33 @@ export function SearchView() {
   const lastGlobalQueryRef = useRef(debouncedQuery.trim());
   const selectedProviderIdRef = useRef(selectedProviderId);
   selectedProviderIdRef.current = selectedProviderId;
-  const scrollAnchorRef = useRef<HTMLElement | null>(null);
-  const [selectedDetail, setSelectedDetail] = useState<{
-    provider: ProviderInfo;
-    item: ProviderMediaItem;
-  } | null>(null);
 
-  useDetailScrollRestore(
-    Boolean(selectedDetail || selectedExtDetail || selectedGlobalExtDetail),
-    scrollAnchorRef
-  );
-
-  const consumePendingProviderDetail = useCallback((list: ProviderInfo[]) => {
-    const raw = window.sessionStorage.getItem("winstream.open_provider_detail");
-    if (!raw) return;
-    window.sessionStorage.removeItem("winstream.open_provider_detail");
-    try {
-      const parsed = JSON.parse(raw) as {
-        provider?: ProviderInfo;
-        item?: ProviderMediaItem;
-      };
-      if (
-        parsed.provider &&
-        parsed.item &&
-        list.some((p) => p.id === parsed.provider?.id)
-      ) {
-        setSelectedProviderId(parsed.provider.id);
-        setSelectedDetail({ provider: parsed.provider, item: parsed.item });
+  const consumePendingProviderDetail = useCallback(
+    (list: ProviderInfo[]) => {
+      const raw = window.sessionStorage.getItem("winstream.open_provider_detail");
+      if (!raw) return;
+      window.sessionStorage.removeItem("winstream.open_provider_detail");
+      try {
+        const parsed = JSON.parse(raw) as {
+          provider?: ProviderInfo;
+          item?: ProviderMediaItem;
+        };
+        if (
+          parsed.provider &&
+          parsed.item &&
+          list.some((p) => p.id === parsed.provider?.id)
+        ) {
+          setSelectedProviderId(parsed.provider.id);
+          openProviderDetail(parsed.provider, parsed.item, {
+            backLabel: `Back to ${parsed.provider.name}`,
+          });
+        }
+      } catch {
+        // Ignore malformed sessionStorage payload
       }
-    } catch {
-      // Ignore malformed sessionStorage payload
-    }
-  }, []);
+    },
+    [openProviderDetail]
+  );
 
   const loadProviders = useCallback(async () => {
     try {
@@ -210,9 +209,6 @@ export function SearchView() {
         prev !== "catalog" && !prev.startsWith("ext:") && !activeIds.has(prev)
           ? "catalog"
           : prev
-      );
-      setSelectedDetail((cur) =>
-        cur && !activeIds.has(cur.provider.id) ? null : cur
       );
       consumePendingProviderDetail(list);
     } catch {
@@ -230,37 +226,35 @@ export function SearchView() {
       setRawGlobalExtResults((cur) =>
         pruneByActiveIds(cur, (row) => row.ext.id, enabledIds)
       );
-      setSelectedGlobalExtDetail((cur) =>
-        cur && !enabledIds.has(cur.ext.id) ? null : cur
-      );
       if (selectedProviderIdRef.current.startsWith("ext:")) {
         const currentExtId = selectedProviderIdRef.current.slice(4);
         if (!enabledIds.has(currentExtId)) {
-          setSelectedExtDetail(null);
           setSelectedProviderId("catalog");
         }
       }
       const pending = window.sessionStorage.getItem("winstream.active_ext_id");
       const pendingDetail = window.sessionStorage.getItem("winstream.open_ext_detail");
       if (pending && list.some((e) => e.id === pending)) {
+        const targetExt = list.find((e) => e.id === pending);
         window.sessionStorage.removeItem("winstream.active_ext_id");
         setSelectedProviderId(`ext:${pending}`);
-        if (pendingDetail) {
+        if (pendingDetail && targetExt) {
           window.sessionStorage.removeItem("winstream.open_ext_detail");
           try {
             const parsed = JSON.parse(pendingDetail) as ExtSearchItem;
-            setSelectedExtDetail(parsed);
+            openExtensionDetail(targetExt, parsed.url, parsed.name, {
+              itemPoster: parsed.posterUrl || undefined,
+              backLabel: `Back to ${targetExt.name}`,
+            });
           } catch {
-            setSelectedExtDetail(null);
+            // Ignore malformed sessionStorage payload
           }
-        } else {
-          setSelectedExtDetail(null);
         }
       }
     } catch {
       // Ignore outside Tauri runtime
     }
-  }, []);
+  }, [openExtensionDetail]);
 
   useEffect(() => {
     void loadProviders();
@@ -400,11 +394,10 @@ export function SearchView() {
   useEffect(() => {
     const trimmed = debouncedQuery.trim();
     if (trimmed && trimmed !== lastGlobalQueryRef.current) {
-      setSelectedDetail(null);
-      setSelectedGlobalExtDetail(null);
+      closeDetail();
     }
     lastGlobalQueryRef.current = trimmed;
-  }, [debouncedQuery]);
+  }, [closeDetail, debouncedQuery]);
 
   // Unified global search across all enabled JS extensions when on "All Sources"
   useEffect(() => {
@@ -456,9 +449,33 @@ export function SearchView() {
     [rawGlobalExtResults]
   );
 
+  const globalExtResults = useMemo(
+    () =>
+      rawGlobalExtResults.map((row) => ({
+        ...row,
+        items: hideNsfw
+          ? row.items.filter((entry) => !isNsfwContent({ title: entry.name }))
+          : row.items,
+      })),
+    [hideNsfw, rawGlobalExtResults]
+  );
+
+  const visibleExtItems = useMemo(
+    () =>
+      hideNsfw
+        ? extItems.filter((entry) => !isNsfwContent({ title: entry.name }))
+        : extItems,
+    [extItems, hideNsfw]
+  );
+
+  const visibleProviderItems = useMemo(
+    () => (hideNsfw ? providerItems.filter((item) => !isNsfwContent(item)) : providerItems),
+    [hideNsfw, providerItems]
+  );
+
   const globalExtTotal = useMemo(
-    () => rawGlobalExtResults.reduce((sum, row) => sum + row.items.length, 0),
-    [rawGlobalExtResults]
+    () => globalExtResults.reduce((sum, row) => sum + row.items.length, 0),
+    [globalExtResults]
   );
 
   // Unified global search across all enabled providers when on "All Sources"
@@ -508,6 +525,7 @@ export function SearchView() {
       rawGlobalProviderResults.map((entry) => ({
         ...entry,
         items: entry.items.filter((item) => {
+          if (hideNsfw && isNsfwContent(item)) return false;
           const lower = item.mediaType.toLowerCase();
           if (categoryFilter === "movies" && lower !== "movie") return false;
           if (categoryFilter === "series" && lower !== "tv" && lower !== "series") return false;
@@ -520,7 +538,13 @@ export function SearchView() {
           );
         }),
       })),
-    [rawGlobalProviderResults, categoryFilter, languageFilter, includeUntaggedInLanguageFilter]
+    [
+      rawGlobalProviderResults,
+      hideNsfw,
+      categoryFilter,
+      languageFilter,
+      includeUntaggedInLanguageFilter,
+    ]
   );
 
   const globalProviderTotal = useMemo(
@@ -554,19 +578,21 @@ export function SearchView() {
   }, [selectedProviderId, debouncedQuery, categoryFilter]);
 
   const mergedCatalog = useMemo(() => {
+    const filterNsfw = (list: CatalogItem[]) =>
+      hideNsfw ? list.filter((item) => !isNsfwContent(item)) : list;
     if (!debouncedQuery.trim() || liveCatalogItems.length === 0) {
-      return catalog;
+      return filterNsfw(catalog);
     }
     const seen = new Set<string>();
     const out: CatalogItem[] = [];
-    for (const item of catalog) {
+    for (const item of filterNsfw(catalog)) {
       const key = `${item.pluginId}:${item.itemId}`;
       if (!seen.has(key)) {
         seen.add(key);
         out.push(item);
       }
     }
-    for (const item of liveCatalogItems) {
+    for (const item of filterNsfw(liveCatalogItems)) {
       const key = `${item.pluginId}:${item.itemId}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -574,7 +600,7 @@ export function SearchView() {
       }
     }
     return out;
-  }, [catalog, liveCatalogItems, debouncedQuery]);
+  }, [catalog, liveCatalogItems, debouncedQuery, hideNsfw]);
 
   const failedGlobalSources = useMemo(() => {
     const out: Array<{
@@ -606,15 +632,11 @@ export function SearchView() {
     return out;
   }, [globalProviderResults, rawGlobalExtResults]);
 
-  const closeDetailView = useCallback(() => {
-    setSelectedDetail(null);
-  }, []);
-
   const hasFilters =
     Boolean(debouncedQuery) || categoryFilter !== "all" || languageFilter !== "all";
 
   return (
-    <section ref={scrollAnchorRef} aria-labelledby="search-heading" className="space-y-4">
+    <section aria-labelledby="search-heading" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
           <h1 id="search-heading" className="text-[20px] font-semibold text-[#fafafa]">
@@ -622,9 +644,9 @@ export function SearchView() {
           </h1>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
             {activeExtension
-              ? extItems.length
+              ? visibleExtItems.length
               : activeProvider
-                ? providerItems.length
+                ? visibleProviderItems.length
                 : mergedCatalog.length + globalProviderTotal + globalExtTotal}
           </span>
         </div>
@@ -647,9 +669,7 @@ export function SearchView() {
             type="button"
             onClick={() => {
               setSelectedProviderId("catalog");
-              setSelectedExtDetail(null);
-              setSelectedGlobalExtDetail(null);
-              closeDetailView();
+              closeDetail();
             }}
             className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
               selectedProviderId === "catalog"
@@ -667,9 +687,7 @@ export function SearchView() {
                 type="button"
                 onClick={() => {
                   setSelectedProviderId(p.id);
-                  setSelectedExtDetail(null);
-                  setSelectedGlobalExtDetail(null);
-                  closeDetailView();
+                  closeDetail();
                 }}
                 className={`h-8 shrink-0 rounded-lg px-3 text-[12px] font-medium transition-colors ${
                   active
@@ -691,9 +709,7 @@ export function SearchView() {
                 onClick={() => {
                   setSelectedProviderId(key);
                   setExtPage(1);
-                  setSelectedExtDetail(null);
-                  setSelectedGlobalExtDetail(null);
-                  closeDetailView();
+                  closeDetail();
                 }}
                 className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium transition-colors ${
                   active
@@ -709,15 +725,7 @@ export function SearchView() {
         </div>
       )}
 
-      {activeExtension && selectedExtDetail ? (
-        <ExtensionDetailPanel
-          extension={activeExtension}
-          itemUrl={selectedExtDetail.url}
-          itemTitle={selectedExtDetail.name}
-          itemPoster={selectedExtDetail.posterUrl || undefined}
-          onBack={() => setSelectedExtDetail(null)}
-        />
-      ) : activeExtension ? (
+      {activeExtension ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
             <div className="relative w-full max-w-md flex-1">
@@ -776,7 +784,7 @@ export function SearchView() {
 
           {extLoading ? (
             <MediaGridSkeleton aspectRatio="2:3" />
-          ) : extItems.length === 0 ? (
+          ) : visibleExtItems.length === 0 ? (
             <EmptyState
               icon={Puzzle}
               title={`No results from ${activeExtension.name}`}
@@ -785,11 +793,16 @@ export function SearchView() {
           ) : (
             <div className="space-y-4">
               <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
-                {extItems.map((entry) => (
+                {visibleExtItems.map((entry) => (
                   <button
                     key={entry.url}
                     type="button"
-                    onClick={() => setSelectedExtDetail(entry)}
+                    onClick={() =>
+                      openExtensionDetail(activeExtension, entry.url, entry.name, {
+                        itemPoster: entry.posterUrl || undefined,
+                        backLabel: `Back to ${activeExtension.name}`,
+                      })
+                    }
                     className="group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46]"
                   >
                     <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
@@ -839,21 +852,6 @@ export function SearchView() {
             </div>
           )}
         </div>
-      ) : selectedGlobalExtDetail ? (
-        <ExtensionDetailPanel
-          extension={selectedGlobalExtDetail.ext}
-          itemUrl={selectedGlobalExtDetail.item.url}
-          itemTitle={selectedGlobalExtDetail.item.name}
-          itemPoster={selectedGlobalExtDetail.item.posterUrl || undefined}
-          onBack={() => setSelectedGlobalExtDetail(null)}
-        />
-      ) : selectedDetail ? (
-        <ProviderDetailPanel
-          provider={selectedDetail.provider}
-          item={selectedDetail.item}
-          backLabel={`Back to ${activeProvider ? activeProvider.name : "All Sources"}`}
-          onBack={closeDetailView}
-        />
       ) : !activeProvider ? (
         <div className="space-y-6">
           {(debouncedQuery || languageFilter !== "all") && (
@@ -928,7 +926,12 @@ export function SearchView() {
                   <ProviderCardGrid
                     items={items}
                     keyPrefix={provider.id}
-                    onSelect={(item) => setSelectedDetail({ provider, item })}
+                    onSelect={(item) =>
+                      openProviderDetail(provider, item, {
+                        backLabel: "Back to Search",
+                        relatedItems: items,
+                      })
+                    }
                   />
                 </div>
               );
@@ -943,7 +946,7 @@ export function SearchView() {
           )}
 
           {debouncedQuery.trim() &&
-            rawGlobalExtResults.map(({ ext, items, loading }) => {
+            globalExtResults.map(({ ext, items, loading }) => {
               if (loading || items.length === 0) return null;
               return (
                 <div key={`global-ext-${ext.id}`} className="space-y-3">
@@ -960,7 +963,12 @@ export function SearchView() {
                         key={`${ext.id}-${entry.url}`}
                         entry={entry}
                         sourceName={ext.name}
-                        onSelect={() => setSelectedGlobalExtDetail({ ext, item: entry })}
+                        onSelect={() =>
+                          openExtensionDetail(ext, entry.url, entry.name, {
+                            itemPoster: entry.posterUrl || undefined,
+                            backLabel: "Back to Search",
+                          })
+                        }
                       />
                     ))}
                   </div>
@@ -1096,7 +1104,7 @@ export function SearchView() {
 
           {providerLoading ? (
             <MediaGridSkeleton aspectRatio="2:3" />
-          ) : providerItems.length === 0 ? (
+          ) : visibleProviderItems.length === 0 ? (
             <EmptyState
               icon={Search}
               title={
@@ -1114,8 +1122,13 @@ export function SearchView() {
             />
           ) : (
             <ProviderCardGrid
-              items={providerItems}
-              onSelect={(item) => setSelectedDetail({ provider: activeProvider, item })}
+              items={visibleProviderItems}
+              onSelect={(item) =>
+                openProviderDetail(activeProvider, item, {
+                  backLabel: `Back to ${activeProvider.name}`,
+                  relatedItems: visibleProviderItems,
+                })
+              }
             />
           )}
         </div>

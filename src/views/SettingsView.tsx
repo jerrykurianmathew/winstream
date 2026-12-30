@@ -26,9 +26,14 @@ import {
   type TmdbConfigStatus,
   type UpdateCheckResult,
 } from "../lib/features";
+import {
+  HOME_PREFS_UPDATED_EVENT,
+  getHideNsfw,
+  setHideNsfw as persistHideNsfw,
+} from "../lib/homePreferences";
 import { LANGUAGE_PREFERENCE_OPTIONS } from "../lib/languages";
 import { exportReposBackup, parseIpcError, testDnsMode } from "../lib/tauri";
-import { useAppStore } from "../store/useAppStore";
+import { useAppActivity, useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
 import type { AspectRatio, AudioPreference, DnsMode, PlayerMode } from "../types/media";
 
@@ -51,7 +56,6 @@ export function SettingsView() {
     settings,
     mpvStatus,
     simklStatus,
-    simklSyncState,
     diagnostics,
     saveSettings,
     setMpvDialogOpen,
@@ -61,6 +65,14 @@ export function SettingsView() {
     refreshAll,
     pushToast,
   } = useAppStore();
+  const { simklSyncState } = useAppActivity();
+  const [hideNsfw, setHideNsfw] = useState<boolean>(() => getHideNsfw());
+
+  useEffect(() => {
+    const syncPrefs = () => setHideNsfw(getHideNsfw());
+    window.addEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
+    return () => window.removeEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
+  }, []);
   const {
     syncSession,
     activeSyncProfile,
@@ -578,6 +590,28 @@ export function SettingsView() {
               </label>
             </div>
           </div>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 py-2.5">
+            <div className="min-w-0">
+              <span className="block text-[12px] font-medium text-[#fafafa]">
+                Hide NSFW Content
+              </span>
+              <span className="block text-[11px] text-[#71717a]">
+                Filter adult/18+/NSFW titles across Home, Search, and Extensions
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={hideNsfw}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setHideNsfw(checked);
+                persistHideNsfw(checked);
+                pushToast("info", checked ? "NSFW filter enabled" : "NSFW filter disabled");
+              }}
+              className="h-4 w-4 shrink-0 accent-[#6366f1]"
+            />
+          </label>
         </div>
 
         <div>

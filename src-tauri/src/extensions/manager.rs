@@ -1536,20 +1536,6 @@ impl ExtensionManager {
             telemetry: report.telemetry,
         })
     }
-
-    #[allow(dead_code)]
-    pub async fn get_nuvio_streams(
-        &self,
-        extension_id: String,
-        tmdb_id: String,
-        media_type: String,
-        season: Option<u32>,
-        episode: Option<u32>,
-    ) -> Result<Vec<ExtVideoSource>, String> {
-        self.get_nuvio_streams_detailed(extension_id, tmdb_id, media_type, season, episode)
-            .await
-            .map(|out| out.streams)
-    }
 }
 
 #[cfg(test)]

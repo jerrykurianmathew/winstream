@@ -1191,7 +1191,10 @@ async fn run_embedded_pipe_loop(
     }
 
     let Some(pipe) = client else {
-        eprintln!("[WinStream embedded-mpv] Failed to connect to IPC pipe '{pipe_name}' after 8s");
+        crate::diagnostics::log_error(
+            "embedded-mpv",
+            format!("Failed to connect to IPC pipe '{pipe_name}' after 8s"),
+        );
         let should_emit = inner
             .lock()
             .ok()
@@ -1249,7 +1252,10 @@ async fn run_embedded_pipe_loop(
         "\n"
     );
     if let Err(e) = writer.write_all(observe_cmds.as_bytes()).await {
-        eprintln!("[WinStream embedded-mpv] Failed to write observe_property commands: {e}");
+        crate::diagnostics::log_warn(
+            "embedded-mpv",
+            format!("Failed to write observe_property commands: {e}"),
+        );
         return;
     }
     let _ = writer.flush().await;
@@ -1292,7 +1298,10 @@ async fn run_embedded_pipe_loop(
                     break;
                 };
                 if let Err(e) = writer.write_all(cmd_line.as_bytes()).await {
-                    eprintln!("[WinStream embedded-mpv] Failed to write command to IPC pipe: {e}");
+                    crate::diagnostics::log_warn(
+                        "embedded-mpv",
+                        format!("Failed to write command to IPC pipe: {e}"),
+                    );
                     break;
                 }
                 let _ = writer.flush().await;
@@ -1300,11 +1309,14 @@ async fn run_embedded_pipe_loop(
             read_res = buf_reader.read_until(b'\n', &mut raw_line) => {
                 match read_res {
                     Ok(0) => {
-                        eprintln!("[WinStream embedded-mpv] IPC pipe EOF");
+                        crate::diagnostics::log_info("embedded-mpv", "IPC pipe EOF");
                         break;
                     }
                     Err(e) => {
-                        eprintln!("[WinStream embedded-mpv] IPC pipe read error: {e}");
+                        crate::diagnostics::log_warn(
+                            "embedded-mpv",
+                            format!("IPC pipe read error: {e}"),
+                        );
                         break;
                     }
                     Ok(_) => {}

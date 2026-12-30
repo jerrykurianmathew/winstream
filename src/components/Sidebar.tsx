@@ -13,7 +13,7 @@ import {
   User,
 } from "lucide-react";
 import { isAndroidPlatform } from "../lib/platform";
-import { useAppStore } from "../store/useAppStore";
+import { useAppActivity, useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
 import type { NavView } from "../types/media";
 
@@ -44,10 +44,10 @@ export function Sidebar() {
     mpvStatus,
     setMpvDialogOpen,
     simklStatus,
-    simklSyncState,
     setSimklModalOpen,
     syncSimkl,
   } = useAppStore();
+  const { simklSyncState } = useAppActivity();
   const {
     syncSession,
     activeSyncProfile,

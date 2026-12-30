@@ -32,7 +32,7 @@ use crate::tracker::simkl::SimklProvider;
 use crate::tracker::{ScrobbleAction, ScrobbleEvent, TrackerProvider};
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
@@ -830,6 +830,126 @@ pub async fn resolve_media_streams(
     Ok(result)
 }
 
+pub(crate) fn build_cross_source_video_id(
+    imdb_id: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Option<String> {
+    let clean_imdb = imdb_id
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"));
+    match (season, episode) {
+        (Some(se), Some(ep)) => Some(format!("{}:{se}:{ep}", clean_imdb.unwrap_or("title"))),
+        (None, Some(ep)) => Some(format!("title:1:{ep}")),
+        (_, None) => None,
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_cross_source_streams(
+    state: State<'_, AppState>,
+    exclude_plugin_id: String,
+    title: String,
+    year: Option<i32>,
+    category: MediaCategory,
+    imdb_id: Option<String>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<Vec<StreamSource>, AppError> {
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() || category == MediaCategory::Live {
+        return Ok(Vec::new());
+    }
+    let clean_imdb = imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"));
+    let stremio_video_id = build_cross_source_video_id(clean_imdb, season, episode);
+
+    let addons = state
+        .db
+        .list_enabled_stremio_manifests()
+        .unwrap_or_default();
+    let has_stream_addon = any_addon_declares_stream_resource(&addons);
+    let has_nuvio_ext = state.extensions.has_enabled_nuvio();
+    let excluded_hosts = std::collections::HashSet::new();
+
+    let stremio_fut = async {
+        if !addons.is_empty() && has_stream_addon {
+            if let Some(tt) = clean_imdb {
+                let primary_type = map_category_to_stremio_type(category);
+                let target_id = stremio_video_id.as_deref().unwrap_or(tt);
+                return resolve_stremio_streams_with_fallback(&addons, primary_type, target_id)
+                    .await
+                    .0;
+            }
+        }
+        Vec::new()
+    };
+
+    let nuvio_fut = async {
+        if has_nuvio_ext {
+            crate::stream_fallback::resolve_nuvio_streams(
+                &state.db,
+                &state.secrets,
+                &state.extensions,
+                None,
+                clean_imdb,
+                clean_imdb.unwrap_or(""),
+                trimmed_title,
+                year,
+                category,
+                stremio_video_id.as_deref(),
+                20,
+                &excluded_hosts,
+            )
+            .await
+        } else {
+            Vec::new()
+        }
+    };
+
+    let fallback_fut = fallback_resolve_streams(
+        &state.providers,
+        &state.extensions,
+        &exclude_plugin_id,
+        trimmed_title,
+        year,
+        category,
+        stremio_video_id.as_deref(),
+        15,
+    );
+
+    let (stremio_raw, nuvio_sources, fallback_raw) =
+        tokio::join!(stremio_fut, nuvio_fut, fallback_fut);
+
+    let mut combined_raw = stremio_raw;
+    crate::stream_fallback::append_dedup_sources(&mut combined_raw, fallback_raw);
+
+    let mut sources = if combined_raw.is_empty() {
+        combined_raw
+    } else {
+        crate::stream_fallback::verify_and_rank_sources(
+            combined_raw,
+            &state.extensions,
+            &excluded_hosts,
+            None,
+            clean_imdb,
+            trimmed_title,
+            year,
+            category == MediaCategory::Movies,
+        )
+        .await
+    };
+
+    if !nuvio_sources.is_empty() {
+        crate::stream_fallback::append_dedup_sources(&mut sources, nuvio_sources);
+    }
+
+    Ok(sources)
+}
+
 pub(crate) fn merge_fallback_sources(
     sources: &mut Vec<StreamSource>,
     skipped_p2p_count: &mut usize,
@@ -1507,13 +1627,18 @@ pub async fn enrich_catalog_languages(
     }
 
     let addons = Arc::new(state.db.list_enabled_stremio_manifests()?);
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .redirect(crate::providers::native::public_redirect_policy(5))
-        .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
-        .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    static LANG_SCAN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let http = LANG_SCAN_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(6))
+                .redirect(crate::providers::native::public_redirect_policy(5))
+                .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
+                .user_agent(concat!("WinStream/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone();
     let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let mut join_set = tokio::task::JoinSet::new();
 
@@ -2176,5 +2301,22 @@ mod tests {
         merge_fallback_sources(&mut empty_sources, &mut preserved_skipped, Vec::new());
         assert!(empty_sources.is_empty());
         assert_eq!(preserved_skipped, 105);
+    }
+
+    #[test]
+    fn builds_cross_source_stremio_video_id_for_movies_and_episodes() {
+        assert_eq!(build_cross_source_video_id(Some("tt1234567"), None, None), None);
+        assert_eq!(
+            build_cross_source_video_id(Some("tt1234567"), Some(2), Some(5)),
+            Some("tt1234567:2:5".to_string())
+        );
+        assert_eq!(
+            build_cross_source_video_id(None, Some(1), Some(3)),
+            Some("title:1:3".to_string())
+        );
+        assert_eq!(
+            build_cross_source_video_id(Some("invalid"), None, Some(7)),
+            Some("title:1:7".to_string())
+        );
     }
 }

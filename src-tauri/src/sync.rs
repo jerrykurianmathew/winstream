@@ -75,8 +75,6 @@ struct ProfilesResponse {
 
 #[derive(Debug, Deserialize)]
 struct UpsertProfileResponse {
-    #[allow(dead_code)]
-    ok: bool,
     server_time: i64,
 }
 
