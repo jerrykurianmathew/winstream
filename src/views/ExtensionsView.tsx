@@ -24,6 +24,11 @@ import {
   toggleSelection,
 } from "../lib/selection";
 import {
+  PHISHER_CS3_REPO_URL,
+  hasNativeCloudStreamHost,
+  isCloudStreamExtension,
+} from "../lib/cloudstreamAndroid";
+import {
   HOME_PREFS_UPDATED_EVENT,
   getHideNsfw,
   setHideNsfw as persistHideNsfw,
@@ -98,7 +103,9 @@ export function ExtensionsView() {
   }, []);
   const [catalogQuery, setCatalogQuery] = useState("");
   const [installedQuery, setInstalledQuery] = useState("");
-  const [catalogKindFilter, setCatalogKindFilter] = useState<"all" | "mangayomi" | "nuvio">("all");
+  const [catalogKindFilter, setCatalogKindFilter] = useState<
+    "all" | "mangayomi" | "nuvio" | "cloudstream"
+  >("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const lastAnchorIdRef = useRef<string | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
@@ -180,13 +187,17 @@ export function ExtensionsView() {
     [catalog]
   );
 
-  const hasBothCatalogKinds = useMemo(() => {
+  const hasMultipleCatalogKinds = useMemo(() => {
     let hasNuvio = false;
     let hasMangayomi = false;
+    let hasCloudStream = false;
     for (const entry of catalog) {
-      if (isNuvioExtension(entry)) hasNuvio = true;
+      if (isCloudStreamExtension(entry)) hasCloudStream = true;
+      else if (isNuvioExtension(entry)) hasNuvio = true;
       else hasMangayomi = true;
-      if (hasNuvio && hasMangayomi) return true;
+      if ((hasNuvio ? 1 : 0) + (hasMangayomi ? 1 : 0) + (hasCloudStream ? 1 : 0) >= 2) {
+        return true;
+      }
     }
     return false;
   }, [catalog]);
@@ -195,8 +206,14 @@ export function ExtensionsView() {
     const q = catalogQuery.trim().toLowerCase();
     return catalog.filter((entry) => {
       if (hideNsfw && entry.isNsfw) return false;
+      if (catalogKindFilter === "cloudstream" && !isCloudStreamExtension(entry)) return false;
       if (catalogKindFilter === "nuvio" && !isNuvioExtension(entry)) return false;
-      if (catalogKindFilter === "mangayomi" && isNuvioExtension(entry)) return false;
+      if (
+        catalogKindFilter === "mangayomi" &&
+        (isNuvioExtension(entry) || isCloudStreamExtension(entry))
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         entry.name.toLowerCase().includes(q) ||
@@ -1023,6 +1040,15 @@ export function ExtensionsView() {
             )}
             <span>Add Repo</span>
           </button>
+          {hasNativeCloudStreamHost() && (
+            <button
+              type="button"
+              onClick={() => setRepoInput(PHISHER_CS3_REPO_URL)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 text-[12px] font-semibold text-amber-200 hover:bg-amber-500/20"
+            >
+              <span>Phisher Repo (CS3)</span>
+            </button>
+          )}
         </form>
 
         {repos.length > 0 && (
@@ -1350,9 +1376,9 @@ export function ExtensionsView() {
               </button>
             )}
           </div>
-          {hasBothCatalogKinds && (
-            <div className="flex items-center gap-1 rounded-lg border border-[#27272a] bg-[#111114] p-1">
-              {(["all", "mangayomi", "nuvio"] as const).map((kind) => (
+          {hasMultipleCatalogKinds && (
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#27272a] bg-[#111114] p-1">
+              {(["all", "mangayomi", "nuvio", "cloudstream"] as const).map((kind) => (
                 <button
                   key={kind}
                   type="button"
@@ -1363,7 +1389,7 @@ export function ExtensionsView() {
                       : "text-[#a1a1aa] hover:text-[#fafafa]"
                   }`}
                 >
-                  {kind === "all" ? "All" : kind}
+                  {kind === "all" ? "All" : kind === "cloudstream" ? "CS3" : kind}
                 </button>
               ))}
             </div>
@@ -1527,6 +1553,7 @@ export function ExtensionsView() {
               const catMatch = catalog.find((c) => c.id === ext.id);
               const busy = busyExtId === ext.id || isBulkBusy;
               const isNuvio = isNuvioExtension(ext);
+              const isCs3 = isCloudStreamExtension(ext);
               const isSelected = effectiveSelectedIds.has(ext.id);
               return (
                 <div
@@ -1556,6 +1583,11 @@ export function ExtensionsView() {
                       <h3 className="truncate text-[13px] font-semibold text-[#fafafa]">
                         {ext.name}
                       </h3>
+                      {isCs3 && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                          CS3
+                        </span>
+                      )}
                       {isNuvio && (
                         <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
                           Nuvio
@@ -1754,6 +1786,7 @@ export function ExtensionsView() {
           {visibleCatalog.map((ext) => {
             const busy = busyExtId === ext.id || isBulkBusy;
             const isNuvio = isNuvioExtension(ext);
+            const isCs3 = isCloudStreamExtension(ext);
             const isSelected = effectiveSelectedIds.has(ext.id);
             return (
               <div
@@ -1783,6 +1816,11 @@ export function ExtensionsView() {
                     <h3 className="truncate text-[13px] font-semibold text-[#fafafa]">
                       {ext.name}
                     </h3>
+                    {isCs3 && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                        CS3
+                      </span>
+                    )}
                     {isNuvio && (
                       <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
                         Nuvio

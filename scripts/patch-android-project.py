@@ -6,12 +6,15 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+ROOT_GRADLE_PATH = ROOT / "src-tauri/gen/android/build.gradle.kts"
+BUILDSRC_GRADLE_PATH = ROOT / "src-tauri/gen/android/buildSrc/build.gradle.kts"
 MANIFEST_PATH = ROOT / "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
 NSC_PATH = ROOT / "src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml"
 GRADLE_PATH = ROOT / "src-tauri/gen/android/app/build.gradle.kts"
 PROGUARD_PATH = ROOT / "src-tauri/gen/android/app/proguard-rules.pro"
 JAVA_ROOT = ROOT / "src-tauri/gen/android/app/src/main/java"
 SRC_JAVA_DIR = ROOT / "android-native/java/com/winstream/desktop"
+SRC_CS3_JAVA_DIR = ROOT / "android-native/java/com/lagradost"
 SRC_LAYOUT = ROOT / "android-native/res/layout/activity_player.xml"
 DST_LAYOUT = ROOT / "src-tauri/gen/android/app/src/main/res/layout/activity_player.xml"
 
@@ -112,6 +115,37 @@ def main() -> None:
     NSC_PATH.write_text(nsc_xml, encoding="utf-8")
     print(f"Wrote {NSC_PATH}")
 
+    if ROOT_GRADLE_PATH.exists():
+        root_text = ROOT_GRADLE_PATH.read_text(encoding="utf-8")
+        updated_root = re.sub(
+            r"org\.jetbrains\.kotlin:kotlin-gradle-plugin:2\.[0-3]\.\d+",
+            "org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.0",
+            root_text,
+        )
+        if "jitpack.io" not in updated_root:
+            updated_root = re.sub(
+                r"(mavenCentral\(\))",
+                r'\1\n        maven("https://jitpack.io")',
+                updated_root,
+            )
+        if updated_root != root_text:
+            ROOT_GRADLE_PATH.write_text(updated_root, encoding="utf-8")
+            print(f"Patched {ROOT_GRADLE_PATH} (Kotlin 2.4.0 + JitPack)")
+
+    if BUILDSRC_GRADLE_PATH.exists():
+        bs_text = BUILDSRC_GRADLE_PATH.read_text(encoding="utf-8")
+        updated_bs = bs_text
+        if "org.jetbrains.kotlin:kotlin-gradle-plugin" not in updated_bs:
+            updated_bs = re.sub(
+                r'(implementation\("com\.android\.tools\.build:gradle:[^"]+"\))',
+                r'\1\n    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.0")',
+                updated_bs,
+                count=1,
+            )
+        if updated_bs != bs_text:
+            BUILDSRC_GRADLE_PATH.write_text(updated_bs, encoding="utf-8")
+            print(f"Patched {BUILDSRC_GRADLE_PATH} (Kotlin Gradle plugin 2.4.0)")
+
     if GRADLE_PATH.exists():
         gradle_text = GRADLE_PATH.read_text(encoding="utf-8")
         updated_gradle = re.sub(
@@ -119,6 +153,42 @@ def main() -> None:
             'manifestPlaceholders["usesCleartextTraffic"] = "true"',
             gradle_text,
         )
+        updated_gradle = updated_gradle.replace(
+            "JavaVersion.VERSION_1_8", "JavaVersion.VERSION_11"
+        )
+        updated_gradle = updated_gradle.replace(
+            "JvmTarget.JVM_1_8", "JvmTarget.JVM_11"
+        )
+        if "META-INF/INDEX.LIST" not in updated_gradle:
+            packaging_block = (
+                "    packaging {\n"
+                "        resources {\n"
+                "            excludes += listOf(\n"
+                '                "META-INF/DEPENDENCIES",\n'
+                '                "META-INF/LICENSE",\n'
+                '                "META-INF/LICENSE.txt",\n'
+                '                "META-INF/NOTICE",\n'
+                '                "META-INF/NOTICE.txt",\n'
+                '                "META-INF/INDEX.LIST",\n'
+                '                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",\n'
+                "            )\n"
+                "        }\n"
+                "    }\n"
+            )
+            updated_gradle, count = re.subn(
+                r"(\s*buildFeatures\s*\{)",
+                "\n" + packaging_block + r"\1",
+                updated_gradle,
+                count=1,
+            )
+            if count == 0:
+                updated_gradle = re.sub(
+                    r"(compileOptions\s*\{[^}]*\})",
+                    r"\1\n" + packaging_block,
+                    updated_gradle,
+                    count=1,
+                    flags=re.DOTALL,
+                )
         if "androidx.media3:media3-exoplayer" not in updated_gradle:
             media3_deps = (
                 '\n    implementation("androidx.media3:media3-exoplayer:1.5.1")'
@@ -161,9 +231,55 @@ def main() -> None:
                     file=sys.stderr,
                 )
                 sys.exit(1)
+        if "com.github.recloudstream.cloudstream:library-android" not in updated_gradle:
+            cs3_deps = (
+                '\n    implementation("com.github.recloudstream.cloudstream:library-android:v4.9.1")'
+                '\n    implementation("com.github.Blatzar:NiceHttp:0.4.18")'
+                '\n    implementation("com.squareup.okhttp3:okhttp:5.3.2")'
+                '\n    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")'
+                '\n    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")\n'
+            )
+            updated_gradle, count = re.subn(
+                r'(implementation\("org\.jellyfin\.media3:media3-ffmpeg-decoder:[^"]+"\))',
+                r"\1" + cs3_deps,
+                updated_gradle,
+                count=1,
+            )
+            if count == 0:
+                updated_gradle, count = re.subn(
+                    r"(dependencies\s*\{)",
+                    r"\1" + cs3_deps,
+                    updated_gradle,
+                    count=1,
+                )
+            if count == 0:
+                print(
+                    "ERROR: Could not find dependencies {} block in build.gradle.kts",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        else:
+            missing_cs3 = []
+            if "com.github.Blatzar:NiceHttp" not in updated_gradle:
+                missing_cs3.append('    implementation("com.github.Blatzar:NiceHttp:0.4.18")')
+            if "com.squareup.okhttp3:okhttp" not in updated_gradle:
+                missing_cs3.append('    implementation("com.squareup.okhttp3:okhttp:5.3.2")')
+            if "com.fasterxml.jackson.module:jackson-module-kotlin" not in updated_gradle:
+                missing_cs3.append(
+                    '    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")'
+                )
+            if missing_cs3:
+                updated_gradle = re.sub(
+                    r'(implementation\("com\.github\.recloudstream\.cloudstream:library-android:[^"]+"\))',
+                    r"\1\n" + "\n".join(missing_cs3),
+                    updated_gradle,
+                    count=1,
+                )
         if updated_gradle != gradle_text:
             GRADLE_PATH.write_text(updated_gradle, encoding="utf-8")
-            print(f"Patched {GRADLE_PATH} (usesCleartextTraffic + Media3 1.5.1 + FFmpeg decoder)")
+            print(
+                f"Patched {GRADLE_PATH} (Java 11 + packaging + Media3 1.5.1 + FFmpeg + CloudStream v4.9.1)"
+            )
 
     pg_marker = "androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer"
     pg_rules = (
@@ -185,10 +301,35 @@ def main() -> None:
     )
     if bridge_marker not in updated_pg:
         updated_pg = updated_pg.rstrip() + "\n" + bridge_rules
+    cs3_marker = "com.winstream.desktop.CloudStreamBridge"
+    cs3_rules = (
+        "\n# WinStream CloudStream .cs3 runtime host\n"
+        "-keep class com.lagradost.** { *; }\n"
+        "-keep class com.fasterxml.jackson.** { *; }\n"
+        "-keep class org.jsoup.** { *; }\n"
+        "-keep class okhttp3.** { *; }\n"
+        "-keep class okio.** { *; }\n"
+        "-keep class org.mozilla.javascript.** { *; }\n"
+        "-keepclassmembers class com.winstream.desktop.CloudStreamBridge {\n"
+        "  @android.webkit.JavascriptInterface <methods>;\n"
+        "}\n"
+        "-dontwarn com.lagradost.**\n"
+        "-dontwarn org.jsoup.**\n"
+        "-dontwarn org.mozilla.javascript.**\n"
+        "-dontwarn com.fasterxml.jackson.**\n"
+        "-dontwarn io.ktor.**\n"
+        "-dontwarn org.schabi.newpipe.**\n"
+        "-dontwarn dev.whyoleg.cryptography.**\n"
+        "-dontwarn java.lang.management.**\n"
+        "-dontwarn javax.naming.**\n"
+        "-dontwarn kotlin.reflect.**\n"
+    )
+    if cs3_marker not in updated_pg:
+        updated_pg = updated_pg.rstrip() + "\n" + cs3_rules
     if updated_pg != existing_pg:
         PROGUARD_PATH.parent.mkdir(parents=True, exist_ok=True)
         PROGUARD_PATH.write_text(updated_pg, encoding="utf-8")
-        print(f"Patched {PROGUARD_PATH} (FFmpeg decoder + AndroidPlayerBridge keep rules)")
+        print(f"Patched {PROGUARD_PATH} (FFmpeg + AndroidPlayerBridge + CloudStream keep rules)")
 
     matches = list(JAVA_ROOT.rglob("MainActivity.kt"))
     if not matches:
@@ -215,6 +356,16 @@ def main() -> None:
         out_path = dest_java_dir / kt_file.name
         out_path.write_text(kt_text, encoding="utf-8")
         print(f"Installed Kotlin source: {out_path}")
+
+    if SRC_CS3_JAVA_DIR.exists():
+        cs3_count = 0
+        for kt_file in sorted(SRC_CS3_JAVA_DIR.rglob("*.kt")):
+            rel = kt_file.relative_to(SRC_CS3_JAVA_DIR)
+            out_path = JAVA_ROOT / "com/lagradost" / rel
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(kt_file.read_text(encoding="utf-8"), encoding="utf-8")
+            cs3_count += 1
+        print(f"Installed {cs3_count} CloudStream compat Kotlin file(s) into {JAVA_ROOT / 'com/lagradost'}")
 
     DST_LAYOUT.parent.mkdir(parents=True, exist_ok=True)
     DST_LAYOUT.write_text(SRC_LAYOUT.read_text(encoding="utf-8"), encoding="utf-8")

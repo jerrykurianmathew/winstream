@@ -12,13 +12,21 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.lagradost.cloudstream3.CloudStreamApp
+import com.lagradost.cloudstream3.CommonActivity
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
   private var webViewRef: WebView? = null
   private lateinit var playerLauncher: ActivityResultLauncher<Intent>
+  private lateinit var cloudStreamHost: CloudStreamHost
+  private var cloudStreamBridge: CloudStreamBridge? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    CloudStreamApp.initContext(applicationContext)
+    CommonActivity.setActivityInstance(this)
+    cloudStreamHost = CloudStreamHost(applicationContext)
+
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -64,12 +72,41 @@ class MainActivity : TauriActivity() {
     ViewCompat.requestApplyInsets(contentView)
   }
 
+  override fun onResume() {
+    super.onResume()
+    CommonActivity.setActivityInstance(this)
+  }
+
+  override fun onDestroy() {
+    cloudStreamBridge?.destroy()
+    cloudStreamBridge = null
+    if (::cloudStreamHost.isInitialized) {
+      cloudStreamHost.close()
+    }
+    super.onDestroy()
+  }
+
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     webViewRef = webView
     webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
     webView.settings.mediaPlaybackRequiresUserGesture = false
     webView.addJavascriptInterface(AndroidPlayerBridge(this), "WinStreamAndroid")
+    val bridge = CloudStreamBridge(this, cloudStreamHost)
+    cloudStreamBridge = bridge
+    webView.addJavascriptInterface(bridge, "WinStreamCloudStream")
+  }
+
+  fun dispatchCloudStreamResult(callId: String, ok: Boolean, payload: String) {
+    val wv = webViewRef ?: return
+    val idEsc = JSONObject.quote(callId)
+    val payloadEsc = JSONObject.quote(payload)
+    wv.post {
+      wv.evaluateJavascript(
+        "window.__onCs3Result && window.__onCs3Result($idEsc, $ok, $payloadEsc);",
+        null
+      )
+    }
   }
 
   fun launchNativePlayer(payloadJson: String) {
