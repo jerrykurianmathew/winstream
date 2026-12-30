@@ -9,6 +9,10 @@ import {
   OPEN_EXT_DETAIL_EVENT,
   OPEN_PROVIDER_DETAIL_EVENT,
 } from "../lib/commandActions";
+import {
+  cs3MatchesCategory,
+  isCloudStreamExtension,
+} from "../lib/cloudstreamAndroid";
 import { isNsfwContent } from "../lib/contentFilter";
 import { HOME_PREFS_UPDATED_EVENT, getHideNsfw } from "../lib/homePreferences";
 import {
@@ -217,9 +221,14 @@ export function SearchView() {
 
   const loadExtensions = useCallback(async () => {
     try {
-      const list = (await extListInstalled()).filter(
-        (e) => e.enabled !== false && !isNuvioExtension(e)
-      );
+      const list = (await extListInstalled())
+        .filter((e) => e.enabled !== false && !isNuvioExtension(e))
+        .sort((a, b) => {
+          const aCs3 = isCloudStreamExtension(a) ? 0 : 1;
+          const bCs3 = isCloudStreamExtension(b) ? 0 : 1;
+          if (aCs3 !== bCs3) return aCs3 - bCs3;
+          return a.name.localeCompare(b.name);
+        });
       const enabledIds = new Set(list.map((e) => e.id));
       setExtensions(list);
       setRawGlobalExtResults((cur) =>
@@ -392,7 +401,8 @@ export function SearchView() {
     lastGlobalQueryRef.current = trimmed;
   }, [closeDetail, debouncedQuery]);
 
-  // Unified global search across all enabled JS extensions when on "All Sources"
+  // Unified global search: run ALL matching CS3 plugins immediately in parallel,
+  // skip anime-only Mangayomi extensions for Movies/Series, and cap/throttle others.
   useEffect(() => {
     const trimmed = debouncedQuery.trim();
     if (
@@ -404,12 +414,35 @@ export function SearchView() {
       setRawGlobalExtResults([]);
       return;
     }
+
+    const cs3Targets = extensions.filter(
+      (ext) =>
+        isCloudStreamExtension(ext) && cs3MatchesCategory(ext.supportedTypes, categoryFilter)
+    );
+    const otherTargets =
+      categoryFilter === "movies" || categoryFilter === "series"
+        ? []
+        : extensions
+            .filter(
+              (ext) =>
+                !isCloudStreamExtension(ext) &&
+                cs3MatchesCategory(ext.supportedTypes, categoryFilter)
+            )
+            .slice(0, 16);
+
+    const targets = [...cs3Targets, ...otherTargets];
+    if (targets.length === 0) {
+      setRawGlobalExtResults([]);
+      return;
+    }
+
     let active = true;
     setRawGlobalExtResults(
-      extensions.map((ext) => ({ ext, items: [], error: null, loading: true }))
+      targets.map((ext) => ({ ext, items: [], error: null, loading: true }))
     );
-    extensions.forEach((ext) => {
-      void extSearch(ext.id, trimmed, 1)
+
+    const runExt = (ext: ExtInstalledEntry): Promise<void> =>
+      extSearch(ext.id, trimmed, 1)
         .then((res) => {
           if (!active) return;
           setRawGlobalExtResults((prev) =>
@@ -431,16 +464,47 @@ export function SearchView() {
             )
           );
         });
+
+    // Launch all CloudStream (.cs3) plugins immediately
+    cs3Targets.forEach((ext) => {
+      void runExt(ext);
     });
+
+    // Run non-CS3 extensions with bounded concurrency so 90+ anime extensions never starve IPC
+    if (otherTargets.length > 0) {
+      const CONCURRENCY = 4;
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (active && cursor < otherTargets.length) {
+          const ext = otherTargets[cursor];
+          cursor += 1;
+          if (!ext) continue;
+          await runExt(ext);
+        }
+      };
+      for (let i = 0; i < Math.min(CONCURRENCY, otherTargets.length); i += 1) {
+        void worker();
+      }
+    }
+
     return () => {
       active = false;
     };
   }, [selectedProviderId, extensions, debouncedQuery, categoryFilter]);
 
-  const globalExtLoading = useMemo(
-    () => rawGlobalExtResults.some((row) => row.loading),
+  const globalCs3Loading = useMemo(
+    () =>
+      rawGlobalExtResults.some((row) => row.loading && isCloudStreamExtension(row.ext)),
     [rawGlobalExtResults]
   );
+
+  const globalOtherExtLoading = useMemo(
+    () =>
+      rawGlobalExtResults.some((row) => row.loading && !isCloudStreamExtension(row.ext)),
+    [rawGlobalExtResults]
+  );
+
+  const globalExtLoading = globalCs3Loading || globalOtherExtLoading;
 
   const globalExtResults = useMemo(
     () =>
@@ -695,6 +759,7 @@ export function SearchView() {
           {extensions.map((ext) => {
             const key = `ext:${ext.id}`;
             const active = selectedProviderId === key;
+            const isCs3 = isCloudStreamExtension(ext);
             return (
               <button
                 key={key}
@@ -712,6 +777,17 @@ export function SearchView() {
               >
                 <Puzzle className="h-3 w-3" />
                 <span>{ext.name}</span>
+                {isCs3 && (
+                  <span
+                    className={`rounded px-1 py-0.5 text-[9px] font-bold uppercase ${
+                      active
+                        ? "bg-white/20 text-white"
+                        : "bg-amber-500/15 text-amber-300"
+                    }`}
+                  >
+                    CS3
+                  </span>
+                )}
               </button>
             );
           })}
@@ -866,33 +942,51 @@ export function SearchView() {
 
           <LanguageFilterBanner />
 
-          {/* Catalog & Cinemeta Results (shown FIRST so movie/series hits appear above anime extensions) */}
-          {debouncedQuery.trim().length >= 2 && liveCatalogLoading && (
+          {/* 1. CloudStream (.cs3) Plugin Results — prioritized first for playable streams */}
+          {debouncedQuery.trim() && globalCs3Loading && (
             <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-              <span>Searching Cinemeta &amp; catalogs...</span>
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+              <span>Searching CloudStream plugins...</span>
             </div>
           )}
 
-          {bootstrapping || catalogLoading ? (
-            <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
-          ) : mergedCatalog.length > 0 ? (
-            <div className="space-y-3">
-              {(globalProviderTotal > 0 || globalExtTotal > 0 || liveCatalogItems.length > 0) && (
-                <div className="flex items-center gap-2">
-                  <h2 className="text-[14px] font-semibold text-[#fafafa]">
-                    Catalog &amp; Cinemeta
-                  </h2>
-                  <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-                    {mergedCatalog.length}
-                  </span>
-                </div>
-              )}
-              <MediaGrid items={mergedCatalog} />
-            </div>
-          ) : null}
+          {debouncedQuery.trim() &&
+            globalExtResults
+              .filter(({ ext }) => isCloudStreamExtension(ext))
+              .map(({ ext, items, loading }) => {
+                if (loading || items.length === 0) return null;
+                return (
+                  <div key={`global-cs3-${ext.id}`} className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Puzzle className="h-3.5 w-3.5 text-amber-400" />
+                      <h2 className="text-[14px] font-semibold text-[#fafafa]">{ext.name}</h2>
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                        CS3
+                      </span>
+                      <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                        {items.length}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
+                      {items.map((entry) => (
+                        <ExtResultCard
+                          key={`${ext.id}-${entry.url}`}
+                          entry={entry}
+                          sourceName={ext.name}
+                          onSelect={() =>
+                            openExtensionDetail(ext, entry.url, entry.name, {
+                              itemPoster: entry.posterUrl || undefined,
+                              backLabel: "Back to Search",
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
 
-          {/* Unified Provider Results */}
+          {/* 2. Unified API Provider Results */}
           {debouncedQuery.trim() && globalProvidersLoading && (
             <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
@@ -928,8 +1022,34 @@ export function SearchView() {
               );
             })}
 
-          {/* Unified Extension Results */}
-          {debouncedQuery.trim() && globalExtLoading && (
+          {/* 3. Catalog & Cinemeta Results */}
+          {debouncedQuery.trim().length >= 2 && liveCatalogLoading && (
+            <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+              <span>Searching Cinemeta &amp; catalogs...</span>
+            </div>
+          )}
+
+          {bootstrapping || catalogLoading ? (
+            <MediaGridSkeleton aspectRatio={settings.preferredAspectRatio} />
+          ) : mergedCatalog.length > 0 ? (
+            <div className="space-y-3">
+              {(globalProviderTotal > 0 || globalExtTotal > 0 || liveCatalogItems.length > 0) && (
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[14px] font-semibold text-[#fafafa]">
+                    Catalog &amp; Cinemeta
+                  </h2>
+                  <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                    {mergedCatalog.length}
+                  </span>
+                </div>
+              )}
+              <MediaGrid items={mergedCatalog} />
+            </div>
+          ) : null}
+
+          {/* 4. Other Installed Extensions (Mangayomi) */}
+          {debouncedQuery.trim() && globalOtherExtLoading && (
             <div className="flex items-center gap-2 text-[12px] text-[#a1a1aa]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
               <span>Searching installed extensions...</span>
@@ -937,35 +1057,37 @@ export function SearchView() {
           )}
 
           {debouncedQuery.trim() &&
-            globalExtResults.map(({ ext, items, loading }) => {
-              if (loading || items.length === 0) return null;
-              return (
-                <div key={`global-ext-${ext.id}`} className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Puzzle className="h-3.5 w-3.5 text-indigo-400" />
-                    <h2 className="text-[14px] font-semibold text-[#fafafa]">{ext.name}</h2>
-                    <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-                      {items.length}
-                    </span>
+            globalExtResults
+              .filter(({ ext }) => !isCloudStreamExtension(ext))
+              .map(({ ext, items, loading }) => {
+                if (loading || items.length === 0) return null;
+                return (
+                  <div key={`global-ext-${ext.id}`} className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Puzzle className="h-3.5 w-3.5 text-indigo-400" />
+                      <h2 className="text-[14px] font-semibold text-[#fafafa]">{ext.name}</h2>
+                      <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+                        {items.length}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
+                      {items.map((entry) => (
+                        <ExtResultCard
+                          key={`${ext.id}-${entry.url}`}
+                          entry={entry}
+                          sourceName={ext.name}
+                          onSelect={() =>
+                            openExtensionDetail(ext, entry.url, entry.name, {
+                              itemPoster: entry.posterUrl || undefined,
+                              backLabel: "Back to Search",
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
-                    {items.map((entry) => (
-                      <ExtResultCard
-                        key={`${ext.id}-${entry.url}`}
-                        entry={entry}
-                        sourceName={ext.name}
-                        onSelect={() =>
-                          openExtensionDetail(ext, entry.url, entry.name, {
-                            itemPoster: entry.posterUrl || undefined,
-                            backLabel: "Back to Search",
-                          })
-                        }
-                      />
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
 
           {debouncedQuery.trim() && failedGlobalSources.length > 0 && (
             <div className="rounded-xl border border-[#27272a] bg-[#111114] px-3.5 py-2.5 text-[12px]">

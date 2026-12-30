@@ -20,6 +20,7 @@ import { MediaGrid } from "../components/MediaGrid";
 import { ContinueWatchingRail, MediaRail } from "../components/MediaRail";
 import { ProviderMediaCard } from "../components/ProviderMediaCard";
 import { MediaGridSkeleton } from "../components/Skeletons";
+import { isCloudStreamExtension } from "../lib/cloudstreamAndroid";
 import { isNsfwContent, normalizeDedupTitleKey } from "../lib/contentFilter";
 import {
   buildGenreRails,
@@ -29,17 +30,29 @@ import {
 } from "../lib/genres";
 import {
   HOME_PREFS_UPDATED_EVENT,
+  clearCachedExtHomeFeeds,
   clearCachedHomeFeeds,
+  getCachedExtHomeFeeds,
   getCachedHomeFeeds,
   getCollapsedHomeSections,
   getHideNsfw,
   getHomeSourceFilter,
+  isExtHomeFeedCacheStale,
   isHomeFeedCacheStale,
+  setCachedExtHomeFeeds,
   setCachedHomeFeeds,
   setCollapsedHomeSections,
   setHomeSourceFilter,
+  type ExtHomeFeedBundle,
   type ProviderFeedBundle,
 } from "../lib/homePreferences";
+import {
+  EXTENSIONS_UPDATED_EVENT,
+  extGetHomeSections,
+  extListInstalled,
+  type ExtHomeItem,
+  type ExtInstalledEntry,
+} from "../types/extensions";
 import {
   UNTAGGED_LANGUAGE_FILTER,
   providerItemMatchesLanguage,
@@ -69,6 +82,168 @@ interface ApiRail {
   provider: ProviderInfo;
   items: ProviderMediaItem[];
   relatedPool: ProviderMediaItem[];
+}
+
+interface ExtRail {
+  key: string;
+  title: string;
+  ext: ExtInstalledEntry;
+  items: ExtHomeItem[];
+}
+
+interface ExtHomeCardProps {
+  item: ExtHomeItem;
+  sourceName: string;
+  className?: string;
+  onSelect: () => void;
+}
+
+function ExtHomeCard({ item, sourceName, className = "", onSelect }: ExtHomeCardProps) {
+  const [failedPoster, setFailedPoster] = useState<string | null>(null);
+  const showPoster = Boolean(item.posterUrl?.trim()) && failedPoster !== item.posterUrl;
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={`card-auto group overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-transform duration-150 hover:-translate-y-0.5 hover:border-[#3f3f46] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${className}`}
+    >
+      <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
+        {showPoster ? (
+          <img
+            src={item.posterUrl}
+            alt={item.name}
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailedPoster(item.posterUrl || null)}
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center text-[#52525b]">
+            <Film className="h-8 w-8" />
+          </div>
+        )}
+      </div>
+      <div className="p-2.5">
+        <p className="truncate text-[13px] font-semibold text-[#fafafa]">{item.name}</p>
+        <p className="mt-0.5 truncate text-[11px] text-[#71717a]">{sourceName}</p>
+      </div>
+    </button>
+  );
+}
+
+interface CollapsibleExtRailProps {
+  rail: ExtRail;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onSeeAll: () => void;
+  onSelectItem: (item: ExtHomeItem) => void;
+}
+
+function CollapsibleExtRail({
+  rail,
+  collapsed,
+  onToggleCollapse,
+  onSeeAll,
+  onSelectItem,
+}: CollapsibleExtRailProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const showExtBadge = !rail.title.toLowerCase().includes(rail.ext.name.toLowerCase());
+
+  const scrollRail = (direction: -1 | 1) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = Math.max(280, Math.round(el.clientWidth * 0.8));
+    el.scrollBy({ left: direction * distance, behavior: "smooth" });
+  };
+
+  return (
+    <section className="rail-auto space-y-3" aria-label={rail.title}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-expanded={!collapsed}
+            aria-label={`${collapsed ? "Expand" : "Collapse"} ${rail.title}`}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:h-7 sm:w-7"
+          >
+            {collapsed ? (
+              <ChevronRight className="h-4 w-4" />
+            ) : (
+              <ChevronDown className="h-4 w-4" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className="truncate text-left text-[16px] font-semibold text-[#fafafa] transition-colors hover:text-amber-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            {rail.title}
+          </button>
+          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+            CS3
+          </span>
+          {showExtBadge && (
+            <span className="hidden shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-medium text-[#a1a1aa] sm:inline-flex">
+              {rail.ext.name}
+            </span>
+          )}
+          <span className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+            {rail.items.length}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!collapsed && (
+            <>
+              <button
+                type="button"
+                onClick={() => scrollRail(-1)}
+                aria-label={`Scroll ${rail.title} left`}
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:h-7 sm:w-7"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollRail(1)}
+                aria-label={`Scroll ${rail.title} right`}
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:h-7 sm:w-7"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onSeeAll}
+            aria-label={`View all ${rail.title}`}
+            title={`View all in ${rail.title}`}
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#27272a] bg-[#18181b] text-[#fafafa] transition-colors hover:border-amber-500/50 hover:bg-amber-500/15 hover:text-amber-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:h-7 sm:w-7"
+          >
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <div
+          ref={scrollRef}
+          className="scrollbar-none flex gap-3 overflow-x-auto pb-2 pt-0.5"
+        >
+          {rail.items.map((item) => (
+            <ExtHomeCard
+              key={`${rail.key}-${item.url}`}
+              item={item}
+              sourceName={rail.ext.name}
+              className="w-[152px] shrink-0 sm:w-[168px]"
+              onSelect={() => onSelectItem(item)}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  );
 }
 
 interface CollapsibleApiRailProps {
@@ -202,6 +377,7 @@ export function BrowseView() {
     untaggedLanguageCount,
     openDetail,
     openProviderDetail,
+    openExtensionDetail,
     openHistoryDetail,
     resumeHistoryItem,
     markHistoryItemWatched,
@@ -227,14 +403,18 @@ export function BrowseView() {
   } = useSyncStore();
 
   const initialCache = useMemo(() => getCachedHomeFeeds(), []);
+  const initialExtCache = useMemo(() => getCachedExtHomeFeeds(), []);
 
   const [activeGenre, setActiveGenre] = useState<string | null>(null);
   const [activeApiRailKey, setActiveApiRailKey] = useState<string | null>(null);
+  const [activeExtRailKey, setActiveExtRailKey] = useState<string | null>(null);
   const [refreshingRows, setRefreshingRows] = useState(false);
   const [visibleRailCount, setVisibleRailCount] = useState(4);
   const [visibleApiRailCount, setVisibleApiRailCount] = useState(4);
+  const [visibleExtRailCount, setVisibleExtRailCount] = useState(4);
   const railSentinelRef = useRef<HTMLDivElement | null>(null);
   const apiRailSentinelRef = useRef<HTMLDivElement | null>(null);
+  const extRailSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const [hideNsfw, setHideNsfwState] = useState<boolean>(() => getHideNsfw());
   const [sourceFilter, setSourceFilterState] = useState<string>(() => getHomeSourceFilter());
@@ -251,6 +431,15 @@ export function BrowseView() {
   const [apiFeedError, setApiFeedError] = useState<string | null>(null);
   const [apiFeedsLoading, setApiFeedsLoading] = useState<boolean>(() => !initialCache);
   const feedLoadSeqRef = useRef(0);
+
+  const [extFeedBundles, setExtFeedBundles] = useState<ExtHomeFeedBundle[]>(
+    () => initialExtCache?.bundles ?? []
+  );
+  const [hasExtFeeds, setHasExtFeeds] = useState<boolean>(
+    () => initialExtCache?.hasExtFeeds ?? false
+  );
+  const [extFeedsLoading, setExtFeedsLoading] = useState<boolean>(false);
+  const extFeedLoadSeqRef = useRef(0);
 
   useEffect(() => {
     const syncPrefs = () => {
@@ -359,6 +548,89 @@ export function BrowseView() {
     return () => window.removeEventListener(PROVIDERS_UPDATED_EVENT, onUpdated);
   }, [loadApiFeeds]);
 
+  const loadExtFeeds = useCallback(async (force = false) => {
+    const cached = getCachedExtHomeFeeds();
+    if (!force && cached && !isExtHomeFeedCacheStale(cached)) {
+      setExtFeedBundles(cached.bundles);
+      setHasExtFeeds(cached.hasExtFeeds);
+      setExtFeedsLoading(false);
+      return;
+    }
+
+    const seq = ++extFeedLoadSeqRef.current;
+    if (!cached || force) {
+      setExtFeedsLoading(true);
+    }
+    try {
+      const installed = await extListInstalled();
+      if (seq !== extFeedLoadSeqRef.current) return;
+      const cs3Plugins = installed
+        .filter((e) => e.enabled !== false && isCloudStreamExtension(e))
+        .slice(0, 6);
+      setHasExtFeeds(cs3Plugins.length > 0);
+      if (cs3Plugins.length === 0) {
+        setExtFeedBundles([]);
+        setCachedExtHomeFeeds({
+          bundles: [],
+          hasExtFeeds: false,
+          fetchedAt: Date.now(),
+        });
+        return;
+      }
+
+      const settled = await Promise.allSettled(
+        cs3Plugins.map(async (ext): Promise<ExtHomeFeedBundle> => ({
+          ext,
+          sections: await extGetHomeSections(ext.id),
+        }))
+      );
+      if (seq !== extFeedLoadSeqRef.current) return;
+      const nextBundles: ExtHomeFeedBundle[] = [];
+      for (const res of settled) {
+        if (res.status === "fulfilled" && res.value.sections.length > 0) {
+          nextBundles.push(res.value);
+        }
+      }
+      setExtFeedBundles(nextBundles);
+      setCachedExtHomeFeeds({
+        bundles: nextBundles,
+        hasExtFeeds: true,
+        fetchedAt: Date.now(),
+      });
+    } catch {
+      if (seq !== extFeedLoadSeqRef.current) return;
+    } finally {
+      if (seq === extFeedLoadSeqRef.current) {
+        setExtFeedsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadExtFeeds(false);
+    const onExtUpdated = () => {
+      clearCachedExtHomeFeeds();
+      void loadExtFeeds(true);
+    };
+    window.addEventListener(EXTENSIONS_UPDATED_EVENT, onExtUpdated);
+    return () => window.removeEventListener(EXTENSIONS_UPDATED_EVENT, onExtUpdated);
+  }, [loadExtFeeds]);
+
+  const sanitizedExtFeedBundles = useMemo<ExtHomeFeedBundle[]>(() => {
+    if (!hideNsfw) return extFeedBundles;
+    return extFeedBundles
+      .map((bundle) => ({
+        ext: bundle.ext,
+        sections: bundle.sections
+          .map((sec) => ({
+            name: sec.name,
+            items: sec.items.filter((item) => !isNsfwContent({ title: item.name })),
+          }))
+          .filter((sec) => sec.items.length > 0),
+      }))
+      .filter((bundle) => bundle.sections.length > 0);
+  }, [extFeedBundles, hideNsfw]);
+
   const sanitizedCatalog = useMemo(
     () => (hideNsfw ? catalog.filter((item) => !isNsfwContent(item)) : catalog),
     [catalog, hideNsfw]
@@ -416,6 +688,9 @@ export function BrowseView() {
     const list: Array<{ id: string; label: string }> = [
       { id: "all", label: "All Sources" },
     ];
+    for (const bundle of sanitizedExtFeedBundles) {
+      list.push({ id: `ext:${bundle.ext.id}`, label: `${bundle.ext.name} · CS3` });
+    }
     for (const bundle of sanitizedFeedBundles) {
       const count = bundle.home.length + bundle.movies.length + bundle.series.length;
       if (count > 0) {
@@ -426,7 +701,7 @@ export function BrowseView() {
       list.push({ id: "catalog", label: "Local Catalog" });
     }
     return list;
-  }, [sanitizedCatalog.length, sanitizedFeedBundles]);
+  }, [sanitizedCatalog.length, sanitizedExtFeedBundles, sanitizedFeedBundles]);
 
   const effectiveSourceFilter = useMemo(() => {
     if (sourceFilter === "all") return "all";
@@ -449,13 +724,24 @@ export function BrowseView() {
 
   const visibleFeedBundles = useMemo(() => {
     if (effectiveSourceFilter === "all") return sanitizedFeedBundles;
-    if (effectiveSourceFilter === "catalog") return [];
+    if (effectiveSourceFilter === "catalog" || effectiveSourceFilter.startsWith("ext:")) {
+      return [];
+    }
     if (effectiveSourceFilter.startsWith("provider:")) {
       const targetId = effectiveSourceFilter.slice("provider:".length);
       return sanitizedFeedBundles.filter((b) => b.provider.id === targetId);
     }
     return sanitizedFeedBundles;
   }, [effectiveSourceFilter, sanitizedFeedBundles]);
+
+  const visibleExtFeedBundles = useMemo(() => {
+    if (effectiveSourceFilter === "all") return sanitizedExtFeedBundles;
+    if (effectiveSourceFilter.startsWith("ext:")) {
+      const targetId = effectiveSourceFilter.slice("ext:".length);
+      return sanitizedExtFeedBundles.filter((b) => b.ext.id === targetId);
+    }
+    return [];
+  }, [effectiveSourceFilter, sanitizedExtFeedBundles]);
 
   const providerRelatedPools = useMemo(() => {
     const pools = new Map<string, ProviderMediaItem[]>();
@@ -541,8 +827,62 @@ export function BrowseView() {
     return { catalogItems, lookup };
   }, [activeProfilePlaylists, visibleFeedBundles]);
 
+  const extHeroData = useMemo(() => {
+    const lookup = new Map<string, { ext: ExtInstalledEntry; item: ExtHomeItem }>();
+    const candidates: Array<{ ext: ExtInstalledEntry; item: ExtHomeItem }> = [];
+    const seen = new Set<string>();
+    for (const bundle of visibleExtFeedBundles) {
+      for (const sec of bundle.sections) {
+        for (const item of sec.items) {
+          const key = `${bundle.ext.id}:${item.url}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          candidates.push({ ext: bundle.ext, item });
+        }
+      }
+    }
+    const withPoster = candidates.filter((entry) => Boolean(entry.item.posterUrl?.trim()));
+    const pool = (withPoster.length > 0 ? withPoster : candidates).slice(0, 6);
+    const catalogItems: CatalogItem[] = pool.map(({ ext, item }) => {
+      const pluginId = `ext:${ext.id}`;
+      lookup.set(`${pluginId}:${item.url}`, { ext, item });
+      const cat =
+        item.mediaType === "series"
+          ? "series"
+          : item.mediaType === "anime"
+            ? "anime"
+            : item.mediaType === "live"
+              ? "live"
+              : "movies";
+      return {
+        pluginId,
+        pluginName: ext.name,
+        itemId: item.url,
+        title: item.name,
+        category: cat,
+        posterUrl: item.posterUrl,
+        backdropUrl: item.posterUrl,
+        aspectRatio: "2:3",
+        quality: "HLS",
+        streamType: "hls",
+        externalIds: {},
+        isFavorite: false,
+        completed: false,
+      };
+    });
+    return { catalogItems, lookup };
+  }, [visibleExtFeedBundles]);
+
   const handleOpenDetail = useCallback(
     (item: CatalogItem) => {
+      const extMatch = extHeroData.lookup.get(`${item.pluginId}:${item.itemId}`);
+      if (extMatch) {
+        openExtensionDetail(extMatch.ext, extMatch.item.url, extMatch.item.name, {
+          itemPoster: extMatch.item.posterUrl || undefined,
+          backLabel: "Back to Home",
+        });
+        return;
+      }
       const apiMatch = apiHeroData.lookup.get(`${item.pluginId}:${item.itemId}`);
       if (apiMatch) {
         openProviderCard(apiMatch.provider, apiMatch.item);
@@ -550,11 +890,19 @@ export function BrowseView() {
       }
       openDetail(item.pluginId, item.itemId);
     },
-    [apiHeroData.lookup, openDetail, openProviderCard]
+    [apiHeroData.lookup, extHeroData.lookup, openDetail, openExtensionDetail, openProviderCard]
   );
 
   const handleHeroToggleFavorite = useCallback(
     (item: CatalogItem) => {
+      const extMatch = extHeroData.lookup.get(`${item.pluginId}:${item.itemId}`);
+      if (extMatch) {
+        openExtensionDetail(extMatch.ext, extMatch.item.url, extMatch.item.name, {
+          itemPoster: extMatch.item.posterUrl || undefined,
+          backLabel: "Back to Home",
+        });
+        return;
+      }
       const apiMatch = apiHeroData.lookup.get(`${item.pluginId}:${item.itemId}`);
       if (apiMatch) {
         if (!activeSyncProfile) {
@@ -592,6 +940,8 @@ export function BrowseView() {
       activeProfilePlaylists,
       activeSyncProfile,
       apiHeroData.lookup,
+      extHeroData.lookup,
+      openExtensionDetail,
       pushToast,
       setSyncModalOpen,
       softDeleteSyncedPlaylistItem,
@@ -604,8 +954,10 @@ export function BrowseView() {
     if (debouncedQuery || categoryFilter !== "all" || languageFilter !== "all") {
       setActiveGenre(null);
       setActiveApiRailKey(null);
+      setActiveExtRailKey(null);
       setVisibleRailCount(4);
       setVisibleApiRailCount(4);
+      setVisibleExtRailCount(4);
     }
   }, [debouncedQuery, categoryFilter, languageFilter]);
 
@@ -636,42 +988,38 @@ export function BrowseView() {
     if (effectiveSourceFilter === "catalog") {
       return heroItems;
     }
+    if (effectiveSourceFilter.startsWith("ext:")) {
+      return extHeroData.catalogItems;
+    }
     if (effectiveSourceFilter.startsWith("provider:")) {
       return apiHeroData.catalogItems;
     }
-    // Blend API hero items and local catalog hero items, deduplicated by normalized title
+    // Blend CloudStream, API, and local catalog hero items, deduplicated by normalized title
     const blended: CatalogItem[] = [];
     const seenTitles = new Set<string>();
-    const maxLen = Math.max(apiHeroData.catalogItems.length, heroItems.length);
+    const pushCandidate = (candidate: CatalogItem | undefined) => {
+      if (!candidate || blended.length >= 6) return;
+      const key = normalizeDedupTitleKey(
+        candidate.title,
+        candidate.year,
+        candidate.category === "series"
+      );
+      if (seenTitles.has(key)) return;
+      seenTitles.add(key);
+      blended.push(candidate);
+    };
+    const maxLen = Math.max(
+      extHeroData.catalogItems.length,
+      apiHeroData.catalogItems.length,
+      heroItems.length
+    );
     for (let i = 0; i < maxLen && blended.length < 6; i += 1) {
-      const apiCandidate = apiHeroData.catalogItems[i];
-      if (apiCandidate) {
-        const key = normalizeDedupTitleKey(
-          apiCandidate.title,
-          apiCandidate.year,
-          apiCandidate.category === "series"
-        );
-        if (!seenTitles.has(key)) {
-          seenTitles.add(key);
-          blended.push(apiCandidate);
-        }
-      }
-      if (blended.length >= 6) break;
-      const catCandidate = heroItems[i];
-      if (catCandidate) {
-        const key = normalizeDedupTitleKey(
-          catCandidate.title,
-          catCandidate.year,
-          catCandidate.category === "series"
-        );
-        if (!seenTitles.has(key)) {
-          seenTitles.add(key);
-          blended.push(catCandidate);
-        }
-      }
+      pushCandidate(extHeroData.catalogItems[i]);
+      pushCandidate(apiHeroData.catalogItems[i]);
+      pushCandidate(heroItems[i]);
     }
     return blended;
-  }, [apiHeroData.catalogItems, effectiveSourceFilter, heroItems]);
+  }, [apiHeroData.catalogItems, effectiveSourceFilter, extHeroData.catalogItems, heroItems]);
 
   const refreshableRepos = useMemo(
     () => repositories.filter((repo) => repo.enabled && Boolean(repo.sourceUrl)),
@@ -777,6 +1125,78 @@ export function BrowseView() {
   const activeApiRail = useMemo(
     () => (activeApiRailKey ? apiRails.find((r) => r.key === activeApiRailKey) ?? null : null),
     [activeApiRailKey, apiRails]
+  );
+
+  const extRails = useMemo<ExtRail[]>(() => {
+    const rails: ExtRail[] = [];
+    for (const bundle of visibleExtFeedBundles) {
+      const shownTitles = new Set<string>();
+      bundle.sections.forEach((sec, secIdx) => {
+        const deduped: ExtHomeItem[] = [];
+        for (const item of sec.items) {
+          const key = normalizeDedupTitleKey(
+            item.name,
+            undefined,
+            item.mediaType === "series"
+          );
+          if (shownTitles.has(key)) continue;
+          shownTitles.add(key);
+          deduped.push(item);
+        }
+        const withPoster = deduped.filter((item) => Boolean(item.posterUrl?.trim()));
+        const items = withPoster.length > 0 ? withPoster : deduped;
+        if (items.length === 0) return;
+        rails.push({
+          key: `ext-${bundle.ext.id}-${secIdx}-${sec.name}`,
+          title: sec.name,
+          ext: bundle.ext,
+          items,
+        });
+      });
+    }
+    return rails;
+  }, [visibleExtFeedBundles]);
+
+  const activeExtRail = useMemo(
+    () => (activeExtRailKey ? extRails.find((r) => r.key === activeExtRailKey) ?? null : null),
+    [activeExtRailKey, extRails]
+  );
+
+  const totalExtFeedItems = useMemo(
+    () =>
+      sanitizedExtFeedBundles.reduce(
+        (sum, b) => sum + b.sections.reduce((s, sec) => s + sec.items.length, 0),
+        0
+      ),
+    [sanitizedExtFeedBundles]
+  );
+
+  const filteredExtCategoryGroups = useMemo(() => {
+    if (categoryFilter === "all") return [];
+    const groups: Array<{ ext: ExtInstalledEntry; items: ExtHomeItem[] }> = [];
+    for (const bundle of visibleExtFeedBundles) {
+      const seen = new Set<string>();
+      const matched: ExtHomeItem[] = [];
+      for (const sec of bundle.sections) {
+        for (const item of sec.items) {
+          if (seen.has(item.url)) continue;
+          const mType = (item.mediaType ?? "movie").toLowerCase();
+          if (categoryFilter === "movies" && mType !== "movie") continue;
+          if (categoryFilter === "series" && mType !== "series") continue;
+          if (categoryFilter === "anime" && mType !== "anime") continue;
+          if (categoryFilter === "live" && mType !== "live") continue;
+          seen.add(item.url);
+          matched.push(item);
+        }
+      }
+      if (matched.length > 0) groups.push({ ext: bundle.ext, items: matched });
+    }
+    return groups;
+  }, [categoryFilter, visibleExtFeedBundles]);
+
+  const filteredExtTotal = useMemo(
+    () => filteredExtCategoryGroups.reduce((sum, g) => sum + g.items.length, 0),
+    [filteredExtCategoryGroups]
   );
 
   // Build unified Genre pill counts across both visible API feeds and visible local catalog
@@ -913,7 +1333,8 @@ export function BrowseView() {
     categoryFilter === "all" &&
     languageFilter === "all" &&
     !activeGenre &&
-    !activeApiRail;
+    !activeApiRail &&
+    !activeExtRail;
 
   useEffect(() => {
     const el = railSentinelRef.current;
@@ -945,6 +1366,21 @@ export function BrowseView() {
     return () => observer.disconnect();
   }, [apiRails.length, isDiscoveryMode, visibleApiRailCount]);
 
+  useEffect(() => {
+    const el = extRailSentinelRef.current;
+    if (!el || !isDiscoveryMode || visibleExtRailCount >= extRails.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleExtRailCount((prev) => Math.min(extRails.length, prev + 4));
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [extRails.length, isDiscoveryMode, visibleExtRailCount]);
+
   const toggleSection = useCallback((key: string) => {
     setCollapsedSectionsState((prev) => {
       const next = { ...prev, [key]: !prev[key] };
@@ -957,11 +1393,12 @@ export function BrowseView() {
   const allHomeSectionKeys = useMemo(() => {
     const keys: string[] = [];
     if (continueItems.length > 0) keys.push("continue-watching");
+    for (const rail of extRails) keys.push(rail.key);
     for (const rail of apiRails) keys.push(rail.key);
     if (liveItems.length > 0) keys.push("live-now");
     for (const rail of sectionRails) keys.push(rail.key);
     return keys;
-  }, [apiRails, continueItems.length, liveItems.length, sectionRails]);
+  }, [apiRails, continueItems.length, extRails, liveItems.length, sectionRails]);
 
   const allCollapsed =
     allHomeSectionKeys.length > 0 &&
@@ -994,7 +1431,7 @@ export function BrowseView() {
     }
   };
 
-  if (bootstrapping || catalogLoading || (catalog.length === 0 && apiFeedsLoading)) {
+  if (bootstrapping || catalogLoading || (catalog.length === 0 && apiFeedsLoading && extFeedBundles.length === 0)) {
     return (
       <div className="space-y-6">
         <div className="h-[300px] w-full animate-pulse rounded-2xl border border-[#27272a] bg-[#18181b]" />
@@ -1003,7 +1440,7 @@ export function BrowseView() {
     );
   }
 
-  if (sanitizedCatalog.length === 0 && totalApiFeedItems === 0) {
+  if (sanitizedCatalog.length === 0 && totalApiFeedItems === 0 && totalExtFeedItems === 0) {
     if (hasFeedProviders) {
       return (
         <EmptyState
@@ -1112,7 +1549,7 @@ export function BrowseView() {
         />
 
         {/* Source Switcher + Actions */}
-        {(availableSources.length > 2 || allHomeSectionKeys.length > 0 || hasFeedProviders) && (
+        {(availableSources.length > 2 || allHomeSectionKeys.length > 0 || hasFeedProviders || hasExtFeeds) && (
           <div className="flex min-w-0 max-w-full flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             {availableSources.length > 2 ? (
               <div
@@ -1193,16 +1630,19 @@ export function BrowseView() {
                 </button>
               )}
 
-              {hasFeedProviders && (
+              {(hasFeedProviders || hasExtFeeds) && (
                 <button
                   type="button"
-                  disabled={apiFeedsLoading}
-                  onClick={() => void loadApiFeeds(true)}
-                  title="Refresh live catalog feeds from enabled API providers"
+                  disabled={apiFeedsLoading || extFeedsLoading}
+                  onClick={() => {
+                    if (hasFeedProviders) void loadApiFeeds(true);
+                    if (hasExtFeeds) void loadExtFeeds(true);
+                  }}
+                  title="Refresh live catalog feeds from enabled API providers & CloudStream plugins"
                   className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] hover:text-[#fafafa] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60 sm:h-8"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${apiFeedsLoading ? "animate-spin" : ""}`} />
-                  <span>{apiFeedsLoading ? "Refreshing..." : "Refresh API"}</span>
+                  <RefreshCw className={`h-3.5 w-3.5 ${apiFeedsLoading || extFeedsLoading ? "animate-spin" : ""}`} />
+                  <span>{apiFeedsLoading || extFeedsLoading ? "Refreshing..." : "Refresh Feeds"}</span>
                 </button>
               )}
             </div>
@@ -1290,6 +1730,13 @@ export function BrowseView() {
           </div>
         )}
 
+        {hasExtFeeds && totalExtFeedItems === 0 && extFeedsLoading && (
+          <div className="inline-flex items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] text-[#a1a1aa]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+            <span>Loading CloudStream plugin feeds...</span>
+          </div>
+        )}
+
         {continueItems.length > 0 && (
           <ContinueWatchingRail
             items={continueItems}
@@ -1302,6 +1749,26 @@ export function BrowseView() {
             busyItemId={playingItemId}
             onSeeAll={() => setActiveView("history")}
           />
+        )}
+
+        {extRails.slice(0, visibleExtRailCount).map((rail) => (
+          <CollapsibleExtRail
+            key={rail.key}
+            rail={rail}
+            collapsed={Boolean(collapsedSections[rail.key])}
+            onToggleCollapse={() => toggleSection(rail.key)}
+            onSeeAll={() => setActiveExtRailKey(rail.key)}
+            onSelectItem={(item) =>
+              openExtensionDetail(rail.ext, item.url, item.name, {
+                itemPoster: item.posterUrl || undefined,
+                backLabel: "Back to Home",
+              })
+            }
+          />
+        ))}
+
+        {visibleExtRailCount < extRails.length && (
+          <div ref={extRailSentinelRef} className="h-4" aria-hidden="true" />
         )}
 
         {apiRails.slice(0, visibleApiRailCount).map((rail) => (
@@ -1350,6 +1817,61 @@ export function BrowseView() {
           <div ref={railSentinelRef} className="h-4" aria-hidden="true" />
         )}
       </div>
+    );
+  }
+
+  if (activeExtRail) {
+    return (
+      <section aria-labelledby="ext-rail-heading" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setActiveExtRailKey(null)}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[12px] font-medium text-[#fafafa] transition-colors hover:border-[#3f3f46] hover:bg-[#1f1f23] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Home</span>
+            </button>
+            <h1 id="ext-rail-heading" className="truncate text-[20px] font-semibold text-[#fafafa]">
+              {activeExtRail.title}
+            </h1>
+            <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+              CS3
+            </span>
+            <span className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+              {activeExtRail.items.length}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveExtRailKey(null);
+              resetFilters();
+            }}
+            className="text-[12px] font-medium text-indigo-400 hover:text-indigo-300"
+          >
+            Back to Home
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
+          {activeExtRail.items.map((item) => (
+            <ExtHomeCard
+              key={`${activeExtRail.key}-grid-${item.url}`}
+              item={item}
+              sourceName={activeExtRail.ext.name}
+              onSelect={() =>
+                openExtensionDetail(activeExtRail.ext, item.url, item.name, {
+                  itemPoster: item.posterUrl || undefined,
+                  backLabel: "Back to Home",
+                })
+              }
+            />
+          ))}
+        </div>
+      </section>
     );
   }
 
@@ -1407,6 +1929,8 @@ export function BrowseView() {
   const gridItems = activeGenre ? activeGenreCatalogItems : visibleCatalog;
   const apiGroups = activeGenre ? activeGenreApiGroups : filteredApiCategoryGroups;
   const apiTotal = activeGenre ? activeGenreApiTotal : filteredApiTotal;
+  const extGroups = activeGenre ? [] : filteredExtCategoryGroups;
+  const extTotal = activeGenre ? 0 : filteredExtTotal;
 
   const categoryTitle =
     categoryFilter === "movies"
@@ -1451,7 +1975,7 @@ export function BrowseView() {
             {gridTitle}
           </h1>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
-            {gridItems.length + apiTotal}
+            {gridItems.length + apiTotal + extTotal}
           </span>
         </div>
 
@@ -1468,6 +1992,35 @@ export function BrowseView() {
       </div>
 
       {!activeGenre && <LanguageFilterBanner />}
+
+      {extGroups.map(({ ext, items }) => (
+        <div key={`ext-grp-${ext.id}`} className="space-y-3">
+          <div className="flex items-center gap-2">
+            <h2 className="text-[14px] font-semibold text-[#fafafa]">{ext.name}</h2>
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+              CS3
+            </span>
+            <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
+              {items.length}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
+            {items.map((item) => (
+              <ExtHomeCard
+                key={`ext-grp-${ext.id}-${item.url}`}
+                item={item}
+                sourceName={ext.name}
+                onSelect={() =>
+                  openExtensionDetail(ext, item.url, item.name, {
+                    itemPoster: item.posterUrl || undefined,
+                    backLabel: "Back to Home",
+                  })
+                }
+              />
+            ))}
+          </div>
+        </div>
+      ))}
 
       {apiGroups.map(({ provider, items }) => (
         <div key={`grp-${provider.id}`} className="space-y-3">
@@ -1501,7 +2054,7 @@ export function BrowseView() {
       {gridItems.length > 0 ? (
         <MediaGrid items={gridItems} />
       ) : (
-        apiTotal === 0 && (() => {
+        apiTotal === 0 && extTotal === 0 && (() => {
           const trimmedQuery = debouncedQuery.trim();
           return (
             <EmptyState

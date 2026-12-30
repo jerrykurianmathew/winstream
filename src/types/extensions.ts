@@ -147,6 +147,18 @@ export interface ExtSearchItem {
   posterUrl: string;
 }
 
+export interface ExtHomeItem {
+  name: string;
+  url: string;
+  posterUrl: string;
+  mediaType?: "movie" | "series" | "anime" | "live" | string;
+}
+
+export interface ExtHomeSection {
+  name: string;
+  items: ExtHomeItem[];
+}
+
 export interface ExtSearchPage {
   items: ExtSearchItem[];
   hasNextPage: boolean;
@@ -281,6 +293,14 @@ export function extLatest(extensionId: string, page = 1): Promise<ExtSearchPage>
     return cs3Invoke<ExtSearchPage>("latest", { extensionId, page });
   }
   return invoke<ExtSearchPage>("ext_latest", { extensionId, page });
+}
+
+export async function extGetHomeSections(extensionId: string): Promise<ExtHomeSection[]> {
+  if (isCloudStreamExtensionId(extensionId)) {
+    return cs3Invoke<ExtHomeSection[]>("getHomeSections", { extensionId });
+  }
+  const res = await extLatest(extensionId, 1);
+  return res.items.length > 0 ? [{ name: "Latest", items: res.items }] : [];
 }
 
 export function extGetPreferences(extensionId: string): Promise<ExtPrefEntry[]> {

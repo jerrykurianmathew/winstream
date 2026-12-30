@@ -31,6 +31,10 @@ import {
   sortSourcesByAudioPreference,
 } from "../lib/languages";
 import { openInExternalAndroidPlayer } from "../lib/androidPlayer";
+import {
+  hasNativeCloudStreamHost,
+  resolveCs3StreamsForTitle,
+} from "../lib/cloudstreamAndroid";
 import { getMediaDetail, parseIpcError, resolveMediaStreams } from "../lib/tauri";
 import { isAndroidPlatform } from "../lib/platform";
 import { useAppActivity, useAppStore } from "../store/useAppStore";
@@ -353,6 +357,47 @@ export function MediaDetailDrawer() {
                 }
               : prev
           );
+        } else if (hasNativeCloudStreamHost()) {
+          setLaunchingPlayback({
+            title: item.title,
+            subtitle: item.pluginName,
+            stage: "Checking CloudStream plugins...",
+          });
+          const cs3Sources = await resolveCs3StreamsForTitle({
+            title: item.title,
+            year: item.year,
+            category: item.category,
+          }).catch(() => []);
+          if (cs3Sources.length > 0) {
+            sourcesList = sortSourcesByAudioPreference(
+              cs3Sources,
+              settings.audioPreference,
+              settings.preferredAudioLang
+            );
+            src = sourcesList[0];
+            url = src?.url;
+            setSelectedSourceIdx(0);
+            setDetail((prev) =>
+              prev && prev.item.itemId === item.itemId
+                ? {
+                    ...prev,
+                    sources: sourcesList,
+                    skippedP2pCount: 0,
+                    noStreamAddonsInstalled: false,
+                  }
+                : prev
+            );
+          } else {
+            setDetail((prev) =>
+              prev && prev.item.itemId === item.itemId
+                ? {
+                    ...prev,
+                    skippedP2pCount: skippedP2p,
+                    noStreamAddonsInstalled: noStreamAddons,
+                  }
+                : prev
+            );
+          }
         } else {
           setDetail((prev) =>
             prev && prev.item.itemId === item.itemId
@@ -434,6 +479,20 @@ export function MediaDetailDrawer() {
         epSources = resolved.sources;
         skippedP2p = resolved.skippedP2pCount;
         noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
+        if (epSources.length === 0 && hasNativeCloudStreamHost()) {
+          setLaunchingPlayback({
+            title: item.title,
+            subtitle: `${ep.episodeKey} · ${ep.title}`,
+            stage: "Checking CloudStream plugins...",
+          });
+          epSources = await resolveCs3StreamsForTitle({
+            title: item.title,
+            year: item.year,
+            category: item.category,
+            season: ep.seasonNumber,
+            episode: ep.episodeNumber,
+          }).catch(() => []);
+        }
       } catch (err) {
         setLaunchingPlayback(null);
         pushToast("error", "Failed to resolve episode stream", parseIpcError(err).message);

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   PHISHER_CS3_REPO_URL,
+  cs3MatchesCategory,
   hasNativeCloudStreamHost,
   isCloudStreamExtension,
   isCloudStreamExtensionId,
   looksLikeCloudStreamRepoUrl,
+  pickBestCs3SearchMatch,
+  pickCs3EpisodeForTarget,
 } from "../cloudstreamAndroid";
 
 describe("cloudstreamAndroid helpers", () => {
@@ -28,5 +31,37 @@ describe("cloudstreamAndroid helpers", () => {
 
   it("reports unavailable outside Android WebView", () => {
     expect(hasNativeCloudStreamHost()).toBe(false);
+  });
+
+  it("matches supportedTypes against category filters", () => {
+    expect(cs3MatchesCategory(["Movie", "TvSeries"], "movies")).toBe(true);
+    expect(cs3MatchesCategory(["Movie", "TvSeries"], "series")).toBe(true);
+    expect(cs3MatchesCategory(["Movie", "TvSeries"], "anime")).toBe(false);
+    expect(cs3MatchesCategory(["Anime", "OVA"], "movies")).toBe(false);
+    expect(cs3MatchesCategory(["Anime", "OVA"], "anime")).toBe(true);
+    expect(cs3MatchesCategory(undefined, "movies")).toBe(true);
+    expect(cs3MatchesCategory(["Movie"], "all")).toBe(true);
+  });
+
+  it("picks best CS3 search match preferring exact title and year", () => {
+    const items = [
+      { name: "Lokah: Chapter 1 Chandra (2025)", url: "/1", posterUrl: "" },
+      { name: "Lokah (2025)", url: "/2", posterUrl: "" },
+      { name: "Lokah (2019)", url: "/3", posterUrl: "" },
+    ];
+    expect(pickBestCs3SearchMatch(items, "Lokah", 2025)?.url).toBe("/2");
+    expect(pickBestCs3SearchMatch(items, "Completely Unrelated", 2025)).toBeNull();
+  });
+
+  it("picks matching CS3 episode for movies and series", () => {
+    const eps = [
+      { name: "S01E01 - Pilot", url: "/s1e1" },
+      { name: "S02E07 - Life Support", url: "/s2e7" },
+      { name: "Episode 3", url: "/e3" },
+    ];
+    expect(pickCs3EpisodeForTarget(eps, "movies")?.url).toBe("/s1e1");
+    expect(pickCs3EpisodeForTarget(eps, "series", 2, 7)?.url).toBe("/s2e7");
+    expect(pickCs3EpisodeForTarget(eps, "series", 1, 3)?.url).toBe("/e3");
+    expect(pickCs3EpisodeForTarget(eps, "series", 5, 9)).toBeNull();
   });
 });

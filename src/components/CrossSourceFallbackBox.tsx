@@ -1,5 +1,6 @@
 import { ExternalLink, Film, Loader2, Play, Search, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { resolveCs3StreamsForTitle } from "../lib/cloudstreamAndroid";
 import { isAndroidPlatform } from "../lib/platform";
 import { resolveCrossSourceStreams } from "../lib/tauri";
 import type { MediaCategory, StreamSource } from "../types/media";
@@ -56,17 +57,43 @@ export function CrossSourceFallbackBox({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const found = await resolveCrossSourceStreams({
-        excludePluginId,
-        title,
-        year,
-        category,
-        imdbId,
-        season,
-        episode,
-      });
+      const [rustRes, cs3Res] = await Promise.allSettled([
+        resolveCrossSourceStreams({
+          excludePluginId,
+          title,
+          year,
+          category,
+          imdbId,
+          season,
+          episode,
+        }),
+        resolveCs3StreamsForTitle({
+          excludePluginId,
+          title,
+          year,
+          category,
+          season,
+          episode,
+        }),
+      ]);
       if (reqSeqRef.current !== seq) return;
-      setSources(found);
+      const merged: StreamSource[] = [];
+      const seenUrls = new Set<string>();
+      const pushUnique = (list: StreamSource[]) => {
+        for (const src of list) {
+          if (!src.url || seenUrls.has(src.url)) continue;
+          seenUrls.add(src.url);
+          merged.push(src);
+        }
+      };
+      if (cs3Res.status === "fulfilled") pushUnique(cs3Res.value);
+      if (rustRes.status === "fulfilled") pushUnique(rustRes.value);
+      setSources(merged);
+      if (merged.length === 0 && rustRes.status === "rejected" && cs3Res.status === "rejected") {
+        setErrorMsg(
+          rustRes.reason instanceof Error ? rustRes.reason.message : String(rustRes.reason)
+        );
+      }
       setChecked(true);
     } catch (err: unknown) {
       if (reqSeqRef.current !== seq) return;

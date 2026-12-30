@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.plugins.BasePlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginManager
@@ -526,6 +527,60 @@ class CloudStreamHost(private val appContext: Context) {
             put("url", url)
             put("posterUrl", posterUrl.orEmpty())
         }
+    }
+
+    private fun mapTvType(type: TvType?): String {
+        return when (type) {
+            TvType.TvSeries, TvType.AsianDrama, TvType.Cartoon -> "series"
+            TvType.Anime, TvType.AnimeMovie, TvType.OVA -> "anime"
+            TvType.Live -> "live"
+            else -> "movie"
+        }
+    }
+
+    suspend fun getHomeSections(extensionId: String): String {
+        val api = ensureApi(extensionId)
+        val sectionsMap = linkedMapOf<String, JSONArray>()
+        val sectionSeenUrls = mutableMapOf<String, MutableSet<String>>()
+        val mainPages = api.mainPage.take(4)
+
+        for (mp in mainPages) {
+            val resp = runCatching {
+                withTimeout(15_000L) {
+                    api.getMainPage(1, MainPageRequest(mp.name, mp.data, mp.horizontalImages))
+                }
+            }.getOrNull() ?: continue
+
+            for (section in resp.items) {
+                val secName = section.name.trim()
+                    .ifBlank { mp.name.trim() }
+                    .ifBlank { api.name }
+                val bucket = sectionsMap.getOrPut(secName) { JSONArray() }
+                val seen = sectionSeenUrls.getOrPut(secName) { mutableSetOf() }
+                for (sr in section.list) {
+                    if (sr.url.isBlank() || sr.name.isBlank() || !seen.add(sr.url)) continue
+                    bucket.put(
+                        JSONObject().apply {
+                            put("name", sr.name)
+                            put("url", sr.url)
+                            put("posterUrl", sr.posterUrl.orEmpty())
+                            put("mediaType", mapTvType(sr.type))
+                        }
+                    )
+                }
+            }
+        }
+
+        val out = JSONArray()
+        for ((secName, items) in sectionsMap) {
+            if (items.length() == 0) continue
+            out.put(
+                JSONObject()
+                    .put("name", secName)
+                    .put("items", items)
+            )
+        }
+        return out.toString()
     }
 
     suspend fun latest(extensionId: String, page: Int): String {

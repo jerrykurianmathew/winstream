@@ -1,3 +1,4 @@
+import type { ExtHomeSection, ExtInstalledEntry } from "../types/extensions";
 import type { ProviderInfo, ProviderMediaItem } from "./tauriApi";
 
 export const HOME_PREFS_UPDATED_EVENT = "winstream:home-prefs-updated";
@@ -18,6 +19,17 @@ export interface ProviderFeedBundle {
 export interface CachedApiFeedSnapshot {
   bundles: ProviderFeedBundle[];
   hasFeedProviders: boolean;
+  fetchedAt: number;
+}
+
+export interface ExtHomeFeedBundle {
+  ext: ExtInstalledEntry;
+  sections: ExtHomeSection[];
+}
+
+export interface CachedExtHomeFeedSnapshot {
+  bundles: ExtHomeFeedBundle[];
+  hasExtFeeds: boolean;
   fetchedAt: number;
 }
 
@@ -108,6 +120,25 @@ export function clearCachedHomeFeeds(): void {
 }
 
 export function isHomeFeedCacheStale(snapshot: CachedApiFeedSnapshot | null): boolean {
+  if (!snapshot) return true;
+  return Date.now() - snapshot.fetchedAt >= FEED_CACHE_TTL_MS;
+}
+
+let cachedExtHomeFeeds: CachedExtHomeFeedSnapshot | null = null;
+
+export function getCachedExtHomeFeeds(): CachedExtHomeFeedSnapshot | null {
+  return cachedExtHomeFeeds;
+}
+
+export function setCachedExtHomeFeeds(snapshot: CachedExtHomeFeedSnapshot): void {
+  cachedExtHomeFeeds = snapshot;
+}
+
+export function clearCachedExtHomeFeeds(): void {
+  cachedExtHomeFeeds = null;
+}
+
+export function isExtHomeFeedCacheStale(snapshot: CachedExtHomeFeedSnapshot | null): boolean {
   if (!snapshot) return true;
   return Date.now() - snapshot.fetchedAt >= FEED_CACHE_TTL_MS;
 }

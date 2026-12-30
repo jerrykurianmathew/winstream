@@ -43,6 +43,9 @@ class CloudStreamBridge(
                         args.optString("extensionId", ""),
                         args.optInt("page", 1),
                     )
+                    "getHomeSections" -> host.getHomeSections(
+                        args.optString("extensionId", ""),
+                    )
                     "search" -> host.search(
                         args.optString("extensionId", ""),
                         args.optString("query", ""),
