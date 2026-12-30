@@ -15,6 +15,10 @@ import java.net.URI
 @AnyThread
 class CloudflareKiller : Interceptor {
     companion object {
+        @Suppress("ObjectPropertyName")
+        @JvmField
+        val `$stable`: Int = 8
+
         const val TAG = "CloudflareKiller"
         private val ERROR_CODES = listOf(403, 503)
         private val CLOUDFLARE_SERVERS = listOf("cloudflare-nginx", "cloudflare")

@@ -89,7 +89,7 @@ class CloudStreamHost(private val appContext: Context) {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code} fetching $url")
             }
-            return resp.body?.string() ?: ""
+            return resp.body.string()
         }
     }
 
@@ -103,7 +103,7 @@ class CloudStreamHost(private val appContext: Context) {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code} downloading $url")
             }
-            val body = resp.body ?: throw IllegalStateException("Empty body downloading $url")
+            val body = resp.body
             tmp.outputStream().use { out ->
                 body.byteStream().copyTo(out)
             }

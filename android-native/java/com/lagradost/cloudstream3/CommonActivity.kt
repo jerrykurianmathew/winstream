@@ -13,6 +13,10 @@ import kotlin.math.max
 import kotlin.math.min
 
 object CommonActivity {
+    @Suppress("ObjectPropertyName")
+    @JvmField
+    val `$stable`: Int = 8
+
     private var _activity: WeakReference<Activity>? = null
     var activity: Activity?
         get() = _activity?.get()

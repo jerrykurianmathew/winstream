@@ -12,4 +12,10 @@ abstract class Plugin : BasePlugin() {
     var resources: Resources? = null
 
     var openSettings: ((context: Context) -> Unit)? = null
+
+    companion object {
+        @Suppress("ObjectPropertyName")
+        @JvmField
+        val `$stable`: Int = 8
+    }
 }

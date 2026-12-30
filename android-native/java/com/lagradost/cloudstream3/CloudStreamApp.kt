@@ -15,6 +15,10 @@ import java.lang.ref.WeakReference
 
 class CloudStreamApp {
     companion object {
+        @Suppress("ObjectPropertyName")
+        @JvmField
+        val `$stable`: Int = 8
+
         tailrec fun Context.getActivity(): Activity? {
             return when (this) {
                 is Activity -> this

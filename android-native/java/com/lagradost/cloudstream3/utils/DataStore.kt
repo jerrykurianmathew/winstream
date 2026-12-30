@@ -6,6 +6,10 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 
 object DataStore {
+    @Suppress("ObjectPropertyName")
+    @JvmField
+    val `$stable`: Int = 8
+
     private const val PREFERENCES_NAME = "winstream_cs3_datastore"
 
     @Deprecated(

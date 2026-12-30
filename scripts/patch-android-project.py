@@ -301,31 +301,53 @@ def main() -> None:
     )
     if bridge_marker not in updated_pg:
         updated_pg = updated_pg.rstrip() + "\n" + bridge_rules
-    cs3_marker = "com.winstream.desktop.CloudStreamBridge"
+    cs3_marker = "-keep,includedescriptorclasses class com.lagradost.**"
+    cs3_header = "# WinStream CloudStream .cs3 runtime host"
     cs3_rules = (
-        "\n# WinStream CloudStream .cs3 runtime host\n"
-        "-keep class com.lagradost.** { *; }\n"
-        "-keep class com.fasterxml.jackson.** { *; }\n"
-        "-keep class org.jsoup.** { *; }\n"
-        "-keep class okhttp3.** { *; }\n"
-        "-keep class okio.** { *; }\n"
-        "-keep class org.mozilla.javascript.** { *; }\n"
+        "\n# WinStream CloudStream .cs3 runtime host (external DEX plugins link against exact bytecode signatures)\n"
+        "-keep,includedescriptorclasses class com.lagradost.** { *; }\n"
+        "-keep,includedescriptorclasses class kotlin.** { *; }\n"
+        "-keep,includedescriptorclasses class kotlinx.** { *; }\n"
+        "-keep,includedescriptorclasses class com.fasterxml.jackson.** { *; }\n"
+        "-keep,includedescriptorclasses class org.jsoup.** { *; }\n"
+        "-keep,includedescriptorclasses class com.fleeksoft.ksoup.** { *; }\n"
+        "-keep,includedescriptorclasses class okhttp3.** { *; }\n"
+        "-keep,includedescriptorclasses class okio.** { *; }\n"
+        "-keep,includedescriptorclasses class org.mozilla.javascript.** { *; }\n"
+        "-keep,includedescriptorclasses class io.ktor.** { *; }\n"
+        "-keep,includedescriptorclasses class dev.whyoleg.cryptography.** { *; }\n"
+        "-keep,includedescriptorclasses class org.schabi.newpipe.** { *; }\n"
+        "-keep,includedescriptorclasses class org.json.** { *; }\n"
+        "-keep,includedescriptorclasses class com.google.android.material.bottomsheet.** { *; }\n"
         "-keepclassmembers class com.winstream.desktop.CloudStreamBridge {\n"
         "  @android.webkit.JavascriptInterface <methods>;\n"
         "}\n"
         "-dontwarn com.lagradost.**\n"
+        "-dontwarn kotlin.**\n"
+        "-dontwarn kotlinx.**\n"
         "-dontwarn org.jsoup.**\n"
+        "-dontwarn com.fleeksoft.ksoup.**\n"
         "-dontwarn org.mozilla.javascript.**\n"
         "-dontwarn com.fasterxml.jackson.**\n"
         "-dontwarn io.ktor.**\n"
         "-dontwarn org.schabi.newpipe.**\n"
         "-dontwarn dev.whyoleg.cryptography.**\n"
+        "-dontwarn okhttp3.**\n"
+        "-dontwarn okio.**\n"
         "-dontwarn java.lang.management.**\n"
         "-dontwarn javax.naming.**\n"
-        "-dontwarn kotlin.reflect.**\n"
+        "-dontwarn org.slf4j.**\n"
+        "-dontwarn org.conscrypt.**\n"
+        "-dontwarn org.bouncycastle.**\n"
+        "-dontwarn org.openjsse.**\n"
+        "-dontwarn sun.misc.**\n"
     )
     if cs3_marker not in updated_pg:
-        updated_pg = updated_pg.rstrip() + "\n" + cs3_rules
+        if cs3_header in updated_pg:
+            idx = updated_pg.index(cs3_header)
+            updated_pg = updated_pg[:idx].rstrip() + "\n" + cs3_rules
+        else:
+            updated_pg = updated_pg.rstrip() + "\n" + cs3_rules
     if updated_pg != existing_pg:
         PROGUARD_PATH.parent.mkdir(parents=True, exist_ok=True)
         PROGUARD_PATH.write_text(updated_pg, encoding="utf-8")
