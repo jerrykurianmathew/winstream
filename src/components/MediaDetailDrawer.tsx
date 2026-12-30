@@ -697,7 +697,7 @@ export function MediaDetailDrawer() {
     <div
       ref={rootRef}
       aria-label={item ? item.title : "Media details"}
-      className="w-full space-y-6 pb-8"
+      className="min-w-0 w-full max-w-full space-y-6 pb-8"
     >
       {/* Top navigation bar */}
       <div className="flex items-center justify-between gap-4">
@@ -1036,7 +1036,7 @@ export function MediaDetailDrawer() {
                           const val = e.target.value as SimklStatus | "";
                           if (val) void handleSimklStatusChange(val);
                         }}
-                        className="h-10 rounded-lg border border-white/15 bg-[#18181b]/85 px-3 text-[12px] font-medium text-[#fafafa] backdrop-blur-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                        className="h-10 min-w-0 max-w-full rounded-lg border border-white/15 bg-[#18181b]/85 px-3 text-[12px] font-medium text-[#fafafa] backdrop-blur-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
                       >
                         <option value="">Set Simkl Status...</option>
                         {SIMKL_STATUS_OPTIONS.map((st) => (

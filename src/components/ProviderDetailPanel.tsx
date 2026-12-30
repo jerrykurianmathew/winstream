@@ -532,7 +532,7 @@ export function ProviderDetailPanel({
   const backdropUrl = enriched?.backdropUrl ?? details?.poster ?? item.poster;
 
   return (
-    <div className="space-y-6 pb-4">
+    <div className="min-w-0 max-w-full space-y-6 pb-4">
       <button
         type="button"
         onClick={onBack}
@@ -542,7 +542,7 @@ export function ProviderDetailPanel({
         <span>{backLabel}</span>
       </button>
 
-      <div className="relative rounded-2xl border border-[#27272a] bg-[#111114]">
+      <div className="relative overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114]">
         {backdropUrl && (
           <div
             aria-hidden="true"
@@ -701,7 +701,7 @@ export function ProviderDetailPanel({
                       aria-label="Select stream quality"
                       value={selectedStream?.url ?? ""}
                       onChange={(e) => setSelectedStreamUrl(e.target.value)}
-                      className="h-10 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none"
+                      className="h-10 w-full min-w-0 max-w-full truncate rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none sm:w-auto sm:max-w-md"
                     >
                       {streams.map((s, idx) => {
                         const probe = healthMap[s.url];
@@ -727,10 +727,15 @@ export function ProviderDetailPanel({
                         type="button"
                         disabled={playingStream}
                         onClick={() => void handlePlay(selectedStream, false)}
-                        className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-5 text-[13px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60"
+                        title={
+                          resumeSecs
+                            ? `Resume (${selectedStream.quality}) · ${formatSeconds(resumeSecs)}`
+                            : `Play (${selectedStream.quality})`
+                        }
+                        className="inline-flex min-h-10 w-full max-w-full items-center justify-center gap-2 rounded-lg bg-[#6366f1] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-60 sm:w-auto"
                       >
-                        <Play className="h-4 w-4 fill-current" />
-                        <span>
+                        <Play className="h-4 w-4 shrink-0 fill-current" />
+                        <span className="min-w-0 truncate">
                           {playingStream
                             ? "Launching..."
                             : resumeSecs
@@ -878,7 +883,7 @@ export function ProviderDetailPanel({
                         );
                       }
                     }}
-                    className="h-10 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                    className="h-10 min-w-0 max-w-full rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
                   >
                     <option value="">Set Simkl Status...</option>
                     {SIMKL_STATUS_OPTIONS.map((st) => (

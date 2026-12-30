@@ -48,12 +48,12 @@ export function MediaGrid({ items, aspectRatio }: MediaGridProps) {
 
   const gridClass =
     effectiveRatio === "2:3"
-      ? "grid-cols-[repeat(auto-fill,minmax(170px,1fr))]"
-      : "grid-cols-[repeat(auto-fill,minmax(230px,1fr))]";
+      ? "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]"
+      : "grid-cols-1 sm:grid-cols-[repeat(auto-fill,minmax(230px,1fr))]";
 
   return (
     <div className="space-y-4">
-      <div className={`grid gap-4 ${gridClass}`}>
+      <div className={`grid gap-3 sm:gap-4 ${gridClass}`}>
         {visibleItems.map((item) => (
           <MediaCard
             key={`${item.pluginId}:${item.itemId}`}

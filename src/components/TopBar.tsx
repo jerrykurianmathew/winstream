@@ -73,7 +73,7 @@ export function TopBar({ onOpenPalette }: TopBarProps = {}) {
       : availableLanguages;
 
   return (
-    <header className="sticky top-0 z-20 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[#27272a] bg-[#111114] px-3 py-2 sm:px-6">
+    <header className="sticky top-0 z-20 flex min-h-14 w-full max-w-full shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 overflow-x-hidden border-b border-[#27272a] bg-[#111114] px-3 py-2 sm:px-6">
       <div className="flex w-full items-center gap-2 md:w-auto md:max-w-md md:flex-1">
         <div className="relative min-w-[140px] flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
@@ -147,7 +147,7 @@ export function TopBar({ onOpenPalette }: TopBarProps = {}) {
         </button>
       </div>
 
-      <div className="scrollbar-none flex max-w-full shrink-0 items-center gap-2.5 overflow-x-auto">
+      <div className="scrollbar-none flex w-full min-w-0 items-center gap-2.5 overflow-x-auto md:w-auto md:max-w-full md:shrink-0">
         <div
           role="group"
           aria-label="Filter by category"

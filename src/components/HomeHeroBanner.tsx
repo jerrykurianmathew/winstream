@@ -78,7 +78,7 @@ export function HomeHeroBanner({
     <section
       aria-label="Featured showcase"
       onClick={() => onOpenDetail(active)}
-      className="group relative min-h-[300px] lg:min-h-[360px] cursor-pointer overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114]"
+      className="group relative min-h-[300px] w-full max-w-full lg:min-h-[360px] cursor-pointer overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114]"
     >
       {/* Background visual layer */}
       {validBackdrop ? (
@@ -118,8 +118,8 @@ export function HomeHeroBanner({
       />
 
       {/* Foreground content */}
-      <div className="relative z-10 flex min-h-[300px] lg:min-h-[360px] items-end justify-between gap-8 px-6 pt-12 pb-6 lg:px-8 lg:pb-7">
-        <div className="max-w-xl space-y-3">
+      <div className="relative z-10 flex min-h-[300px] lg:min-h-[360px] items-end justify-between gap-4 px-4 pt-12 pb-6 sm:gap-8 sm:px-6 lg:px-8 lg:pb-7">
+        <div className="min-w-0 max-w-xl flex-1 space-y-3">
           {/* Eyebrow badges */}
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/35 bg-indigo-500/20 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-indigo-200 uppercase">

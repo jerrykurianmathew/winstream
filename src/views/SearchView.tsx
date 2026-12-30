@@ -97,7 +97,7 @@ const ProviderCardGrid = memo(function ProviderCardGrid({
   onSelect,
 }: ProviderCardGridProps) {
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
       {items.map((item) => (
         <ProviderMediaCard
           key={keyPrefix ? `${keyPrefix}-${item.id}` : item.id}
@@ -121,6 +121,7 @@ export function SearchView() {
     settings,
     resetFilters,
     setActiveView,
+    setSearchInput,
     openProviderDetail,
     openExtensionDetail,
     closeDetail,
@@ -137,14 +138,12 @@ export function SearchView() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [extensions, setExtensions] = useState<ExtInstalledEntry[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>("catalog");
-  const [extQuery, setExtQuery] = useState("");
   const [extBrowseMode, setExtBrowseMode] = useState<"popular" | "latest">("popular");
   const [extPage, setExtPage] = useState(1);
   const [extItems, setExtItems] = useState<ExtSearchItem[]>([]);
   const [extHasNext, setExtHasNext] = useState(false);
   const [extLoading, setExtLoading] = useState(false);
   const [extError, setExtError] = useState<string | null>(null);
-  const [providerQuery, setProviderQuery] = useState("");
   const [activeFeed, setActiveFeed] = useState<ProviderFeedKind>("home");
   const [providerItems, setProviderItems] = useState<ProviderMediaItem[]>([]);
   const [providerLoading, setProviderLoading] = useState(false);
@@ -286,12 +285,16 @@ export function SearchView() {
   );
 
   useEffect(() => {
+    setExtPage(1);
+  }, [debouncedQuery]);
+
+  useEffect(() => {
     if (!activeExtension) return;
     let active = true;
     const timer = window.setTimeout(() => {
       setExtLoading(true);
       setExtError(null);
-      const trimmed = extQuery.trim();
+      const trimmed = debouncedQuery.trim();
       const req =
         trimmed === "" && extBrowseMode === "latest"
           ? extLatest(activeExtension.id, extPage)
@@ -316,7 +319,7 @@ export function SearchView() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [activeExtension, extBrowseMode, extPage, extQuery]);
+  }, [activeExtension, extBrowseMode, extPage, debouncedQuery]);
 
   const activeProvider = useMemo(
     () => providers.find((p) => p.id === selectedProviderId) ?? null,
@@ -339,20 +342,10 @@ export function SearchView() {
     }
   }, [availableFeeds, activeFeed]);
 
-  // Sync top-bar search query into provider / extension query when typing in top bar
-  useEffect(() => {
-    if (selectedProviderId.startsWith("ext:") && debouncedQuery) {
-      setExtQuery(debouncedQuery);
-      setExtPage(1);
-    } else if (selectedProviderId !== "catalog" && debouncedQuery) {
-      setProviderQuery(debouncedQuery);
-    }
-  }, [debouncedQuery, selectedProviderId]);
-
   useEffect(() => {
     if (!activeProvider) return;
     let active = true;
-    const trimmed = providerQuery.trim();
+    const trimmed = debouncedQuery.trim();
     const useFeed = trimmed === "" && availableFeeds.length > 0;
     if (trimmed === "" && !useFeed) {
       setProviderItems([]);
@@ -388,7 +381,7 @@ export function SearchView() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [activeProvider, providerQuery, activeFeed, availableFeeds]);
+  }, [activeProvider, debouncedQuery, activeFeed, availableFeeds]);
 
   // Auto-close any open detail view when a new global search query arrives
   useEffect(() => {
@@ -727,54 +720,52 @@ export function SearchView() {
 
       {activeExtension ? (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative w-full max-w-md flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
-              <input
-                type="search"
-                value={extQuery}
-                onChange={(e) => {
-                  setExtQuery(e.target.value);
+          {debouncedQuery.trim() === "" ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setExtBrowseMode("popular");
                   setExtPage(1);
                 }}
-                placeholder={`Search ${activeExtension.name} (leave empty to browse)...`}
-                className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-3 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-              />
+                className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
+                  extBrowseMode === "popular"
+                    ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                }`}
+              >
+                Popular
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExtBrowseMode("latest");
+                  setExtPage(1);
+                }}
+                className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
+                  extBrowseMode === "latest"
+                    ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                }`}
+              >
+                Latest
+              </button>
             </div>
-
-            {extQuery.trim() === "" && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExtBrowseMode("popular");
-                    setExtPage(1);
-                  }}
-                  className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors ${
-                    extBrowseMode === "popular"
-                      ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
-                      : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
-                  }`}
-                >
-                  Popular
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExtBrowseMode("latest");
-                    setExtPage(1);
-                  }}
-                  className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors ${
-                    extBrowseMode === "latest"
-                      ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
-                      : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
-                  }`}
-                >
-                  Latest
-                </button>
-              </div>
-            )}
-          </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#a1a1aa]">
+              <span className="min-w-0 truncate">
+                Searching <span className="font-medium text-[#fafafa]">{activeExtension.name}</span>{" "}
+                for <span className="font-medium text-[#fafafa]">&ldquo;{debouncedQuery.trim()}&rdquo;</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSearchInput("")}
+                className="h-8 shrink-0 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+              >
+                Clear
+              </button>
+            </div>
+          )}
 
           {extError && (
             <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 text-[12px] text-red-300">
@@ -788,11 +779,11 @@ export function SearchView() {
             <EmptyState
               icon={Puzzle}
               title={`No results from ${activeExtension.name}`}
-              description="Try a different search query or check the extension in Extensions."
+              description="Try a different search query in the top bar or check the extension in Extensions."
             />
           ) : (
             <div className="space-y-4">
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
                 {visibleExtItems.map((entry) => (
                   <button
                     key={entry.url}
@@ -957,7 +948,7 @@ export function SearchView() {
                       {items.length}
                     </span>
                   </div>
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
                     {items.map((entry) => (
                       <ExtResultCard
                         key={`${ext.id}-${entry.url}`}
@@ -1050,20 +1041,9 @@ export function SearchView() {
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative w-full max-w-md flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#71717a]" />
-              <input
-                type="search"
-                value={providerQuery}
-                onChange={(e) => setProviderQuery(e.target.value)}
-                placeholder={`Search ${activeProvider.name}...`}
-                className="h-9 w-full rounded-lg border border-[#27272a] bg-[#18181b] pr-3 pl-9 text-[13px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
-              />
-            </div>
-
-            {providerQuery.trim() === "" && availableFeeds.length > 0 && (
-              <div className="flex items-center gap-1.5">
+          {debouncedQuery.trim() === "" ? (
+            availableFeeds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
                 {availableFeeds.map((feed) => {
                   const active = activeFeed === feed;
                   const label =
@@ -1073,7 +1053,7 @@ export function SearchView() {
                       key={feed}
                       type="button"
                       onClick={() => setActiveFeed(feed)}
-                      className={`h-8 rounded-lg px-3 text-[12px] font-medium transition-colors ${
+                      className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
                         active
                           ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
                           : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
@@ -1084,8 +1064,22 @@ export function SearchView() {
                   );
                 })}
               </div>
-            )}
-          </div>
+            )
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#a1a1aa]">
+              <span className="min-w-0 truncate">
+                Searching <span className="font-medium text-[#fafafa]">{activeProvider.name}</span>{" "}
+                for <span className="font-medium text-[#fafafa]">&ldquo;{debouncedQuery.trim()}&rdquo;</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSearchInput("")}
+                className="h-8 shrink-0 rounded-lg border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
+              >
+                Clear
+              </button>
+            </div>
+          )}
 
           {providerError && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 text-[12px] text-red-300">
@@ -1108,17 +1102,21 @@ export function SearchView() {
             <EmptyState
               icon={Search}
               title={
-                providerQuery.trim() === "" && availableFeeds.length === 0
+                debouncedQuery.trim() === "" && availableFeeds.length === 0
                   ? `Search ${activeProvider.name}`
                   : `No results from ${activeProvider.name}`
               }
               description={
-                providerQuery.trim() === "" && availableFeeds.length === 0
-                  ? "Type a title above to search, or configure a home/movies/series feed in providers.json."
-                  : "Try a different search term or check the provider endpoints in Plugins / Repos."
+                debouncedQuery.trim() === "" && availableFeeds.length === 0
+                  ? "Use the search bar above to search this provider, or configure a home/movies/series feed."
+                  : "Try a different search term in the top bar or check the provider endpoints in Plugins / Repos."
               }
-              actionLabel={providerQuery ? "Clear search" : undefined}
-              onAction={providerQuery ? () => setProviderQuery("") : undefined}
+              actionLabel={debouncedQuery.trim() ? "Clear search" : "Focus Search"}
+              onAction={
+                debouncedQuery.trim()
+                  ? () => setSearchInput("")
+                  : () => searchInputRef.current?.focus()
+              }
             />
           ) : (
             <ProviderCardGrid

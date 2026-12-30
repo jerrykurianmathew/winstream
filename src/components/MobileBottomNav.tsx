@@ -16,7 +16,7 @@ const NAV_ITEMS: {
 ];
 
 export function MobileBottomNav() {
-  const { activeView, detailTarget, setActiveView } = useAppStore();
+  const { activeView, detailTarget, secondaryDetailTarget, setActiveView } = useAppStore();
 
   return (
     <nav
@@ -25,7 +25,7 @@ export function MobileBottomNav() {
     >
       {NAV_ITEMS.map((item) => {
         const Icon = item.icon;
-        const active = !detailTarget && activeView === item.id;
+        const active = !detailTarget && !secondaryDetailTarget && activeView === item.id;
         return (
           <button
             key={item.id}

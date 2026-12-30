@@ -104,7 +104,7 @@ export function HistoryView() {
 
       {!bootstrapping && history.length > 0 && (
         <div className="flex flex-wrap items-center gap-3">
-          <div className="relative min-w-[200px] flex-1 max-w-sm">
+          <div className="relative w-full sm:min-w-[200px] sm:max-w-sm sm:flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#71717a]" />
             <input
               type="search"
@@ -199,14 +199,14 @@ export function HistoryView() {
             return (
               <div
                 key={entry.id}
-                className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#27272a] bg-[#18181b] p-3"
+                className="flex flex-col gap-3 rounded-xl border border-[#27272a] bg-[#18181b] p-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
               >
-                <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center sm:gap-3.5">
                   <button
                     type="button"
                     onClick={() => void openHistoryDetail(entry, "Back to History")}
                     aria-label={`Open details for ${entry.title}${entry.episodeKey ? ` ${entry.episodeKey}` : ""}`}
-                    className="group relative aspect-video w-28 shrink-0 overflow-hidden rounded-md border border-[#27272a] bg-[#111114] transition-colors hover:border-indigo-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                    className="group relative aspect-video w-24 shrink-0 overflow-hidden rounded-md border border-[#27272a] bg-[#111114] transition-colors hover:border-indigo-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:w-28"
                   >
                     {entry.posterUrl ? (
                       <img
@@ -232,11 +232,11 @@ export function HistoryView() {
                   </button>
 
                   <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <button
                         type="button"
                         onClick={() => void openHistoryDetail(entry, "Back to History")}
-                        className="min-w-0 truncate rounded text-left text-[14px] font-semibold text-[#fafafa] transition-colors hover:text-indigo-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                        className="min-w-0 max-w-full truncate rounded text-left text-[14px] font-semibold text-[#fafafa] transition-colors hover:text-indigo-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
                         {entry.title}
                       </button>
@@ -262,8 +262,8 @@ export function HistoryView() {
                       </p>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#a1a1aa] tabular-nums">
-                      <span>{entry.pluginName}</span>
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px] text-[#a1a1aa] tabular-nums">
+                      <span className="max-w-[180px] truncate sm:max-w-none">{entry.pluginName}</span>
                       <span>·</span>
                       <span className="rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 text-[11px] font-semibold text-[#fafafa]">
                         {entry.quality}
@@ -289,7 +289,7 @@ export function HistoryView() {
                   </div>
                 </div>
 
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 border-t border-[#27272a]/70 pt-2.5 sm:shrink-0 sm:border-t-0 sm:pt-0">
                   <button
                     type="button"
                     onClick={() => void openHistoryDetail(entry, "Back to History")}

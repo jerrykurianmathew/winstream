@@ -1102,7 +1102,7 @@ export function BrowseView() {
 
   if (isDiscoveryMode) {
     return (
-      <div className="space-y-6 pb-4">
+      <div className="min-w-0 max-w-full space-y-6 pb-4">
         <h1 className="sr-only">Home / Browse</h1>
 
         <HomeHeroBanner
@@ -1113,12 +1113,12 @@ export function BrowseView() {
 
         {/* Source Switcher + Actions */}
         {(availableSources.length > 2 || allHomeSectionKeys.length > 0 || hasFeedProviders) && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex min-w-0 max-w-full flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             {availableSources.length > 2 ? (
               <div
                 role="tablist"
                 aria-label="Home source filter"
-                className="scrollbar-none flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5"
+                className="scrollbar-none flex w-full max-w-full min-w-0 items-center gap-1.5 overflow-x-auto py-0.5 sm:w-auto sm:flex-1"
               >
                 {availableSources.map((src) => {
                   const active = effectiveSourceFilter === src.id;
@@ -1147,7 +1147,7 @@ export function BrowseView() {
               <div />
             )}
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               {allHomeSectionKeys.length > 0 && (
                 <button
                   type="button"
@@ -1391,7 +1391,7 @@ export function BrowseView() {
           </button>
         </div>
 
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
           {activeApiRail.items.map((item) => (
             <ProviderMediaCard
               key={`${activeApiRail.key}-grid-${item.id}`}
@@ -1477,7 +1477,7 @@ export function BrowseView() {
               {items.length}
             </span>
           </div>
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] sm:gap-4">
             {items.map((item) => (
               <ProviderMediaCard
                 key={`grp-${provider.id}-${item.id}`}

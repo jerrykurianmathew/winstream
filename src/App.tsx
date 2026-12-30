@@ -330,7 +330,7 @@ function AppShell() {
 
         <main
           ref={mainRef}
-          className={`flex-1 overflow-y-auto p-3 pb-20 sm:p-5 md:pb-6 lg:p-6 ${
+          className={`flex-1 overflow-x-hidden overflow-y-auto p-3 pb-20 sm:p-5 md:pb-6 lg:p-6 ${
             isTv ? "px-10 py-7" : ""
           }`}
         >
@@ -372,12 +372,12 @@ function AppShell() {
               </div>
             </div>
           )}
-          <div className={activeView === "browse" && !hasDetail ? "" : "hidden"}>
+          <div className={activeView === "browse" && !hasDetail ? "min-w-0 max-w-full" : "hidden"}>
             <ErrorBoundary label="Home" onReset={() => setActiveView("browse")}>
               <BrowseView />
             </ErrorBoundary>
           </div>
-          <div className={activeView !== "browse" && !hasDetail ? "" : "hidden"}>
+          <div className={activeView !== "browse" && !hasDetail ? "min-w-0 max-w-full" : "hidden"}>
             <ErrorBoundary label="View" onReset={() => setActiveView("browse")}>
               <Suspense fallback={<ViewFallback />}>
                 {activeView === "search" && <SearchView />}

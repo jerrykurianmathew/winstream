@@ -356,7 +356,7 @@ export function ExtensionDetailPanel({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 max-w-full space-y-5">
       <button
         type="button"
         onClick={onBack}
@@ -366,7 +366,7 @@ export function ExtensionDetailPanel({
         <span>{backLabel}</span>
       </button>
 
-      <div className="flex flex-col gap-5 rounded-2xl border border-[#27272a] bg-[#111114] p-5 sm:flex-row">
+      <div className="flex flex-col gap-5 overflow-hidden rounded-2xl border border-[#27272a] bg-[#111114] p-4 sm:flex-row sm:p-5">
         <div className="aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-[#18181b] sm:w-44">
           {displayPoster ? (
             <img
@@ -441,10 +441,10 @@ export function ExtensionDetailPanel({
                 <button
                   type="button"
                   onClick={() => void handlePlay(videos[0]!, false)}
-                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#6366f1] px-4 text-[13px] font-semibold text-white hover:bg-[#4f46e5]"
+                  className="inline-flex min-h-10 max-w-full items-center gap-2 rounded-lg bg-[#6366f1] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#4f46e5]"
                 >
-                  <Play className="h-4 w-4 fill-current" />
-                  <span>
+                  <Play className="h-4 w-4 shrink-0 fill-current" />
+                  <span className="truncate">
                     {resumeSecs ? `Resume (${formatSeconds(resumeSecs)})` : "Play"}
                   </span>
                 </button>
@@ -526,7 +526,7 @@ export function ExtensionDetailPanel({
                       );
                     }
                   }}
-                  className="h-10 rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+                  className="h-10 min-w-0 max-w-full rounded-lg border border-[#27272a] bg-[#18181b] px-3 text-[12px] font-medium text-[#fafafa] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
                 >
                   <option value="">Set Simkl Status...</option>
                   {SIMKL_STATUS_OPTIONS.map((st) => (
