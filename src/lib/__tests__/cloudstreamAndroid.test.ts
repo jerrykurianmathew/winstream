@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   PHISHER_CS3_REPO_URL,
+  cs3Invoke,
   cs3MatchesCategory,
   dedupeExtRepos,
   hasNativeCloudStreamHost,
@@ -96,5 +97,80 @@ describe("cloudstreamAndroid helpers", () => {
     expect(merged[0]?.name).toBe("Phisher Repo");
     expect(merged[0]?.extensionCount).toBe(105);
     expect(merged[1]?.name).toBe("Anime");
+  });
+
+  it("streams incremental progress payloads before resolving cs3Invoke", async () => {
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const timers = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    };
+    const mockWindow = {
+      ...timers,
+      __onCs3Progress: undefined as ((callId: string, payload: string) => void) | undefined,
+      __onCs3Result: undefined as
+        | ((callId: string, ok: boolean, payload: string) => void)
+        | undefined,
+      WinStreamCloudStream: {
+        isAvailable: () => true,
+        invoke: (callId: string) => {
+          mockWindow.__onCs3Progress?.(
+            callId,
+            JSON.stringify([{ url: "https://cdn.example/1.mp4", quality: "720p" }])
+          );
+          mockWindow.__onCs3Progress?.(callId, "not-valid-json");
+          mockWindow.__onCs3Result?.(
+            callId,
+            true,
+            JSON.stringify([
+              { url: "https://cdn.example/2.mp4", quality: "1080p" },
+              { url: "https://cdn.example/1.mp4", quality: "720p" },
+            ])
+          );
+        },
+      },
+    };
+    (globalThis as { window?: unknown }).window = mockWindow;
+    try {
+      const updates: Array<Array<{ url: string; quality: string }>> = [];
+      const result = await cs3Invoke<Array<{ url: string; quality: string }>>(
+        "getVideoList",
+        { extensionId: "cs3:MovieBoxProvider", episodeUrl: "/ep1" },
+        {
+          onProgress: (partial) => updates.push(partial),
+        }
+      );
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toEqual([{ url: "https://cdn.example/1.mp4", quality: "720p" }]);
+      expect(result).toHaveLength(2);
+      expect(result[0]?.quality).toBe("1080p");
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWin;
+    }
+  });
+
+  it("rejects cs3Invoke using custom timeoutMs", async () => {
+    vi.useFakeTimers();
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const mockWindow = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      WinStreamCloudStream: {
+        isAvailable: () => true,
+        invoke: () => {
+          // Intentionally never resolve
+        },
+      },
+    };
+    (globalThis as { window?: unknown }).window = mockWindow;
+    try {
+      const promise = cs3Invoke("getVideoList", { extensionId: "cs3:Slow" }, { timeoutMs: 250 });
+      const expectation = expect(promise).rejects.toThrow(/timed out calling getVideoList/i);
+      await vi.advanceTimersByTimeAsync(260);
+      await expectation;
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWin;
+      vi.useRealTimers();
+    }
   });
 });

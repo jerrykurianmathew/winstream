@@ -9,6 +9,7 @@
   useState,
   type ReactNode,
 } from "react";
+import { cs3SetDnsMode } from "../lib/cloudstreamAndroid";
 import {
   hasNativeAndroidPlayer,
   launchNativeAndroidPlayer,
@@ -424,6 +425,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         setHistory(state.history);
         setLibrary(state.library);
         setSettings(state.settings);
+        void cs3SetDnsMode(state.settings.dnsMode ?? "system");
         setMpvStatus(state.mpvStatus);
         setSimklStatus(state.simklStatus);
         setDiagnostics(state.diagnostics);
@@ -1766,6 +1768,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     async (patch: AppSettingsPatch) => {
       const updated = await updateSettings(patch);
       setSettings(updated);
+      if (patch.dnsMode !== undefined) {
+        void cs3SetDnsMode(updated.dnsMode ?? "system");
+      }
       const mpv = await checkMpvStatus(updated.customMpvPath || undefined);
       setMpvStatus(mpv);
       await refreshAll();

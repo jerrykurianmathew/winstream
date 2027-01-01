@@ -40,6 +40,7 @@ declare global {
   interface Window {
     WinStreamCloudStream?: WinStreamCloudStreamBridge;
     __onCs3Result?: (callId: string, ok: boolean, payload: string) => void;
+    __onCs3Progress?: (callId: string, payload: string) => void;
   }
 }
 
@@ -47,12 +48,14 @@ export const CLOUDSTREAM_ID_PREFIX = "cs3:";
 export const PHISHER_CS3_REPO_URL =
   "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json";
 
-const CS3_CALL_TIMEOUT_MS = 45_000;
+const CS3_CALL_TIMEOUT_MS = 28_000;
+const CS3_FALLBACK_PLUGIN_TIMEOUT_MS = 16_000;
 const MAX_CS3_FALLBACK_PLUGINS = 4;
 
 interface PendingCs3Call {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
+  onProgress?: (value: unknown) => void;
   timer: number;
 }
 
@@ -63,6 +66,15 @@ let handlerInstalled = false;
 function ensureCallbackInstalled(): void {
   if (handlerInstalled || typeof window === "undefined") return;
   handlerInstalled = true;
+  window.__onCs3Progress = (callId: string, payload: string) => {
+    const pending = pendingCalls.get(callId);
+    if (!pending?.onProgress) return;
+    try {
+      pending.onProgress(JSON.parse(payload));
+    } catch {
+      // Ignore malformed incremental payloads; final result will reconcile state
+    }
+  };
   window.__onCs3Result = (callId: string, ok: boolean, payload: string) => {
     const pending = pendingCalls.get(callId);
     if (!pending) return;
@@ -367,42 +379,55 @@ export async function resolveCs3StreamsForTitle(opts: {
 
   const settled = await Promise.allSettled(
     targets.map(async (ext): Promise<StreamSource[]> => {
-      const searchRes = await cs3Invoke<{ items: MinimalCs3SearchItem[] }>("search", {
-        extensionId: ext.id,
-        query: cleaned,
-        page: 1,
-      });
-      const match = pickBestCs3SearchMatch(searchRes.items ?? [], opts.title, opts.year);
-      if (!match) return [];
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      const work = async (): Promise<StreamSource[]> => {
+        const searchRes = await cs3Invoke<{ items: MinimalCs3SearchItem[] }>("search", {
+          extensionId: ext.id,
+          query: cleaned,
+          page: 1,
+        });
+        const match = pickBestCs3SearchMatch(searchRes.items ?? [], opts.title, opts.year);
+        if (!match) return [];
 
-      const detail = await cs3Invoke<MinimalCs3Detail>("getDetail", {
-        extensionId: ext.id,
-        url: match.url,
-      });
-      const ep = pickCs3EpisodeForTarget(
-        detail.episodes ?? [],
-        opts.category,
-        opts.season,
-        opts.episode
-      );
-      if (!ep) return [];
+        const detail = await cs3Invoke<MinimalCs3Detail>("getDetail", {
+          extensionId: ext.id,
+          url: match.url,
+        });
+        const ep = pickCs3EpisodeForTarget(
+          detail.episodes ?? [],
+          opts.category,
+          opts.season,
+          opts.episode
+        );
+        if (!ep) return [];
 
-      const videos = await cs3Invoke<MinimalCs3Video[]>("getVideoList", {
-        extensionId: ext.id,
-        episodeUrl: ep.url,
+        const videos = await cs3Invoke<MinimalCs3Video[]>("getVideoList", {
+          extensionId: ext.id,
+          episodeUrl: ep.url,
+          maxWaitMs: 11_000,
+          idleCutoffMs: 3_500,
+        });
+        return (videos ?? []).map((v) => ({
+          label: v.quality ? `${ext.name} · ${v.quality}` : ext.name,
+          url: v.url,
+          streamType: inferCs3StreamType(v.url, v.streamType),
+          quality: inferCs3QualityBadge(v.quality),
+          headers: Object.keys(v.headers ?? {}).length > 0 ? v.headers : undefined,
+          subtitles: (v.subtitles ?? []).map((s) => ({
+            label: s.label,
+            lang: s.lang || undefined,
+            url: s.url,
+          })),
+        }));
+      };
+      const timeoutPromise = new Promise<StreamSource[]>((resolve) => {
+        timerId = setTimeout(() => resolve([]), CS3_FALLBACK_PLUGIN_TIMEOUT_MS);
       });
-      return (videos ?? []).map((v) => ({
-        label: v.quality ? `${ext.name} · ${v.quality}` : ext.name,
-        url: v.url,
-        streamType: inferCs3StreamType(v.url, v.streamType),
-        quality: inferCs3QualityBadge(v.quality),
-        headers: Object.keys(v.headers ?? {}).length > 0 ? v.headers : undefined,
-        subtitles: (v.subtitles ?? []).map((s) => ({
-          label: s.label,
-          lang: s.lang || undefined,
-          url: s.url,
-        })),
-      }));
+      try {
+        return await Promise.race([work(), timeoutPromise]);
+      } finally {
+        if (timerId !== undefined) clearTimeout(timerId);
+      }
     })
   );
 
@@ -419,9 +444,22 @@ export async function resolveCs3StreamsForTitle(opts: {
   return out.sort((a, b) => cs3QualityRank(b.label) - cs3QualityRank(a.label));
 }
 
+export interface Cs3InvokeOptions<T> {
+  timeoutMs?: number;
+  onProgress?: (partial: T) => void;
+}
+
+export function cs3SetDnsMode(dnsMode: string): Promise<void> {
+  if (!hasNativeCloudStreamHost()) return Promise.resolve();
+  return cs3Invoke("setDnsMode", { dnsMode })
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
 export function cs3Invoke<T>(
   method: string,
-  args: Record<string, unknown> = {}
+  args: Record<string, unknown> = {},
+  opts?: Cs3InvokeOptions<T>
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     if (typeof window === "undefined" || !window.WinStreamCloudStream) {
@@ -430,15 +468,19 @@ export function cs3Invoke<T>(
     }
     ensureCallbackInstalled();
     const callId = `cs3_${nextCallSeq++}_${Date.now()}`;
+    const timeoutMs = opts?.timeoutMs ?? CS3_CALL_TIMEOUT_MS;
     const timer = window.setTimeout(() => {
       if (pendingCalls.delete(callId)) {
         reject(new Error(`CloudStream host timed out calling ${method}`));
       }
-    }, CS3_CALL_TIMEOUT_MS);
+    }, timeoutMs);
 
     pendingCalls.set(callId, {
       resolve: (value) => resolve(value as T),
       reject,
+      onProgress: opts?.onProgress
+        ? (partial) => opts.onProgress?.(partial as T)
+        : undefined,
       timer,
     });
 

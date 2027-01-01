@@ -149,9 +149,11 @@ export async function extImportCs3Backup(
   if (!hasNativeCloudStreamHost()) {
     return { reposRestored: 0, pluginsRestored: 0 };
   }
-  return cs3Invoke<{ reposRestored: number; pluginsRestored: number }>("importBackup", {
-    backupJson: JSON.stringify(payload),
-  }).catch(() => ({ reposRestored: 0, pluginsRestored: 0 }));
+  return cs3Invoke<{ reposRestored: number; pluginsRestored: number }>(
+    "importBackup",
+    { backupJson: JSON.stringify(payload) },
+    { timeoutMs: 45_000 }
+  ).catch(() => ({ reposRestored: 0, pluginsRestored: 0 }));
 }
 
 export interface NuvioPluginHealthEntry {
@@ -368,14 +370,16 @@ export async function extFetchCatalog(): Promise<ExtCatalogEntry[]> {
   await extListRepos().catch(() => [] as ExtRepo[]);
   const [rustCatalog, cs3Catalog] = await Promise.all([
     invoke<ExtCatalogEntry[]>("ext_fetch_catalog").catch(() => [] as ExtCatalogEntry[]),
-    cs3Invoke<ExtCatalogEntry[]>("fetchCatalog").catch(() => [] as ExtCatalogEntry[]),
+    cs3Invoke<ExtCatalogEntry[]>("fetchCatalog", {}, { timeoutMs: 45_000 }).catch(
+      () => [] as ExtCatalogEntry[]
+    ),
   ]);
   return [...rustCatalog, ...cs3Catalog];
 }
 
 export function extInstall(extensionId: string): Promise<ExtInstalledEntry> {
   if (isCloudStreamExtensionId(extensionId)) {
-    return cs3Invoke<ExtInstalledEntry>("install", { extensionId });
+    return cs3Invoke<ExtInstalledEntry>("install", { extensionId }, { timeoutMs: 45_000 });
   }
   return invoke<ExtInstalledEntry>("ext_install", { extensionId });
 }
@@ -441,10 +445,15 @@ export function extGetDetail(extensionId: string, url: string): Promise<ExtDetai
 
 export function extGetVideoList(
   extensionId: string,
-  episodeUrl: string
+  episodeUrl: string,
+  onProgress?: (videos: ExtVideoSource[]) => void
 ): Promise<ExtVideoSource[]> {
   if (isCloudStreamExtensionId(extensionId)) {
-    return cs3Invoke<ExtVideoSource[]>("getVideoList", { extensionId, episodeUrl });
+    return cs3Invoke<ExtVideoSource[]>(
+      "getVideoList",
+      { extensionId, episodeUrl },
+      { onProgress }
+    );
   }
   return invoke<ExtVideoSource[]>("ext_get_video_list", { extensionId, episodeUrl });
 }

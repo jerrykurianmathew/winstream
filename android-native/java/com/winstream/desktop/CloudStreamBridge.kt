@@ -59,9 +59,31 @@ class CloudStreamBridge(
                         args.optString("extensionId", ""),
                         args.optString("url", ""),
                     )
-                    "getVideoList" -> host.getVideoList(
-                        args.optString("extensionId", ""),
-                        args.optString("episodeUrl", ""),
+                    "getVideoList" -> {
+                        val reqMaxWait = args.optLong("maxWaitMs", 0L)
+                        val reqIdleCutoff = args.optLong("idleCutoffMs", 0L)
+                        if (reqMaxWait > 0L || reqIdleCutoff > 0L) {
+                            host.getVideoList(
+                                extensionId = args.optString("extensionId", ""),
+                                episodeUrl = args.optString("episodeUrl", ""),
+                                maxWaitMs = if (reqMaxWait > 0L) reqMaxWait else 18_000L,
+                                idleCutoffMs = if (reqIdleCutoff > 0L) reqIdleCutoff else 5_500L,
+                                onProgress = { partial ->
+                                    activity.dispatchCloudStreamProgress(callId, partial)
+                                },
+                            )
+                        } else {
+                            host.getVideoList(
+                                extensionId = args.optString("extensionId", ""),
+                                episodeUrl = args.optString("episodeUrl", ""),
+                                onProgress = { partial ->
+                                    activity.dispatchCloudStreamProgress(callId, partial)
+                                },
+                            )
+                        }
+                    }
+                    "setDnsMode" -> host.setDnsMode(
+                        args.optString("dnsMode", "system"),
                     )
                     "setDomainOverrides" -> host.setDomainOverrides(
                         args.optString("domainsJson", "{}"),

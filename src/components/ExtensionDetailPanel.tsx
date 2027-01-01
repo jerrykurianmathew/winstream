@@ -223,7 +223,15 @@ export function ExtensionDetailPanel({
     setVideoError(null);
     setVideos([]);
     setProbeMap({});
-    void extGetVideoList(extension.id, ep.url)
+    void extGetVideoList(extension.id, ep.url, (partial) => {
+      if (videoReqSeqRef.current !== seq || !Array.isArray(partial) || partial.length === 0) {
+        return;
+      }
+      const sortedPartial = [...partial].sort(
+        (a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality)
+      );
+      setVideos(sortedPartial);
+    })
       .then((list) => {
         if (videoReqSeqRef.current !== seq) return;
         const sorted = [...list].sort(
@@ -822,7 +830,14 @@ export function ExtensionDetailPanel({
             <h3 className="text-[13px] font-semibold text-[#fafafa]">
               Streams · {selectedEpisode.name}
             </h3>
-            {loadingVideos && <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />}
+            {loadingVideos && (
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-indigo-300">
+                <span>
+                  {videos.length > 0 ? "Finding more mirrors..." : "Loading streams..."}
+                </span>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+              </div>
+            )}
           </div>
 
           {videoError && (

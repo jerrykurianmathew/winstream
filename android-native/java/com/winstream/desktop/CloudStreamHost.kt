@@ -14,6 +14,8 @@ import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.insecureApp
 import com.lagradost.cloudstream3.plugins.BasePlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginManager
@@ -22,17 +24,30 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.extractorApis
 import dalvik.system.PathClassLoader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.InetAddress
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 
 class CloudStreamHost(private val appContext: Context) {
@@ -41,8 +56,96 @@ class CloudStreamHost(private val appContext: Context) {
         private const val TAG = "CloudStreamHost"
         const val ID_PREFIX = "cs3:"
         private const val MAX_MAIN_PAGES = 2
-        private const val MAIN_PAGE_TIMEOUT_MS = 20_000L
-        private const val LOAD_LINKS_TIMEOUT_MS = 30_000L
+        private const val MAIN_PAGE_TIMEOUT_MS = 14_000L
+        private const val DETAIL_TIMEOUT_MS = 15_000L
+        private const val LOAD_LINKS_TIMEOUT_MS = 18_000L
+        private const val LOAD_LINKS_IDLE_CUTOFF_MS = 5_500L
+        private const val REPO_FETCH_TIMEOUT_MS = 12_000L
+        private const val DETAIL_CACHE_TTL_MS = 300_000L
+        private const val VIDEO_CACHE_TTL_MS = 120_000L
+        private const val MAX_CACHE_ENTRIES = 128
+        private const val DNS_CACHE_TTL_MS = 300_000L
+        private const val MAX_DNS_CACHE_ENTRIES = 512
+    }
+
+    private class DohDns(private val mode: String) : Dns {
+        private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+        private val bootstrapClient = OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    return when (hostname.lowercase()) {
+                        "dns.google" -> listOf(
+                            InetAddress.getByName("8.8.8.8"),
+                            InetAddress.getByName("8.8.4.4"),
+                        )
+                        "cloudflare-dns.com", "1.1.1.1" -> listOf(
+                            InetAddress.getByName("1.1.1.1"),
+                            InetAddress.getByName("1.0.0.1"),
+                        )
+                        else -> Dns.SYSTEM.lookup(hostname)
+                    }
+                }
+            })
+            .build()
+
+        private fun isLiteralOrLocal(host: String): Boolean {
+            val lower = host.trim().lowercase()
+            if (lower.isEmpty() || lower == "localhost" || lower.endsWith(".local")) return true
+            if (lower.contains(":")) return true // IPv6 literal
+            return Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(lower)
+        }
+
+        override fun lookup(hostname: String): List<InetAddress> {
+            if (mode == "system" || isLiteralOrLocal(hostname)) {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+            val key = hostname.trim().lowercase()
+            val now = System.currentTimeMillis()
+            cache[key]?.let { (ts, addrs) ->
+                if ((now - ts) < DNS_CACHE_TTL_MS && addrs.isNotEmpty()) {
+                    return addrs
+                }
+            }
+            val resolved = runCatching { queryDoh(key) }.getOrNull()
+            if (!resolved.isNullOrEmpty()) {
+                if (cache.size >= MAX_DNS_CACHE_ENTRIES) cache.clear()
+                cache[key] = now to resolved
+                return resolved
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+
+        private fun queryDoh(hostname: String): List<InetAddress> {
+            val encoded = URLEncoder.encode(hostname, "UTF-8")
+            val url = if (mode == "cloudflare") {
+                "https://1.1.1.1/dns-query?name=$encoded&type=A"
+            } else {
+                "https://dns.google/resolve?name=$encoded&type=A"
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-json")
+                .build()
+            bootstrapClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val body = resp.body.string()
+                val json = JSONObject(body)
+                val answers = json.optJSONArray("Answer") ?: return emptyList()
+                val out = mutableListOf<InetAddress>()
+                for (i in 0 until answers.length()) {
+                    val ans = answers.optJSONObject(i) ?: continue
+                    val type = ans.optInt("type", 0)
+                    if (type != 1 && type != 28) continue
+                    val data = ans.optString("data", "").trim()
+                    if (data.isEmpty()) continue
+                    runCatching { InetAddress.getByName(data) }.getOrNull()?.let { out.add(it) }
+                }
+                return out
+            }
+        }
     }
 
     private val rootDir = File(appContext.filesDir, "cs3").apply { mkdirs() }
@@ -51,10 +154,21 @@ class CloudStreamHost(private val appContext: Context) {
     private val installedFile = File(rootDir, "installed.json")
     private val catalogCacheFile = File(rootDir, "catalog_cache.json")
     private val domainOverridesFile = File(rootDir, "domain_overrides.json")
+    private val dnsModeFile = File(rootDir, "dns_mode.txt")
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val detailCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val videoCache = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    @Volatile
+    private var dnsMode: String = "system"
+
+    @Volatile
+    private var http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -70,6 +184,8 @@ class CloudStreamHost(private val appContext: Context) {
     init {
         CloudStreamApp.initContext(appContext)
         domainOverrides = loadPersistedDomainOverrides()
+        dnsMode = loadPersistedDnsMode()
+        configureHttpClients(dnsMode)
         Thread {
             preloadExtractorOnlyPlugins()
         }.apply {
@@ -79,7 +195,72 @@ class CloudStreamHost(private val appContext: Context) {
         }
     }
 
+    private fun normalizeDnsMode(raw: String?): String {
+        return when (raw?.trim()?.lowercase()) {
+            "cloudflare" -> "cloudflare"
+            "google" -> "google"
+            else -> "system"
+        }
+    }
+
+    private fun loadPersistedDnsMode(): String {
+        if (!dnsModeFile.exists()) return "system"
+        return normalizeDnsMode(runCatching { dnsModeFile.readText() }.getOrNull())
+    }
+
+    private fun configureHttpClients(mode: String) {
+        val dnsResolver = DohDns(mode)
+        http = OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .dns(dnsResolver)
+            .build()
+        runCatching {
+            app.baseClient = app.baseClient.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .callTimeout(15, TimeUnit.SECONDS)
+                .dns(dnsResolver)
+                .build()
+            app.defaultTimeOut = 10L
+        }
+        runCatching {
+            insecureApp.baseClient = insecureApp.baseClient.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .callTimeout(15, TimeUnit.SECONDS)
+                .dns(dnsResolver)
+                .build()
+            insecureApp.defaultTimeOut = 10L
+        }
+    }
+
+    private fun clearCaches() {
+        detailCache.clear()
+        videoCache.clear()
+    }
+
+    fun setDnsMode(mode: String): String {
+        val norm = normalizeDnsMode(mode)
+        dnsMode = norm
+        runCatching {
+            dnsModeFile.parentFile?.mkdirs()
+            dnsModeFile.writeText(norm)
+        }
+        configureHttpClients(norm)
+        clearCaches()
+        return JSONObject().put("dnsMode", norm).toString()
+    }
+
     fun close() {
+        clearCaches()
+        bgScope.cancel()
         val names = synchronized(lock) { loadedPlugins.keys.toList() }
         names.forEach { runCatching { unloadPlugin(it) } }
         runCatching { http.dispatcher.executorService.shutdown() }
@@ -301,78 +482,119 @@ class CloudStreamHost(private val appContext: Context) {
         return map
     }
 
-    fun fetchCatalog(): String {
+    private data class FetchedRepoCatalog(
+        val repoUrl: String,
+        val repoName: String,
+        val pluginCount: Int,
+        val entries: List<JSONObject>,
+    )
+
+    suspend fun fetchCatalog(): String {
         val repos = synchronized(lock) { readJsonArray(reposFile) }
         val installed = synchronized(lock) { installedMap() }
-        val catalog = JSONArray()
-        val seenIds = mutableSetOf<String>()
-        val repoStats = mutableMapOf<String, Pair<Int, String>>()
         val nowMs = System.currentTimeMillis()
-        var enabledRepoCount = 0
-
+        val enabledRepoUrls = mutableListOf<String>()
         for (r in 0 until repos.length()) {
             val repoObj = repos.optJSONObject(r) ?: continue
             if (!repoObj.optBoolean("enabled", true)) continue
             val repoUrl = repoObj.optString("url", "").trim()
-            if (repoUrl.isEmpty()) continue
-            enabledRepoCount += 1
-            val repoManifest = runCatching { parseRepoObject(fetchString(repoUrl)) }.getOrNull() ?: continue
-            val lists = repoManifest.optJSONArray("pluginLists") ?: continue
-            var repoCount = 0
-            var anyListOk = false
-            for (l in 0 until lists.length()) {
-                val listUrl = lists.optString(l, "").trim()
-                if (listUrl.isEmpty()) continue
-                val pluginsArr = runCatching { JSONArray(fetchString(listUrl)) }.getOrNull() ?: continue
-                anyListOk = true
-                for (p in 0 until pluginsArr.length()) {
-                    val item = pluginsArr.optJSONObject(p) ?: continue
-                    val internalName = item.optString("internalName", "").trim()
-                        .ifBlank { item.optString("name", "").trim() }
-                    val dlUrl = item.optString("url", "").trim()
-                    if (internalName.isEmpty() || dlUrl.isEmpty()) continue
-                    repoCount += 1
-                    val id = "$ID_PREFIX$internalName"
-                    if (!seenIds.add(id)) continue
+            if (repoUrl.isNotEmpty()) enabledRepoUrls.add(repoUrl)
+        }
 
-                    val versionStr = item.opt("version")?.toString()?.trim().orEmpty().ifBlank { "1" }
-                    val lang = item.optString("language", "en").trim().ifBlank { "en" }
-                    val tvTypesArr = item.optJSONArray("tvTypes") ?: JSONArray()
-                    var isNsfw = false
-                    for (t in 0 until tvTypesArr.length()) {
-                        if (tvTypesArr.optString(t, "").equals("NSFW", ignoreCase = true)) {
-                            isNsfw = true
+        if (enabledRepoUrls.isEmpty()) {
+            synchronized(lock) { writeJsonArray(catalogCacheFile, JSONArray()) }
+            return "[]"
+        }
+
+        val fetchedByRepo: List<FetchedRepoCatalog?> = coroutineScope {
+            enabledRepoUrls.map { repoUrl ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(REPO_FETCH_TIMEOUT_MS) {
+                        val repoManifest = runCatching { parseRepoObject(fetchString(repoUrl)) }.getOrNull()
+                            ?: return@withTimeoutOrNull null
+                        val lists = repoManifest.optJSONArray("pluginLists") ?: return@withTimeoutOrNull null
+                        val listUrls = (0 until lists.length())
+                            .map { lists.optString(it, "").trim() }
+                            .filter { it.isNotEmpty() }
+                        val listResults = coroutineScope {
+                            listUrls.map { listUrl ->
+                                async(Dispatchers.IO) {
+                                    runCatching { JSONArray(fetchString(listUrl)) }.getOrNull()
+                                }
+                            }.awaitAll()
                         }
+                        val entries = mutableListOf<JSONObject>()
+                        var repoCount = 0
+                        var anyListOk = false
+                        for (pluginsArr in listResults) {
+                            if (pluginsArr == null) continue
+                            anyListOk = true
+                            for (p in 0 until pluginsArr.length()) {
+                                val item = pluginsArr.optJSONObject(p) ?: continue
+                                val internalName = item.optString("internalName", "").trim()
+                                    .ifBlank { item.optString("name", "").trim() }
+                                val dlUrl = item.optString("url", "").trim()
+                                if (internalName.isEmpty() || dlUrl.isEmpty()) continue
+                                repoCount += 1
+                                val id = "$ID_PREFIX$internalName"
+                                val versionStr = item.opt("version")?.toString()?.trim().orEmpty().ifBlank { "1" }
+                                val lang = item.optString("language", "en").trim().ifBlank { "en" }
+                                val tvTypesArr = item.optJSONArray("tvTypes") ?: JSONArray()
+                                var isNsfw = false
+                                for (t in 0 until tvTypesArr.length()) {
+                                    if (tvTypesArr.optString(t, "").equals("NSFW", ignoreCase = true)) {
+                                        isNsfw = true
+                                    }
+                                }
+                                val inst = installed[id]
+                                val instVer = inst?.optString("version", "")?.takeIf { it.isNotBlank() }
+                                val updateAvail = inst != null &&
+                                    parseVersionInt(versionStr) > parseVersionInt(instVer)
+                                entries.add(
+                                    JSONObject().apply {
+                                        put("id", id)
+                                        put("name", item.optString("name", internalName).ifBlank { internalName })
+                                        put("version", versionStr)
+                                        put("lang", lang)
+                                        put("iconUrl", item.optString("iconUrl", ""))
+                                        put("sourceCodeUrl", dlUrl)
+                                        put("baseUrl", item.optString("repositoryUrl", ""))
+                                        put("isNsfw", isNsfw)
+                                        put("hasCloudflare", false)
+                                        put("repoUrl", repoUrl)
+                                        put("installed", inst != null)
+                                        put("installedVersion", instVer ?: JSONObject.NULL)
+                                        put("updateAvailable", updateAvail)
+                                        put("kind", "cloudstream")
+                                        put("description", item.optString("description", ""))
+                                        put("supportedTypes", tvTypesArr)
+                                    }
+                                )
+                            }
+                        }
+                        if (!anyListOk) return@withTimeoutOrNull null
+                        FetchedRepoCatalog(
+                            repoUrl = repoUrl,
+                            repoName = repoManifest.optString("name", "").trim(),
+                            pluginCount = repoCount,
+                            entries = entries,
+                        )
                     }
+                }
+            }.awaitAll()
+        }
 
-                    val inst = installed[id]
-                    val instVer = inst?.optString("version", "")?.takeIf { it.isNotBlank() }
-                    val updateAvail = inst != null &&
-                        parseVersionInt(versionStr) > parseVersionInt(instVer)
-
-                    val entry = JSONObject().apply {
-                        put("id", id)
-                        put("name", item.optString("name", internalName).ifBlank { internalName })
-                        put("version", versionStr)
-                        put("lang", lang)
-                        put("iconUrl", item.optString("iconUrl", ""))
-                        put("sourceCodeUrl", dlUrl)
-                        put("baseUrl", item.optString("repositoryUrl", ""))
-                        put("isNsfw", isNsfw)
-                        put("hasCloudflare", false)
-                        put("repoUrl", repoUrl)
-                        put("installed", inst != null)
-                        put("installedVersion", instVer ?: JSONObject.NULL)
-                        put("updateAvailable", updateAvail)
-                        put("kind", "cloudstream")
-                        put("description", item.optString("description", ""))
-                        put("supportedTypes", tvTypesArr)
-                    }
+        val catalog = JSONArray()
+        val seenIds = mutableSetOf<String>()
+        val repoStats = mutableMapOf<String, Pair<Int, String>>()
+        for (fetched in fetchedByRepo) {
+            if (fetched == null) continue
+            repoStats[fetched.repoUrl.lowercase()] = fetched.pluginCount to fetched.repoName
+            for (entry in fetched.entries) {
+                val id = entry.optString("id", "")
+                if (id.isNotEmpty() && seenIds.add(id)) {
                     catalog.put(entry)
                 }
-            }
-            if (anyListOk) {
-                repoStats[repoUrl.lowercase()] = repoCount to repoManifest.optString("name", "").trim()
             }
         }
 
@@ -395,18 +617,11 @@ class CloudStreamHost(private val appContext: Context) {
             }
         }
 
-        if (enabledRepoCount == 0) {
-            synchronized(lock) { writeJsonArray(catalogCacheFile, JSONArray()) }
-            return "[]"
-        }
         if (catalog.length() > 0) {
             synchronized(lock) { writeJsonArray(catalogCacheFile, catalog) }
             return catalog.toString()
         }
-        if (enabledRepoCount > 0) {
-            return synchronized(lock) { readJsonArray(catalogCacheFile).toString() }
-        }
-        return catalog.toString()
+        return synchronized(lock) { readJsonArray(catalogCacheFile).toString() }
     }
 
     fun listInstalled(): String {
@@ -580,6 +795,7 @@ class CloudStreamHost(private val appContext: Context) {
                 applyDomainOverrideToApi(internalName, api)
             }
         }
+        clearCaches()
         return JSONObject().put("applied", parsed.size).toString()
     }
 
@@ -611,7 +827,7 @@ class CloudStreamHost(private val appContext: Context) {
         }
     }
 
-    fun importBackup(backupJson: String): String {
+    suspend fun importBackup(backupJson: String): String {
         val root = runCatching { JSONObject(backupJson) }.getOrNull()
             ?: return JSONObject().put("reposRestored", 0).put("pluginsRestored", 0).toString()
         var reposRestored = 0
@@ -646,6 +862,9 @@ class CloudStreamHost(private val appContext: Context) {
                     runCatching { toggleEnabled(id, false) }
                 }
             }
+        }
+        if (reposRestored > 0 || pluginsRestored > 0) {
+            clearCaches()
         }
         return JSONObject()
             .put("reposRestored", reposRestored)
@@ -756,6 +975,7 @@ class CloudStreamHost(private val appContext: Context) {
             }
             writeJsonArray(installedFile, updated)
         }
+        clearCaches()
         return JSONObject().put("ok", true).toString()
     }
 
@@ -780,6 +1000,7 @@ class CloudStreamHost(private val appContext: Context) {
         } else {
             unloadPlugin(internalName)
         }
+        clearCaches()
         return entry.toString()
     }
 
@@ -967,7 +1188,12 @@ class CloudStreamHost(private val appContext: Context) {
         val internalName = stripPrefix(extensionId)
         val api = ensureApi(extensionId)
         val targetUrl = rewriteItemUrlForApi(internalName, api, url)
-        val resp = withTimeout(MAIN_PAGE_TIMEOUT_MS) { api.load(targetUrl) }
+        val cacheKey = "$internalName|$targetUrl"
+        val now = System.currentTimeMillis()
+        detailCache[cacheKey]?.let { (ts, cachedJson) ->
+            if ((now - ts) < DETAIL_CACHE_TTL_MS) return cachedJson
+        }
+        val resp = withTimeout(DETAIL_TIMEOUT_MS) { api.load(targetUrl) }
             ?: throw IllegalStateException("No details returned by ${api.name}")
 
         val genres = JSONArray()
@@ -1077,7 +1303,7 @@ class CloudStreamHost(private val appContext: Context) {
             }
         }
 
-        return JSONObject().apply {
+        val json = JSONObject().apply {
             put("name", resp.name)
             put("posterUrl", resp.posterUrl.orEmpty())
             put("description", resp.plot.orEmpty())
@@ -1087,6 +1313,9 @@ class CloudStreamHost(private val appContext: Context) {
             put("mediaType", detailMediaType)
             put("episodes", episodes)
         }.toString()
+        if (detailCache.size >= MAX_CACHE_ENTRIES) detailCache.clear()
+        detailCache[cacheKey] = System.currentTimeMillis() to json
+        return json
     }
 
     private fun parseQualityFromLabel(label: String): Int {
@@ -1127,34 +1356,11 @@ class CloudStreamHost(private val appContext: Context) {
         }
     }
 
-    suspend fun getVideoList(extensionId: String, episodeUrl: String): String {
-        val internalName = stripPrefix(extensionId)
-        val api = ensureApi(extensionId)
-        val targetEpisodeUrl = rewriteItemUrlForApi(internalName, api, episodeUrl)
-        val links = CopyOnWriteArrayList<ExtractorLink>()
-        val subs = CopyOnWriteArrayList<SubtitleFile>()
-
-        runCatching {
-            withTimeout(LOAD_LINKS_TIMEOUT_MS) {
-                api.loadLinks(
-                    data = targetEpisodeUrl,
-                    isCasting = false,
-                    subtitleCallback = { sub ->
-                        if (sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true)) {
-                            subs.add(sub)
-                        }
-                    },
-                    callback = { link ->
-                        if (link.url.startsWith("http://", true) || link.url.startsWith("https://", true)) {
-                            links.add(link)
-                        }
-                    }
-                )
-            }
-        }.onFailure { err ->
-            Log.w(TAG, "loadLinks partial/error for ${api.name}: ${err.message}")
-        }
-
+    private fun serializeLinksJson(
+        api: MainAPI,
+        links: List<ExtractorLink>,
+        subs: List<SubtitleFile>,
+    ): String {
         val subsJson = JSONArray()
         val seenSubUrls = mutableSetOf<String>()
         for (s in subs) {
@@ -1220,5 +1426,111 @@ class CloudStreamHost(private val appContext: Context) {
             )
         }
         return result.toString()
+    }
+
+    suspend fun getVideoList(
+        extensionId: String,
+        episodeUrl: String,
+        maxWaitMs: Long = LOAD_LINKS_TIMEOUT_MS,
+        idleCutoffMs: Long = LOAD_LINKS_IDLE_CUTOFF_MS,
+        onProgress: ((String) -> Unit)? = null,
+    ): String {
+        val internalName = stripPrefix(extensionId)
+        val api = ensureApi(extensionId)
+        val targetEpisodeUrl = rewriteItemUrlForApi(internalName, api, episodeUrl)
+        val cacheKey = "$internalName|$targetEpisodeUrl"
+        val nowStart = System.currentTimeMillis()
+        videoCache[cacheKey]?.let { (ts, cachedJson) ->
+            if ((nowStart - ts) < VIDEO_CACHE_TTL_MS) return cachedJson
+        }
+
+        val effectiveMaxWait = maxWaitMs.coerceIn(4_000L, 30_000L)
+        val effectiveIdleCutoff = idleCutoffMs.coerceIn(2_000L, 12_000L)
+        val links = CopyOnWriteArrayList<ExtractorLink>()
+        val subs = CopyOnWriteArrayList<SubtitleFile>()
+        val updates = Channel<Unit>(Channel.CONFLATED)
+        val emitLock = Any()
+        val lastLinkAt = AtomicLong(0L)
+        var lastEmitAt = 0L
+        val done = AtomicBoolean(false)
+
+        val loaderJob = bgScope.launch {
+            runCatching {
+                api.loadLinks(
+                    data = targetEpisodeUrl,
+                    isCasting = false,
+                    subtitleCallback = { sub ->
+                        if (sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true)) {
+                            subs.add(sub)
+                            if (links.isNotEmpty() && onProgress != null) {
+                                val ts = System.currentTimeMillis()
+                                val snapshot = synchronized(emitLock) {
+                                    if (ts - lastEmitAt >= 400L) {
+                                        lastEmitAt = ts
+                                        serializeLinksJson(api, links.toList(), subs.toList())
+                                    } else {
+                                        null
+                                    }
+                                }
+                                if (snapshot != null) runCatching { onProgress(snapshot) }
+                            }
+                        }
+                    },
+                    callback = { link ->
+                        if (link.url.startsWith("http://", true) || link.url.startsWith("https://", true)) {
+                            links.add(link)
+                            val ts = System.currentTimeMillis()
+                            lastLinkAt.set(ts)
+                            updates.trySend(Unit)
+                            if (onProgress != null) {
+                                val snapshot = synchronized(emitLock) {
+                                    if (links.size == 1 || (ts - lastEmitAt >= 250L)) {
+                                        lastEmitAt = ts
+                                        serializeLinksJson(api, links.toList(), subs.toList())
+                                    } else {
+                                        null
+                                    }
+                                }
+                                if (snapshot != null) runCatching { onProgress(snapshot) }
+                            }
+                        }
+                    }
+                )
+            }.onFailure { err ->
+                Log.w(TAG, "loadLinks partial/error for ${api.name}: ${err.message}")
+            }
+        }
+        loaderJob.invokeOnCompletion {
+            done.set(true)
+            updates.trySend(Unit)
+        }
+
+        val startedAt = System.currentTimeMillis()
+        while (!done.get()) {
+            val now = System.currentTimeMillis()
+            val hardRem = (startedAt + effectiveMaxWait) - now
+            if (hardRem <= 0L) break
+            val lastTs = lastLinkAt.get()
+            val waitMs = if (links.isNotEmpty() && lastTs > 0L) {
+                val idleRem = (lastTs + effectiveIdleCutoff) - now
+                if (idleRem <= 0L) break
+                minOf(hardRem, idleRem)
+            } else {
+                hardRem
+            }
+            val gotUpdate = withTimeoutOrNull(waitMs) { updates.receive() }
+            if (gotUpdate == null) break
+        }
+        if (!done.get()) {
+            Log.d(TAG, "loadLinks cutoff reached for ${api.name} with ${links.size} link(s)")
+            loaderJob.cancel()
+        }
+
+        val finalJson = serializeLinksJson(api, links.toList(), subs.toList())
+        if (links.isNotEmpty()) {
+            if (videoCache.size >= MAX_CACHE_ENTRIES) videoCache.clear()
+            videoCache[cacheKey] = System.currentTimeMillis() to finalJson
+        }
+        return finalJson
     }
 }

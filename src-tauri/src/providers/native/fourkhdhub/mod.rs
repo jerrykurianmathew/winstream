@@ -403,10 +403,32 @@ impl MediaProvider for FourKHdHubProvider {
             }
         }
 
+        const FOURK_TAIL_GRACE_MS: u64 = 3_500;
         let mut raw_candidates: Vec<(u8, u32, u64, String, String, String)> = Vec::new();
         let mut seen = HashSet::new();
-        while let Some(res) = tasks.join_next().await {
-            if let Ok((rel, list)) = res {
+        let mut tail_deadline: Option<tokio::time::Instant> = None;
+        while !tasks.is_empty() {
+            let next_res = if let Some(deadline) = tail_deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    tasks.abort_all();
+                    break;
+                }
+                match tokio::time::timeout(remaining, tasks.join_next()).await {
+                    Ok(Some(res)) => res,
+                    Ok(None) => break,
+                    Err(_) => {
+                        tasks.abort_all();
+                        break;
+                    }
+                }
+            } else {
+                match tasks.join_next().await {
+                    Some(res) => res,
+                    None => break,
+                }
+            };
+            if let Ok((rel, list)) = next_res {
                 for (url, label) in list {
                     if seen.insert(url.clone()) {
                         let s = hubcloud::score_mirror(&url, &label);
@@ -419,6 +441,10 @@ impl MediaProvider for FourKHdHubProvider {
                             label,
                         ));
                     }
+                }
+                if tail_deadline.is_none() && raw_candidates.len() >= 4 {
+                    tail_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(FOURK_TAIL_GRACE_MS));
                 }
             }
         }

@@ -1345,9 +1345,41 @@ pub async fn resolve_stremio_streams_and_subs_with_timeout(
         }
     }
 
+    const STREMIO_TAIL_GRACE_MS: u64 = 3_500;
     let mut raw_stream_responses: Vec<(String, Value)> = Vec::new();
-    while let Some(res) = stream_join.join_next().await {
-        if let Ok(Some(entry)) = res {
+    let mut tail_deadline: Option<tokio::time::Instant> = None;
+    while !stream_join.is_empty() {
+        let next_res = if let Some(deadline) = tail_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                stream_join.abort_all();
+                break;
+            }
+            match tokio::time::timeout(remaining, stream_join.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    stream_join.abort_all();
+                    break;
+                }
+            }
+        } else {
+            match stream_join.join_next().await {
+                Some(res) => res,
+                None => break,
+            }
+        };
+        if let Ok(Some(entry)) = next_res {
+            if tail_deadline.is_none()
+                && entry
+                    .1
+                    .get("streams")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+            {
+                tail_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(STREMIO_TAIL_GRACE_MS));
+            }
             raw_stream_responses.push(entry);
         }
     }

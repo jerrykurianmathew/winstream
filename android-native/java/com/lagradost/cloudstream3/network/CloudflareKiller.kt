@@ -11,6 +11,7 @@ import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 
 @AnyThread
 class CloudflareKiller : Interceptor {
@@ -22,6 +23,7 @@ class CloudflareKiller : Interceptor {
         const val TAG = "CloudflareKiller"
         private val ERROR_CODES = listOf(403, 503)
         private val CLOUDFLARE_SERVERS = listOf("cloudflare-nginx", "cloudflare")
+        private const val FAILED_HOST_COOLDOWN_MS = 180_000L
 
         fun parseCookieMap(cookie: String): Map<String, String> {
             return cookie.split(";")
@@ -37,7 +39,8 @@ class CloudflareKiller : Interceptor {
         }
     }
 
-    val savedCookies: MutableMap<String, Map<String, String>> = mutableMapOf()
+    val savedCookies: MutableMap<String, Map<String, String>> = ConcurrentHashMap()
+    private val failedHosts: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
 
     fun getCookieHeaders(url: String): Headers {
         val host = safe { URI(url).host }
@@ -82,7 +85,7 @@ class CloudflareKiller : Interceptor {
             interceptUrl = Regex("^$"),
             userAgent = WebViewResolver.webViewUserAgent,
             useOkhttp = false,
-            timeout = 18_000L,
+            timeout = 10_000L,
         )
         try {
             resolver.resolveUsingWebView(
@@ -100,15 +103,18 @@ class CloudflareKiller : Interceptor {
         val resolvedCookie = getWebViewCookie(url)?.let { parseCookieMap(it) }.orEmpty()
         if (resolvedCookie.containsKey("cf_clearance")) {
             savedCookies[host] = resolvedCookie
+            failedHosts.remove(host)
             Log.d(TAG, "Captured Cloudflare cookie for $host")
             return proceedWithCookies(chain, request, resolvedCookie)
         }
+        failedHosts[host] = System.currentTimeMillis()
         return null
     }
 
     override fun intercept(chain: Interceptor.Chain): Response = runBlocking {
         val request = chain.request()
-        val cached = savedCookies[request.url.host]
+        val host = request.url.host
+        val cached = savedCookies[host]
         if (cached != null) {
             return@runBlocking proceedWithCookies(chain, request, cached)
         }
@@ -120,10 +126,16 @@ class CloudflareKiller : Interceptor {
             return@runBlocking response
         }
 
+        val failedAt = failedHosts[host]
+        if (failedAt != null && (System.currentTimeMillis() - failedAt) < FAILED_HOST_COOLDOWN_MS) {
+            return@runBlocking response
+        }
+
         response.close()
         val retried = try {
             bypassCloudflare(chain, request)
         } catch (_: Throwable) {
+            failedHosts[host] = System.currentTimeMillis()
             null
         }
         if (retried != null) {

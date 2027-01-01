@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 const MAX_SCRIPT_BYTES: usize = 5 * 1024 * 1024;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
 const DETAIL_CACHE_TTL: Duration = Duration::from_secs(300);
+const VIDEO_CACHE_TTL: Duration = Duration::from_secs(120);
 const NUVIO_STREAM_CACHE_TTL: Duration = Duration::from_secs(120);
 const DEAD_STREAM_HOST_TTL: Duration = Duration::from_secs(300);
 const MAX_DEAD_HOST_ENTRIES: usize = 256;
@@ -309,6 +310,7 @@ pub struct ExtensionManager {
     catalog_cache: Mutex<Vec<ExtCatalogEntry>>,
     search_cache: Mutex<HashMap<String, (Instant, ExtSearchPage)>>,
     detail_cache: Mutex<HashMap<String, (Instant, ExtDetail)>>,
+    video_cache: Mutex<HashMap<String, (Instant, Vec<ExtVideoSource>)>>,
     nuvio_stream_cache: Mutex<HashMap<String, (Instant, Vec<ExtVideoSource>)>>,
     nuvio_health: Mutex<HashMap<String, NuvioPluginHealth>>,
     dead_stream_hosts: Mutex<HashMap<String, Instant>>,
@@ -330,8 +332,8 @@ impl ExtensionManager {
             .map_err(|e| format!("Failed creating extensions/cookies dir: {e}"))?;
 
         let http = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(7))
             .redirect(crate::providers::native::public_redirect_policy(5))
             .dns_resolver(crate::providers::native::SsrfSafeDnsResolver::public_only())
             .user_agent("WinStream/0.3")
@@ -374,6 +376,7 @@ impl ExtensionManager {
             catalog_cache: Mutex::new(disk_cache),
             search_cache: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
+            video_cache: Mutex::new(HashMap::new()),
             nuvio_stream_cache: Mutex::new(HashMap::new()),
             nuvio_health: Mutex::new(HashMap::new()),
             dead_stream_hosts: Mutex::new(HashMap::new()),
@@ -422,6 +425,9 @@ impl ExtensionManager {
         if let Ok(mut dc) = self.detail_cache.lock() {
             dc.retain(|k, _| !k.starts_with(&prefix));
         }
+        if let Ok(mut vc) = self.video_cache.lock() {
+            vc.retain(|k, _| !k.starts_with(&prefix));
+        }
         if let Ok(mut nc) = self.nuvio_stream_cache.lock() {
             nc.retain(|k, _| !k.starts_with(&prefix));
         }
@@ -439,6 +445,9 @@ impl ExtensionManager {
         }
         if let Ok(mut dc) = self.detail_cache.lock() {
             dc.clear();
+        }
+        if let Ok(mut vc) = self.video_cache.lock() {
+            vc.clear();
         }
         if let Ok(mut nc) = self.nuvio_stream_cache.lock() {
             nc.clear();
@@ -1175,6 +1184,9 @@ impl ExtensionManager {
         if let Ok(mut dc) = self.detail_cache.lock() {
             dc.clear();
         }
+        if let Ok(mut vc) = self.video_cache.lock() {
+            vc.clear();
+        }
         self.reset_all_nuvio_health();
         Ok(next)
     }
@@ -1503,6 +1515,14 @@ impl ExtensionManager {
             ));
         }
         let client = self.get_or_create_client(&entry.id)?;
+        let cache_key = format!("{}:video:{episode_url}", entry.id);
+        if let Ok(guard) = self.video_cache.lock() {
+            if let Some((at, cached)) = guard.get(&cache_key) {
+                if at.elapsed() < VIDEO_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let url_json =
             serde_json::to_string(&episode_url).unwrap_or_else(|_| "\"\"".to_string());
         let raw = run_extension_call(
@@ -1514,7 +1534,16 @@ impl ExtensionManager {
             self.domain_overrides_arc(),
         )
         .await?;
-        Ok(normalize_video_list(&raw))
+        let normalized = normalize_video_list(&raw);
+        if !normalized.is_empty() {
+            if let Ok(mut guard) = self.video_cache.lock() {
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(cache_key, (Instant::now(), normalized.clone()));
+            }
+        }
+        Ok(normalized)
     }
 
     pub async fn get_nuvio_streams_detailed(
@@ -1905,6 +1934,41 @@ mod tests {
 
         let reenabled = mgr.toggle_repo(repo_url, true).expect("re-enable repo");
         assert!(reenabled.enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_cache_invalidates_per_extension_and_globally() {
+        let dir = std::env::temp_dir().join(format!("ws_ext_vcache_{}", uuid::Uuid::new_v4()));
+        let mgr = ExtensionManager::new(&dir).expect("init manager");
+        let sample_video = ExtVideoSource {
+            url: "https://cdn.example/video.m3u8".to_string(),
+            quality: "1080p".to_string(),
+            headers: HashMap::new(),
+            subtitles: Vec::new(),
+        };
+
+        if let Ok(mut vc) = mgr.video_cache.lock() {
+            vc.insert(
+                "ext-a:video:/ep1".to_string(),
+                (Instant::now(), vec![sample_video.clone()]),
+            );
+            vc.insert(
+                "ext-b:video:/ep1".to_string(),
+                (Instant::now(), vec![sample_video]),
+            );
+        }
+
+        mgr.invalidate_runtime_caches("ext-a");
+        {
+            let vc = mgr.video_cache.lock().expect("video cache lock");
+            assert!(!vc.contains_key("ext-a:video:/ep1"));
+            assert!(vc.contains_key("ext-b:video:/ep1"));
+        }
+
+        mgr.clear_all_runtime_caches();
+        assert!(mgr.video_cache.lock().expect("video cache lock").is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

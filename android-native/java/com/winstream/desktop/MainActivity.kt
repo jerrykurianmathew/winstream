@@ -230,6 +230,18 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  fun dispatchCloudStreamProgress(callId: String, payload: String) {
+    val wv = webViewRef ?: return
+    val idEsc = JSONObject.quote(callId)
+    val payloadEsc = JSONObject.quote(payload)
+    wv.post {
+      wv.evaluateJavascript(
+        "window.__onCs3Progress && window.__onCs3Progress($idEsc, $payloadEsc);",
+        null
+      )
+    }
+  }
+
   fun launchNativePlayer(payloadJson: String) {
     clearPrewarmedPayloads()
     runOnUiThread {
