@@ -255,6 +255,8 @@ class CloudStreamHost(private val appContext: Context) {
         val installed = synchronized(lock) { installedMap() }
         val catalog = JSONArray()
         val seenIds = mutableSetOf<String>()
+        val repoStats = mutableMapOf<String, Pair<Int, String>>()
+        val nowMs = System.currentTimeMillis()
 
         for (r in 0 until repos.length()) {
             val repoObj = repos.optJSONObject(r) ?: continue
@@ -262,16 +264,20 @@ class CloudStreamHost(private val appContext: Context) {
             if (repoUrl.isEmpty()) continue
             val repoManifest = runCatching { parseRepoObject(fetchString(repoUrl)) }.getOrNull() ?: continue
             val lists = repoManifest.optJSONArray("pluginLists") ?: continue
+            var repoCount = 0
+            var anyListOk = false
             for (l in 0 until lists.length()) {
                 val listUrl = lists.optString(l, "").trim()
                 if (listUrl.isEmpty()) continue
                 val pluginsArr = runCatching { JSONArray(fetchString(listUrl)) }.getOrNull() ?: continue
+                anyListOk = true
                 for (p in 0 until pluginsArr.length()) {
                     val item = pluginsArr.optJSONObject(p) ?: continue
                     val internalName = item.optString("internalName", "").trim()
                         .ifBlank { item.optString("name", "").trim() }
                     val dlUrl = item.optString("url", "").trim()
                     if (internalName.isEmpty() || dlUrl.isEmpty()) continue
+                    repoCount += 1
                     val id = "$ID_PREFIX$internalName"
                     if (!seenIds.add(id)) continue
 
@@ -311,9 +317,37 @@ class CloudStreamHost(private val appContext: Context) {
                     catalog.put(entry)
                 }
             }
+            if (anyListOk) {
+                repoStats[repoUrl.lowercase()] = repoCount to repoManifest.optString("name", "").trim()
+            }
         }
 
-        synchronized(lock) { writeJsonArray(catalogCacheFile, catalog) }
+        if (repoStats.isNotEmpty()) {
+            synchronized(lock) {
+                val currentRepos = readJsonArray(reposFile)
+                var changed = false
+                for (i in 0 until currentRepos.length()) {
+                    val obj = currentRepos.optJSONObject(i) ?: continue
+                    val stat = repoStats[obj.optString("url", "").trim().lowercase()] ?: continue
+                    obj.put("extensionCount", stat.first)
+                    obj.put("lastFetchedAt", nowMs)
+                    obj.put("lastError", JSONObject.NULL)
+                    if (stat.second.isNotBlank()) {
+                        obj.put("name", stat.second)
+                    }
+                    changed = true
+                }
+                if (changed) writeJsonArray(reposFile, currentRepos)
+            }
+        }
+
+        if (catalog.length() > 0) {
+            synchronized(lock) { writeJsonArray(catalogCacheFile, catalog) }
+            return catalog.toString()
+        }
+        if (repos.length() > 0) {
+            return synchronized(lock) { readJsonArray(catalogCacheFile).toString() }
+        }
         return catalog.toString()
     }
 

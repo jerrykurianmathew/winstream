@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   cs3Invoke,
+  dedupeExtRepos,
   hasNativeCloudStreamHost,
   isCloudStreamExtension,
   isCloudStreamExtensionId,
+  isMisplacedCloudStreamRepo,
   looksLikeCloudStreamRepoUrl,
   type Cs3RepoTestTryResult,
   type Cs3RepoTryAddResult,
@@ -208,10 +210,50 @@ export function notifyExtensionsUpdated(): void {
   window.dispatchEvent(new CustomEvent(EXTENSIONS_UPDATED_EVENT));
 }
 
+const attemptedCs3Migrations = new Set<string>();
+
+async function migrateMisplacedCs3Repos(
+  rustRepos: ExtRepo[],
+  cs3Repos: ExtRepo[]
+): Promise<{ rustRepos: ExtRepo[]; cs3Repos: ExtRepo[] }> {
+  if (!hasNativeCloudStreamHost()) {
+    return { rustRepos, cs3Repos };
+  }
+  const cs3ByUrl = new Set(cs3Repos.map((r) => r.url.trim().toLowerCase()));
+  const keptRust: ExtRepo[] = [];
+  const nextCs3: ExtRepo[] = [...cs3Repos];
+
+  for (const repo of rustRepos) {
+    const key = repo.url.trim().toLowerCase();
+    if (cs3ByUrl.has(key)) {
+      await invoke<void>("ext_remove_repo", { url: repo.url }).catch(() => {});
+      continue;
+    }
+    if (isMisplacedCloudStreamRepo(repo) && !attemptedCs3Migrations.has(key)) {
+      attemptedCs3Migrations.add(key);
+      const res = await cs3Invoke<Cs3RepoTryAddResult>("tryAddRepo", {
+        url: repo.url,
+      }).catch(() => ({ matched: false }) as Cs3RepoTryAddResult);
+      if (res.matched && res.repo) {
+        nextCs3.push(res.repo);
+        cs3ByUrl.add(key);
+        await invoke<void>("ext_remove_repo", { url: repo.url }).catch(() => {});
+        continue;
+      }
+    }
+    keptRust.push(repo);
+  }
+
+  return { rustRepos: keptRust, cs3Repos: nextCs3 };
+}
+
 export async function extAddRepo(url: string): Promise<ExtRepo> {
   if (hasNativeCloudStreamHost()) {
     const res = await cs3Invoke<Cs3RepoTryAddResult>("tryAddRepo", { url });
-    if (res.matched && res.repo) return res.repo;
+    if (res.matched && res.repo) {
+      await invoke<void>("ext_remove_repo", { url: url.trim() }).catch(() => {});
+      return res.repo;
+    }
   }
   try {
     return await invoke<ExtRepo>("ext_add_repo", { url });
@@ -229,15 +271,19 @@ export async function extListRepos(): Promise<ExtRepo[]> {
   const rustRepos = await invoke<ExtRepo[]>("ext_list_repos");
   if (!hasNativeCloudStreamHost()) return rustRepos;
   const cs3Repos = await cs3Invoke<ExtRepo[]>("listRepos").catch(() => [] as ExtRepo[]);
-  return [...rustRepos, ...cs3Repos];
+  const migrated = await migrateMisplacedCs3Repos(rustRepos, cs3Repos);
+  return dedupeExtRepos(migrated.rustRepos, migrated.cs3Repos);
 }
 
 export async function extRemoveRepo(url: string): Promise<void> {
   if (hasNativeCloudStreamHost()) {
-    const res = await cs3Invoke<{ removed: boolean }>("removeRepo", { url }).catch(() => ({
-      removed: false,
-    }));
-    if (res.removed) return;
+    await Promise.all([
+      cs3Invoke<{ removed: boolean }>("removeRepo", { url }).catch(() => ({
+        removed: false,
+      })),
+      invoke<void>("ext_remove_repo", { url }).catch(() => {}),
+    ]);
+    return;
   }
   return invoke<void>("ext_remove_repo", { url });
 }
@@ -252,13 +298,17 @@ export async function extListInstalled(): Promise<ExtInstalledEntry[]> {
 }
 
 export async function extFetchCatalog(): Promise<ExtCatalogEntry[]> {
-  const rustCatalog = await invoke<ExtCatalogEntry[]>("ext_fetch_catalog").catch(
-    () => [] as ExtCatalogEntry[]
-  );
-  if (!hasNativeCloudStreamHost()) return rustCatalog;
-  const cs3Catalog = await cs3Invoke<ExtCatalogEntry[]>("fetchCatalog").catch(
-    () => [] as ExtCatalogEntry[]
-  );
+  if (!hasNativeCloudStreamHost()) {
+    return invoke<ExtCatalogEntry[]>("ext_fetch_catalog").catch(
+      () => [] as ExtCatalogEntry[]
+    );
+  }
+  // Ensure any misplaced CS3 repos synced into Rust are migrated before fetching
+  await extListRepos().catch(() => [] as ExtRepo[]);
+  const [rustCatalog, cs3Catalog] = await Promise.all([
+    invoke<ExtCatalogEntry[]>("ext_fetch_catalog").catch(() => [] as ExtCatalogEntry[]),
+    cs3Invoke<ExtCatalogEntry[]>("fetchCatalog").catch(() => [] as ExtCatalogEntry[]),
+  ]);
   return [...rustCatalog, ...cs3Catalog];
 }
 
@@ -387,6 +437,62 @@ export function extSetNetworkOverrides(
   });
 }
 
-export function extMergeSyncRepos(repoUrls: string[]): Promise<ExtRepo[]> {
-  return invoke<ExtRepo[]>("ext_merge_sync_repos", { repoUrls });
+export async function extMergeSyncRepos(repoUrls: string[]): Promise<ExtRepo[]> {
+  const dedupedUrls: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const raw of repoUrls) {
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    dedupedUrls.push(trimmed);
+  }
+
+  if (!hasNativeCloudStreamHost()) {
+    const nonCs3 = dedupedUrls.filter((u) => !looksLikeCloudStreamRepoUrl(u));
+    if (nonCs3.length === 0) {
+      return extListRepos();
+    }
+    return invoke<ExtRepo[]>("ext_merge_sync_repos", { repoUrls: nonCs3 });
+  }
+
+  const [rustRepos, cs3Repos] = await Promise.all([
+    invoke<ExtRepo[]>("ext_list_repos").catch(() => [] as ExtRepo[]),
+    cs3Invoke<ExtRepo[]>("listRepos").catch(() => [] as ExtRepo[]),
+  ]);
+  const cs3UrlKeys = new Set(cs3Repos.map((r) => r.url.trim().toLowerCase()));
+  const rustUrlKeys = new Set(rustRepos.map((r) => r.url.trim().toLowerCase()));
+  const rustCandidates: string[] = [];
+
+  for (const url of dedupedUrls) {
+    const key = url.toLowerCase();
+    if (looksLikeCloudStreamRepoUrl(url)) {
+      if (cs3UrlKeys.has(key)) {
+        if (rustUrlKeys.has(key)) {
+          await invoke<void>("ext_remove_repo", { url }).catch(() => {});
+        }
+        continue;
+      }
+      const res = await cs3Invoke<Cs3RepoTryAddResult>("tryAddRepo", { url }).catch(
+        () => ({ matched: false }) as Cs3RepoTryAddResult
+      );
+      if (res.matched && res.repo) {
+        cs3UrlKeys.add(key);
+        if (rustUrlKeys.has(key)) {
+          await invoke<void>("ext_remove_repo", { url }).catch(() => {});
+        }
+        continue;
+      }
+    }
+    if (!cs3UrlKeys.has(key)) {
+      rustCandidates.push(url);
+    }
+  }
+
+  if (rustCandidates.length > 0) {
+    await invoke<ExtRepo[]>("ext_merge_sync_repos", { repoUrls: rustCandidates }).catch(
+      () => [] as ExtRepo[]
+    );
+  }
+  return extListRepos();
 }

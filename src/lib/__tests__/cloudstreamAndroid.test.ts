@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   PHISHER_CS3_REPO_URL,
   cs3MatchesCategory,
+  dedupeExtRepos,
   hasNativeCloudStreamHost,
   isCloudStreamExtension,
   isCloudStreamExtensionId,
+  isMisplacedCloudStreamRepo,
   looksLikeCloudStreamRepoUrl,
   pickBestCs3SearchMatch,
   pickCs3EpisodeForTarget,
@@ -63,5 +65,36 @@ describe("cloudstreamAndroid helpers", () => {
     expect(pickCs3EpisodeForTarget(eps, "series", 2, 7)?.url).toBe("/s2e7");
     expect(pickCs3EpisodeForTarget(eps, "series", 1, 3)?.url).toBe("/e3");
     expect(pickCs3EpisodeForTarget(eps, "series", 5, 9)).toBeNull();
+  });
+
+  it("detects misplaced CloudStream repos by URL or error message", () => {
+    expect(isMisplacedCloudStreamRepo({ url: PHISHER_CS3_REPO_URL })).toBe(true);
+    expect(
+      isMisplacedCloudStreamRepo({
+        url: "https://example.com/custom.json",
+        lastError: "This is a CloudStream Android repository (.cs3/.dex bytecode)",
+      })
+    ).toBe(true);
+    expect(
+      isMisplacedCloudStreamRepo({
+        url: "https://example.com/anime_index.json",
+        lastError: null,
+      })
+    ).toBe(false);
+  });
+
+  it("deduplicates repos case-insensitively preferring CS3 entries", () => {
+    const rust = [
+      { url: "https://example.com/repo.json", name: "Rust Derived", extensionCount: 0 },
+      { url: "https://example.com/anime_index.json", name: "Anime", extensionCount: 21 },
+    ];
+    const cs3 = [
+      { url: "https://EXAMPLE.COM/repo.json", name: "Phisher Repo", extensionCount: 105 },
+    ];
+    const merged = dedupeExtRepos(rust, cs3);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]?.name).toBe("Phisher Repo");
+    expect(merged[0]?.extensionCount).toBe(105);
+    expect(merged[1]?.name).toBe("Anime");
   });
 });

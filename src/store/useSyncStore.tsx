@@ -38,6 +38,10 @@ import {
   type UpsertPlaylistInput,
 } from "../lib/playlistSync";
 import {
+  hasNativeCloudStreamHost,
+  looksLikeCloudStreamRepoUrl,
+} from "../lib/cloudstreamAndroid";
+import {
   EXTENSIONS_UPDATED_EVENT,
   extListRepos,
   extMergeSyncRepos,
@@ -639,6 +643,9 @@ export function SyncStoreProvider({ children }: { children: ReactNode }) {
           }
           for (const ex of existing) {
             if (ex.deleted_at === null && !repoSet.has(ex.media_id)) {
+              if (!hasNativeCloudStreamHost() && looksLikeCloudStreamRepoUrl(ex.media_id)) {
+                continue;
+              }
               const res = softDeletePlaylistItem(current, ex.id);
               if (res.updated) {
                 current = res.items;

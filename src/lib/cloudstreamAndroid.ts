@@ -112,6 +112,37 @@ export function looksLikeCloudStreamRepoUrl(url: string): boolean {
   );
 }
 
+export function isMisplacedCloudStreamRepo(repo: {
+  url: string;
+  lastError?: string | null;
+}): boolean {
+  return (
+    looksLikeCloudStreamRepoUrl(repo.url) ||
+    (repo.lastError ?? "").toLowerCase().includes("cloudstream")
+  );
+}
+
+export function dedupeExtRepos<T extends { url: string }>(
+  rustRepos: T[],
+  cs3Repos: T[]
+): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const repo of cs3Repos) {
+    const key = repo.url.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(repo);
+  }
+  for (const repo of rustRepos) {
+    const key = repo.url.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(repo);
+  }
+  return out;
+}
+
 export function cs3MatchesCategory(
   supportedTypes: string[] | undefined,
   category: CategoryFilter | MediaCategory

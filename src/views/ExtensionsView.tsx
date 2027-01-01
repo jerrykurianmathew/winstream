@@ -35,6 +35,7 @@ import {
 } from "../lib/homePreferences";
 import { useAppStore } from "../store/useAppStore";
 import {
+  EXTENSIONS_UPDATED_EVENT,
   extAddRepo,
   extClearDomainOverrides,
   extFetchCatalog,
@@ -109,6 +110,7 @@ export function ExtensionsView() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const lastAnchorIdRef = useRef<string | null>(null);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const lastRepoUrlsKeyRef = useRef<string>("");
   const [bulkProgress, setBulkProgress] = useState<{
     action: string;
     done: number;
@@ -147,6 +149,10 @@ export function ExtensionsView() {
         extGetDomainOverrides().catch(() => ({ domains: {} }) as ExtDomainOverrides),
       ]);
       setRepos(repoList);
+      lastRepoUrlsKeyRef.current = repoList
+        .map((r) => r.url.trim().toLowerCase())
+        .sort()
+        .join("|");
       setInstalled(instList);
       const nextHealth: Record<string, NuvioPluginHealthEntry> = {};
       for (const h of healthList) {
@@ -167,6 +173,14 @@ export function ExtensionsView() {
     try {
       const items = await extFetchCatalog();
       setCatalog(items);
+      const updatedRepos = await extListRepos().catch(() => null);
+      if (updatedRepos) {
+        setRepos(updatedRepos);
+        lastRepoUrlsKeyRef.current = updatedRepos
+          .map((r) => r.url.trim().toLowerCase())
+          .sort()
+          .join("|");
+      }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -180,6 +194,23 @@ export function ExtensionsView() {
         void refreshCatalog();
       }
     });
+  }, [loadLocal, refreshCatalog]);
+
+  useEffect(() => {
+    const onExtensionsUpdated = () => {
+      const prevKey = lastRepoUrlsKeyRef.current;
+      void loadLocal().then(({ repoList }) => {
+        const nextKey = repoList
+          .map((r) => r.url.trim().toLowerCase())
+          .sort()
+          .join("|");
+        if (nextKey !== prevKey && repoList.length > 0) {
+          void refreshCatalog();
+        }
+      });
+    };
+    window.addEventListener(EXTENSIONS_UPDATED_EVENT, onExtensionsUpdated);
+    return () => window.removeEventListener(EXTENSIONS_UPDATED_EVENT, onExtensionsUpdated);
   }, [loadLocal, refreshCatalog]);
 
   const updatableEntries = useMemo(
