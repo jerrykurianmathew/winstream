@@ -10,6 +10,7 @@ import {
   Loader2,
   Maximize,
   Minimize,
+  Moon,
   Pause,
   Pin,
   Play,
@@ -28,7 +29,11 @@ import {
   formatEpisodeBadge,
   resolveEpisodeStreamSources,
 } from "../lib/episodeStreams";
-import { fetchSkipTimes, type SkipInterval } from "../lib/features";
+import {
+  fetchOnlineSubtitles,
+  resolveSkipIntervals,
+  type SkipInterval,
+} from "../lib/features";
 import { formatSeconds } from "../lib/format";
 import { sortSourcesByAudioPreference } from "../lib/languages";
 import { useMediaSession } from "../lib/mediaSession";
@@ -69,7 +74,7 @@ import { PlayerPlaybackIssueCard } from "./player/PlayerPlaybackIssueCard";
 import { PlayerSpeedMenu } from "./player/PlayerSpeedMenu";
 import { PlayerSubtitleStyleControls } from "./player/PlayerSubtitleStyleControls";
 
-type ActiveMenu = "quality" | "audio" | "subtitles" | "speed" | "episodes" | null;
+type ActiveMenu = "quality" | "audio" | "subtitles" | "speed" | "sleep" | "episodes" | null;
 
 interface ResolvedTrack {
   id: string;
@@ -82,6 +87,7 @@ export function VideoPlayerOverlay() {
   const {
     activePlayback,
     settings,
+    mpvStatus,
     openBuiltInPlayer,
     closeBuiltInPlayer,
     handoffToExternalMpv,
@@ -144,6 +150,12 @@ export function VideoPlayerOverlay() {
     });
   }, []);
   const [aniskipIntervals, setAniskipIntervals] = useState<SkipInterval[]>([]);
+  const [manualSkipUsed, setManualSkipUsed] = useState(false);
+  const [onlineSubsLoading, setOnlineSubsLoading] = useState(false);
+  const [sleepTimerSecs, setSleepTimerSecs] = useState<number | null>(null);
+  const [sleepEndOfEpisode, setSleepEndOfEpisode] = useState(false);
+  const preResolvedNextRef = useRef<Map<string, StreamSource[]>>(new Map());
+  const preResolvingKeysRef = useRef<Set<string>>(new Set());
   const subFileInputRef = useRef<HTMLInputElement | null>(null);
   const appliedSubDelayRef = useRef(0);
   const autoSkippedRef = useRef<Set<string>>(new Set());
@@ -192,6 +204,8 @@ export function VideoPlayerOverlay() {
   useEffect(() => {
     setLiveEpProgress({});
     setUpNextCountdown(null);
+    preResolvedNextRef.current.clear();
+    preResolvingKeysRef.current.clear();
   }, [request?.pluginId, request?.itemId, request?.episodeKey]);
 
   const nextEpisode = useMemo<EpisodeDetail | null>(
@@ -319,6 +333,51 @@ export function VideoPlayerOverlay() {
       }
     }
   }, [showOsd]);
+
+  useEffect(() => {
+    if (sleepTimerSecs === null) return;
+    if (sleepTimerSecs <= 0) {
+      setSleepTimerSecs(null);
+      videoRef.current?.pause();
+      showOsd("Sleep timer paused playback");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSleepTimerSecs((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [sleepTimerSecs, showOsd]);
+
+  // Pre-resolve next episode streams at 85% progress for instant transitions
+  useEffect(() => {
+    if (!request || !nextEpisode || duration <= 30) return;
+    if (currentTime / duration < 0.85) return;
+    const epKey = nextEpisode.episodeKey;
+    if (
+      preResolvedNextRef.current.has(epKey) ||
+      preResolvingKeysRef.current.has(epKey)
+    ) {
+      return;
+    }
+    preResolvingKeysRef.current.add(epKey);
+    void resolveEpisodeStreamSources({
+      pluginId: request.pluginId,
+      pluginName: request.pluginName,
+      itemId: request.itemId,
+      category: request.category,
+      episode: nextEpisode,
+      stremioType: activePlayback?.stremioType,
+    })
+      .then((list) => {
+        if (list.length > 0) {
+          preResolvedNextRef.current.set(epKey, list);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        preResolvingKeysRef.current.delete(epKey);
+      });
+  }, [activePlayback?.stremioType, currentTime, duration, nextEpisode, request]);
 
   // Reset proxy fallback & menus when stream changes
   useEffect(() => {
@@ -606,6 +665,19 @@ export function VideoPlayerOverlay() {
     setErrorMsg(null);
     setBuffering(true);
 
+    const isDash = /\.mpd($|\?)/i.test(request.streamUrl);
+    if (isDash && !isMobilePlatform()) {
+      if (mpvStatus.found) {
+        void handleHandoffMpv();
+        return;
+      }
+      setBuffering(false);
+      setErrorMsg(
+        "MPEG-DASH (.mpd) stream requires native mpv on desktop. Install or configure mpv, or pick an HLS/MP4 source."
+      );
+      return;
+    }
+
     const isHls =
       engineOverride === "hls"
         ? true
@@ -659,18 +731,27 @@ export function VideoPlayerOverlay() {
           hls.on(HlsCtor.Events.MANIFEST_PARSED, (_evt, data) => {
             const uniqueHeights = new Map<
               number,
-              { index: number; label: string; height: number }
+              { index: number; label: string; height: number; bitrate: number }
             >();
             data.levels.forEach((lvl: Level, idx: number) => {
-              const h = lvl.height || Math.round((lvl.bitrate || 0) / 1000);
+              const bitrate = lvl.bitrate || 0;
+              const key = lvl.height > 0 ? lvl.height : -(bitrate || idx + 1);
               const label = lvl.height
                 ? `${lvl.height}p`
-                : `${Math.round(lvl.bitrate / 1000)} kbps`;
-              uniqueHeights.set(h, { index: idx, label, height: lvl.height || 0 });
+                : `${Math.round(bitrate / 1000)} kbps`;
+              const existing = uniqueHeights.get(key);
+              if (!existing || bitrate > existing.bitrate) {
+                uniqueHeights.set(key, {
+                  index: idx,
+                  label,
+                  height: lvl.height || 0,
+                  bitrate,
+                });
+              }
             });
-            const sorted = Array.from(uniqueHeights.values()).sort(
-              (a, b) => b.height - a.height
-            );
+            const sorted = Array.from(uniqueHeights.values())
+              .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)
+              .map(({ index, label, height }) => ({ index, label, height }));
             setHlsLevels(sorted);
             setHlsSubTracks(
               hls.subtitleTracks.map((t, idx) => ({
@@ -775,7 +856,7 @@ export function VideoPlayerOverlay() {
       video.removeAttribute("src");
       video.load();
     };
-  }, [engineOverride, request, resolvedSource, retryNonce]);
+  }, [engineOverride, handleHandoffMpv, mpvStatus.found, request, resolvedSource, retryNonce]);
 
   // Sync HTML5 textTrack visibility cleanly when external subtitle selection changes
   useEffect(() => {
@@ -806,6 +887,7 @@ export function VideoPlayerOverlay() {
   // Reset subtitle timing offset on stream change
   useEffect(() => {
     setSubDelaySecs(0);
+    setManualSkipUsed(false);
     appliedSubDelayRef.current = 0;
     autoSkippedRef.current.clear();
   }, [request?.streamUrl, request?.episodeKey]);
@@ -869,15 +951,29 @@ export function VideoPlayerOverlay() {
     };
   }, [subStyle.position, resolvedSubs, activeExtSubIdx, activeHlsSubIdx]);
 
-  // Fetch AniSkip intervals when MAL ID + episode number exist
+  // Fetch universal skip intervals (TheIntroDB v2 + AniSkip)
   const reqMalId = request?.externalIds?.malId;
+  const reqImdbId = request?.externalIds?.imdbId;
+  const reqTmdbId = request?.externalIds?.tmdbId;
+  const reqSeasonNum = request?.seasonNumber;
   const reqEpNum = request?.episodeNumber;
+  const reqTitle = request?.title;
+  const reqCategory = request?.category;
   useEffect(() => {
     setAniskipIntervals([]);
-    if (!reqMalId || !reqEpNum) return;
+    if (!request || reqCategory === "live") return;
     let cancelled = false;
     const dur = durationRef.current;
-    void fetchSkipTimes(reqMalId, reqEpNum, dur > 10 ? dur : undefined)
+    void resolveSkipIntervals({
+      malId: reqMalId,
+      imdbId: reqImdbId,
+      tmdbId: reqTmdbId,
+      title: reqTitle,
+      category: reqCategory,
+      seasonNumber: reqSeasonNum,
+      episodeNumber: reqEpNum,
+      durationSecs: dur > 10 ? dur : undefined,
+    })
       .then((res) => {
         if (!cancelled) setAniskipIntervals(res);
       })
@@ -885,7 +981,17 @@ export function VideoPlayerOverlay() {
     return () => {
       cancelled = true;
     };
-  }, [reqMalId, reqEpNum, request?.streamUrl]);
+  }, [
+    reqCategory,
+    reqEpNum,
+    reqImdbId,
+    reqMalId,
+    reqSeasonNum,
+    reqTitle,
+    reqTmdbId,
+    request,
+    request?.streamUrl,
+  ]);
 
   const activeSkipInterval = useMemo<SkipInterval | null>(() => {
     return (
@@ -894,6 +1000,74 @@ export function VideoPlayerOverlay() {
       ) ?? null
     );
   }, [aniskipIntervals, currentTime]);
+
+  const manualSkipStep = settings.manualSkipSecs || 85;
+  const showManualSkipButton = useMemo<boolean>(() => {
+    if (!request || activeSkipInterval || manualSkipUsed || !hudVisible) return false;
+    const isEpisodic =
+      Boolean(request.episodeKey) ||
+      request.category === "series" ||
+      request.category === "anime";
+    if (!isEpisodic) return false;
+    if (currentTime < 3 || currentTime > 360) return false;
+    if (duration > 0 && currentTime + manualSkipStep + 15 >= duration) return false;
+    return true;
+  }, [activeSkipInterval, currentTime, duration, hudVisible, manualSkipStep, manualSkipUsed, request]);
+
+  const handleFetchOnlineSubtitles = useCallback(async () => {
+    if (!request || onlineSubsLoading) return;
+    setOnlineSubsLoading(true);
+    showOsd("Searching OpenSubtitles...");
+    try {
+      const tracks = await fetchOnlineSubtitles({
+        imdbId: request.externalIds?.imdbId,
+        title: request.title,
+        category: request.category,
+        seasonNumber: request.seasonNumber,
+        episodeNumber: request.episodeNumber,
+        preferredLang: settings.preferredSubtitleLang,
+      });
+      if (tracks.length === 0) {
+        showOsd("No online subtitles found");
+        return;
+      }
+      const proxiedTracks: ResolvedTrack[] = [];
+      for (const sub of tracks.slice(0, 12)) {
+        try {
+          const proxied = await createStreamProxy(sub.url, undefined, true);
+          proxiedTracks.push({
+            id: `online-${sub.lang ?? "sub"}-${proxiedTracks.length}-${Date.now()}`,
+            label: sub.label,
+            lang: sub.lang,
+            url: proxied,
+          });
+        } catch {
+          // Skip invalid track
+        }
+      }
+      if (proxiedTracks.length === 0) {
+        showOsd("Could not load online subtitle tracks");
+        return;
+      }
+      setResolvedSubs((prev) => {
+        const existingLabels = new Set(prev.map((p) => p.label));
+        const uniqueNew = proxiedTracks.filter((t) => !existingLabels.has(t.label));
+        const merged = [...prev, ...uniqueNew];
+        const firstOnlineIdx = prev.length;
+        if (merged[firstOnlineIdx]) {
+          if (hlsRef.current) hlsRef.current.subtitleTrack = -1;
+          setActiveHlsSubIdx(-1);
+          setActiveExtSubIdx(firstOnlineIdx);
+        }
+        return merged;
+      });
+      showOsd(`Loaded ${proxiedTracks.length} online subtitle track(s)`);
+    } catch {
+      showOsd("Online subtitle search failed");
+    } finally {
+      setOnlineSubsLoading(false);
+    }
+  }, [onlineSubsLoading, request, settings.preferredSubtitleLang, showOsd]);
 
   useEffect(() => {
     if (!activeSkipInterval || !settings.autoSkipIntro || !playing || !request) return;
@@ -1049,14 +1223,18 @@ export function VideoPlayerOverlay() {
         showOsd(`Loading ${epBadge}...`);
       }
       try {
-        let epSources = await resolveEpisodeStreamSources({
-          pluginId: request.pluginId,
-          pluginName: request.pluginName,
-          itemId: request.itemId,
-          category: request.category,
-          episode: ep,
-          stremioType: activePlayback?.stremioType,
-        });
+        const cachedNext = preResolvedNextRef.current.get(ep.episodeKey);
+        if (cachedNext) preResolvedNextRef.current.delete(ep.episodeKey);
+        let epSources =
+          cachedNext ??
+          (await resolveEpisodeStreamSources({
+            pluginId: request.pluginId,
+            pluginName: request.pluginName,
+            itemId: request.itemId,
+            category: request.category,
+            episode: ep,
+            stremioType: activePlayback?.stremioType,
+          }));
         epSources = sortSourcesByAudioPreference(
           epSources,
           settings.audioPreference,
@@ -1391,6 +1569,11 @@ export function VideoPlayerOverlay() {
         onEnded={() => {
           setPlaying(false);
           void flushProgress({ ended: true, forcePos: duration });
+          if (sleepEndOfEpisode) {
+            setSleepEndOfEpisode(false);
+            showOsd("Sleep timer: Episode finished");
+            return;
+          }
           if (nextEpisode) {
             setUpNextCountdown(5);
           }
@@ -1746,6 +1929,26 @@ export function VideoPlayerOverlay() {
                   </button>
                 ))}
 
+                <div className="my-1.5 border-t border-[#27272a] pt-1.5">
+                  <button
+                    type="button"
+                    disabled={onlineSubsLoading}
+                    onClick={() => void handleFetchOnlineSubtitles()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                  >
+                    {onlineSubsLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {onlineSubsLoading
+                        ? "Searching OpenSubtitles..."
+                        : "Search Online Subtitles"}
+                    </span>
+                  </button>
+                </div>
+
                 <PlayerSubtitleStyleControls
                   delaySecs={subDelaySecs}
                   subStyle={subStyle}
@@ -1774,6 +1977,76 @@ export function VideoPlayerOverlay() {
               showOsd(`Speed: ${spd}x`);
             }}
           />
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setActiveMenu((prev) => (prev === "sleep" ? null : "sleep"))}
+              title="Sleep timer"
+              aria-label="Sleep timer"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium tabular-nums ${
+                sleepTimerSecs !== null || sleepEndOfEpisode
+                  ? "border-indigo-400/50 bg-indigo-500/25 text-white"
+                  : "border-white/15 bg-black/55 text-white hover:bg-white/15"
+              }`}
+            >
+              <Moon className="h-3.5 w-3.5" />
+              {sleepEndOfEpisode ? (
+                <span>End</span>
+              ) : sleepTimerSecs !== null ? (
+                <span>{Math.ceil(sleepTimerSecs / 60)}m</span>
+              ) : null}
+            </button>
+
+            {activeMenu === "sleep" && (
+              <div className="absolute top-11 right-0 z-30 w-44 rounded-xl border border-[#27272a] bg-[#18181b] p-2 shadow-2xl">
+                <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
+                  Sleep Timer
+                </p>
+                {[
+                  { label: "Off", mins: 0, end: false },
+                  { label: "15 Minutes", mins: 15, end: false },
+                  { label: "30 Minutes", mins: 30, end: false },
+                  { label: "45 Minutes", mins: 45, end: false },
+                  { label: "60 Minutes", mins: 60, end: false },
+                  ...(nextEpisode ? [{ label: "End of Episode", mins: 0, end: true }] : []),
+                ].map((opt) => {
+                  const isActive = opt.end
+                    ? sleepEndOfEpisode
+                    : opt.mins === 0
+                      ? sleepTimerSecs === null && !sleepEndOfEpisode
+                      : sleepTimerSecs !== null &&
+                        Math.ceil(sleepTimerSecs / 60) === opt.mins;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => {
+                        if (opt.end) {
+                          setSleepTimerSecs(null);
+                          setSleepEndOfEpisode(true);
+                          showOsd("Sleep Timer: End of Episode");
+                        } else if (opt.mins === 0) {
+                          setSleepTimerSecs(null);
+                          setSleepEndOfEpisode(false);
+                          showOsd("Sleep Timer: Off");
+                        } else {
+                          setSleepEndOfEpisode(false);
+                          setSleepTimerSecs(opt.mins * 60);
+                          showOsd(`Sleep Timer: ${opt.mins}m`);
+                        }
+                        setActiveMenu(null);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                    >
+                      <span>{opt.label}</span>
+                      {isActive && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {!isMobilePlatform() && (
             <>
@@ -1848,7 +2121,7 @@ export function VideoPlayerOverlay() {
           </div>
         )}
 
-        {activeSkipInterval && !errorMsg && (
+        {activeSkipInterval && !errorMsg ? (
           <PlayerSkipButton
             interval={activeSkipInterval}
             onSkip={() => {
@@ -1860,7 +2133,20 @@ export function VideoPlayerOverlay() {
               }
             }}
           />
-        )}
+        ) : showManualSkipButton && !errorMsg ? (
+          <PlayerSkipButton
+            interval={{
+              kind: "manual",
+              label: `Skip +${manualSkipStep}s`,
+              startSecs: currentTime,
+              endSecs: currentTime + manualSkipStep,
+            }}
+            onSkip={() => {
+              setManualSkipUsed(true);
+              seekRelative(manualSkipStep);
+            }}
+          />
+        ) : null}
       </div>
 
       {/* Bottom HUD: custom progress scrubber + transport controls */}

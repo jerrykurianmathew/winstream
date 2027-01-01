@@ -321,6 +321,67 @@ function AppShell() {
     syncModalOpen,
   ]);
 
+  useEffect(() => {
+    window.__handleAndroidBack = () => {
+      if (paletteOpen) {
+        setPaletteOpen(false);
+        return true;
+      }
+      if (mpvDialogOpen) {
+        setMpvDialogOpen(false);
+        return true;
+      }
+      if (addRepoModalOpen) {
+        setAddRepoModalOpen(false);
+        return true;
+      }
+      if (simklModalOpen) {
+        setSimklModalOpen(false);
+        return true;
+      }
+      if (syncModalOpen) {
+        setSyncModalOpen(false);
+        return true;
+      }
+      if (activePlayback) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        return true;
+      }
+      if (hasDetail) {
+        closeDetail();
+        return true;
+      }
+      const subBackEvt = new CustomEvent("winstream:android-back", { cancelable: true });
+      const notCancelled = window.dispatchEvent(subBackEvt);
+      if (!notCancelled) {
+        return true;
+      }
+      if (activeView !== "browse") {
+        setActiveView("browse");
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      window.__handleAndroidBack = undefined;
+    };
+  }, [
+    activePlayback,
+    activeView,
+    addRepoModalOpen,
+    closeDetail,
+    hasDetail,
+    mpvDialogOpen,
+    paletteOpen,
+    setActiveView,
+    setAddRepoModalOpen,
+    setMpvDialogOpen,
+    setSimklModalOpen,
+    setSyncModalOpen,
+    simklModalOpen,
+    syncModalOpen,
+  ]);
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#09090b] text-[#fafafa]">
       <Sidebar />

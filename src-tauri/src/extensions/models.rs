@@ -36,6 +36,8 @@ pub struct ExtRepo {
     pub last_error: Option<String>,
     #[serde(default)]
     pub extension_count: usize,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

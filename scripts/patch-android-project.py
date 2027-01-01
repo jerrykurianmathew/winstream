@@ -3,7 +3,9 @@
 
 from pathlib import Path
 import re
+import struct
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 ROOT_GRADLE_PATH = ROOT / "src-tauri/gen/android/build.gradle.kts"
@@ -73,6 +75,21 @@ def main() -> None:
         text = re.sub(
             r"<application\b",
             '<application android:networkSecurityConfig="@xml/network_security_config"',
+            text,
+            count=1,
+        )
+
+    if re.search(r'android:banner="[^"]*"', text):
+        text = re.sub(
+            r'android:banner="[^"]*"',
+            'android:banner="@drawable/tv_banner"',
+            text,
+            count=1,
+        )
+    else:
+        text = re.sub(
+            r"<application\b",
+            '<application android:banner="@drawable/tv_banner"',
             text,
             count=1,
         )
@@ -404,6 +421,79 @@ def main() -> None:
             )
             count += 1
         print(f"Installed {count} drawable resource(s) into {dst_drawable_dir}")
+
+    dst_drawable_dir.mkdir(parents=True, exist_ok=True)
+    tv_banner_path = dst_drawable_dir / "tv_banner.png"
+    tv_banner_path.write_bytes(generate_tv_banner_png(320, 180))
+    print(f"Generated Android TV launcher banner: {tv_banner_path}")
+
+
+def generate_tv_banner_png(width: int, height: int) -> bytes:
+    """Generate a clean 320x180 Obsidian + Indigo WinStream Android TV banner PNG."""
+    rows = []
+    cx, cy = 96, height // 2
+    for y in range(height):
+        row = bytearray([0])  # PNG filter type 0 (None)
+        for x in range(width):
+            # Subtle dark obsidian gradient background (#09090b -> #13131f)
+            r = 9 + (x * 8) // width
+            g = 9 + (y * 6) // height
+            b = 14 + (x * 16) // width
+
+            # Bottom indigo accent bar
+            if y >= height - 5:
+                r, g, b = 99, 102, 241
+            else:
+                # Rounded indigo emblem box at left (x in 56..136, y in 50..130)
+                dx = abs(x - cx)
+                dy = abs(y - cy)
+                if dx <= 38 and dy <= 38 and (dx <= 28 or dy <= 28 or (dx - 28) ** 2 + (dy - 28) ** 2 <= 100):
+                    r, g, b = 99, 102, 241
+                    # White play triangle inside emblem
+                    tx = x - (cx - 10)
+                    ty = abs(y - cy)
+                    if 0 <= tx <= 24 and ty <= (24 - tx) * 0.62:
+                        r, g, b = 250, 250, 250
+                # Stylized 'W' wordmark bars on right side of emblem
+                elif 158 <= x <= 264 and 66 <= y <= 114:
+                    rel_x = x - 158
+                    rel_y = y - 66
+                    # Clean geometric W + accent dot
+                    in_left = abs(rel_x - (rel_y * 0.28)) <= 4.5
+                    in_mid1 = abs(rel_x - (26 - rel_y * 0.26)) <= 4.2 and rel_y >= 14
+                    in_mid2 = abs(rel_x - (26 + rel_y * 0.26)) <= 4.2 and rel_y >= 14
+                    in_right = abs(rel_x - (52 - rel_y * 0.28)) <= 4.5
+                    in_s_bar = (
+                        68 <= rel_x <= 98
+                        and (
+                            rel_y <= 7
+                            or 20 <= rel_y <= 27
+                            or rel_y >= 41
+                            or (rel_x <= 75 and rel_y <= 24)
+                            or (rel_x >= 91 and rel_y >= 24)
+                        )
+                    )
+                    if in_left or in_mid1 or in_mid2 or in_right:
+                        r, g, b = 250, 250, 250
+                    elif in_s_bar:
+                        r, g, b = 165, 180, 252
+            row.extend((r, g, b))
+        rows.append(bytes(row))
+
+    raw_data = b"".join(rows)
+
+    def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw_data, level=9)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", idat)
+        + png_chunk(b"IEND", b"")
+    )
 
 
 if __name__ == "__main__":

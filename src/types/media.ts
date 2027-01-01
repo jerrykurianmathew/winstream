@@ -223,6 +223,7 @@ export interface AppSettings {
   preferredSubtitleLang: string;
   preferredQuality: string;
   autoSkipIntro: boolean;
+  manualSkipSecs: number;
   dnsMode: DnsMode;
 }
 
@@ -429,6 +430,7 @@ export interface EmbeddedMpvSnapshot {
   subtitleDelay?: number;
   subtitleScale?: number;
   autoSkipIntro?: boolean;
+  manualSkipSecs?: number;
   audioPreference: AudioPreference;
   preferredAudioLang: string;
   preferredSubtitleLang: string;

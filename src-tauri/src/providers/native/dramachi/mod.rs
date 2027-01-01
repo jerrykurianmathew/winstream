@@ -539,8 +539,44 @@ impl MediaProvider for DramachiProvider {
                 .collect()
         };
 
+        let diversified: Vec<DramachiEpisodeItem> = {
+            let mut buckets: std::collections::BTreeMap<
+                std::cmp::Reverse<u32>,
+                std::collections::VecDeque<DramachiEpisodeItem>,
+            > = std::collections::BTreeMap::new();
+            for ep in matched {
+                let res = ep
+                    .quality
+                    .as_deref()
+                    .and_then(parse_resolution)
+                    .or_else(|| parse_resolution(&ep.f_title))
+                    .unwrap_or(0);
+                buckets
+                    .entry(std::cmp::Reverse(res))
+                    .or_default()
+                    .push_back(ep);
+            }
+            let mut out = Vec::with_capacity(10);
+            while out.len() < 10 {
+                let mut progressed = false;
+                for q in buckets.values_mut() {
+                    if let Some(item) = q.pop_front() {
+                        out.push(item);
+                        progressed = true;
+                        if out.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            out
+        };
+
         let mut sources = Vec::new();
-        for ep in matched.into_iter().take(6) {
+        for ep in diversified {
             if ep.fid.is_empty() || ep.disk.is_empty() {
                 continue;
             }

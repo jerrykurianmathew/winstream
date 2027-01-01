@@ -6,7 +6,11 @@ export const HOME_PREFS_UPDATED_EVENT = "winstream:home-prefs-updated";
 const KEY_HIDE_NSFW = "winstream:hide_nsfw";
 const KEY_HOME_SOURCE = "winstream:home_source";
 const KEY_COLLAPSED_SECTIONS = "winstream:home_collapsed_sections";
+const KEY_PINNED_HOME_EXTS = "winstream:pinned_home_exts";
+const KEY_RECENT_SEARCHES = "winstream:recent_searches";
+const KEY_EXT_UPDATE_COUNT = "winstream:ext_update_count";
 
+export const EXT_UPDATE_COUNT_EVENT = "winstream:ext-update-count";
 export const FEED_CACHE_TTL_MS = 3 * 60 * 1000;
 
 export interface ProviderFeedBundle {
@@ -141,4 +145,78 @@ export function clearCachedExtHomeFeeds(): void {
 export function isExtHomeFeedCacheStale(snapshot: CachedExtHomeFeedSnapshot | null): boolean {
   if (!snapshot) return true;
   return Date.now() - snapshot.fetchedAt >= FEED_CACHE_TTL_MS;
+}
+
+export function getPinnedHomeExtIds(): string[] {
+  const raw = readStorage(KEY_PINNED_HOME_EXTS);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function togglePinnedHomeExtId(extId: string): boolean {
+  const trimmed = extId.trim();
+  if (!trimmed) return false;
+  const current = getPinnedHomeExtIds();
+  const exists = current.includes(trimmed);
+  const next = exists ? current.filter((id) => id !== trimmed) : [trimmed, ...current];
+  writeStorage(KEY_PINNED_HOME_EXTS, JSON.stringify(next));
+  clearCachedExtHomeFeeds();
+  emitHomePrefsUpdated();
+  return !exists;
+}
+
+export function getRecentSearchQueries(): string[] {
+  const raw = readStorage(KEY_RECENT_SEARCHES);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((q): q is string => typeof q === "string" && q.trim().length >= 2)
+      .slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+export function addRecentSearchQuery(query: string): string[] {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) return getRecentSearchQueries();
+  const prev = getRecentSearchQueries().filter(
+    (q) => q.toLowerCase() !== trimmed.toLowerCase()
+  );
+  const next = [trimmed, ...prev].slice(0, 10);
+  writeStorage(KEY_RECENT_SEARCHES, JSON.stringify(next));
+  return next;
+}
+
+export function removeRecentSearchQuery(query: string): string[] {
+  const target = query.trim().toLowerCase();
+  const next = getRecentSearchQueries().filter((q) => q.toLowerCase() !== target);
+  writeStorage(KEY_RECENT_SEARCHES, JSON.stringify(next));
+  return next;
+}
+
+export function clearRecentSearchQueries(): void {
+  writeStorage(KEY_RECENT_SEARCHES, "[]");
+}
+
+export function getExtensionUpdateCount(): number {
+  const raw = readStorage(KEY_EXT_UPDATE_COUNT);
+  const n = Number(raw || "0");
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+export function setExtensionUpdateCount(count: number): void {
+  const safe = Math.max(0, Math.floor(count));
+  writeStorage(KEY_EXT_UPDATE_COUNT, String(safe));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(EXT_UPDATE_COUNT_EVENT));
+  }
 }

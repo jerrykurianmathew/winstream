@@ -626,7 +626,33 @@ pub async fn resolve_nuvio_streams(
         }
     }
 
-    verified_ranked.sort_by_key(|(lat, _)| *lat);
+    fn stream_quality_rank(src: &StreamSource) -> u32 {
+        let hay = format!("{} {}", src.label, src.quality.as_str()).to_ascii_lowercase();
+        if hay.contains("2160") || hay.contains("4k") || hay.contains("uhd") {
+            2160
+        } else if hay.contains("1440") || hay.contains("2k") || hay.contains("qhd") {
+            1440
+        } else if hay.contains("1080") || hay.contains("fhd") {
+            1080
+        } else if hay.contains("720") || hay.contains("hd") {
+            720
+        } else if hay.contains("480") {
+            480
+        } else if hay.contains("360") {
+            360
+        } else {
+            500
+        }
+    }
+
+    verified_ranked.sort_by(|(lat_a, src_a), (lat_b, src_b)| {
+        let slow_a = if *lat_a <= 2500 { 0u8 } else { 1u8 };
+        let slow_b = if *lat_b <= 2500 { 0u8 } else { 1u8 };
+        slow_a
+            .cmp(&slow_b)
+            .then_with(|| stream_quality_rank(src_b).cmp(&stream_quality_rank(src_a)))
+            .then_with(|| lat_a.cmp(lat_b))
+    });
     let mut verified_sources = Vec::new();
     let sorted_playable: Vec<StreamSource> = verified_ranked.into_iter().map(|(_, s)| s).collect();
     append_dedup_sources(&mut verified_sources, sorted_playable);

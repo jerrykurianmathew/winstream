@@ -339,10 +339,13 @@ export function MediaDetailDrawer() {
         skippedP2p = resolved.skippedP2pCount;
         noStreamAddons = Boolean(resolved.noStreamAddonsInstalled);
         if (resolved.sources.length > 0) {
-          sourcesList = sortSourcesByAudioPreference(
-            resolved.sources,
-            settings.audioPreference,
-            settings.preferredAudioLang
+          sourcesList = sortStreamSourcesByPreferredQuality(
+            sortSourcesByAudioPreference(
+              resolved.sources,
+              settings.audioPreference,
+              settings.preferredAudioLang
+            ),
+            settings.preferredQuality ?? "auto"
           );
           src = sourcesList[0];
           url = src?.url;
@@ -369,10 +372,13 @@ export function MediaDetailDrawer() {
             category: item.category,
           }).catch(() => []);
           if (cs3Sources.length > 0) {
-            sourcesList = sortSourcesByAudioPreference(
-              cs3Sources,
-              settings.audioPreference,
-              settings.preferredAudioLang
+            sourcesList = sortStreamSourcesByPreferredQuality(
+              sortSourcesByAudioPreference(
+                cs3Sources,
+                settings.audioPreference,
+                settings.preferredAudioLang
+              ),
+              settings.preferredQuality ?? "auto"
             );
             src = sourcesList[0];
             url = src?.url;
@@ -502,10 +508,13 @@ export function MediaDetailDrawer() {
       }
     }
 
-    epSources = sortSourcesByAudioPreference(
-      epSources,
-      settings.audioPreference,
-      settings.preferredAudioLang
+    epSources = sortStreamSourcesByPreferredQuality(
+      sortSourcesByAudioPreference(
+        epSources,
+        settings.audioPreference,
+        settings.preferredAudioLang
+      ),
+      settings.preferredQuality ?? "auto"
     );
     const src = epSources[0];
     if (!src) {
@@ -574,11 +583,22 @@ export function MediaDetailDrawer() {
         detail.stremioType,
         { forceRefresh: true }
       );
-      if (resolved.sources.length > 0) {
-        const sorted = sortSourcesByAudioPreference(
-          resolved.sources,
-          settings.audioPreference,
-          settings.preferredAudioLang
+      let foundSources = resolved.sources;
+      if (foundSources.length === 0 && hasNativeCloudStreamHost()) {
+        foundSources = await resolveCs3StreamsForTitle({
+          title: item.title,
+          year: item.year,
+          category: item.category,
+        }).catch(() => []);
+      }
+      if (foundSources.length > 0) {
+        const sorted = sortStreamSourcesByPreferredQuality(
+          sortSourcesByAudioPreference(
+            foundSources,
+            settings.audioPreference,
+            settings.preferredAudioLang
+          ),
+          settings.preferredQuality ?? "auto"
         );
         setSelectedSourceIdx(0);
         setDetail((prev) =>
@@ -640,6 +660,15 @@ export function MediaDetailDrawer() {
             detail.stremioType
           );
           epSources = resolved.sources;
+          if (epSources.length === 0 && hasNativeCloudStreamHost()) {
+            epSources = await resolveCs3StreamsForTitle({
+              title: item.title,
+              year: item.year,
+              category: item.category,
+              season: targetEp.seasonNumber,
+              episode: targetEp.episodeNumber,
+            }).catch(() => []);
+          }
         } catch (err) {
           pushToast("error", "Stream resolve failed", parseIpcError(err).message);
           return;
@@ -647,10 +676,13 @@ export function MediaDetailDrawer() {
           setResolvingEpKey(null);
         }
       }
-      epSources = sortSourcesByAudioPreference(
-        epSources,
-        settings.audioPreference,
-        settings.preferredAudioLang
+      epSources = sortStreamSourcesByPreferredQuality(
+        sortSourcesByAudioPreference(
+          epSources,
+          settings.audioPreference,
+          settings.preferredAudioLang
+        ),
+        settings.preferredQuality ?? "auto"
       );
       const src = epSources[0];
       if (!src) {
@@ -660,7 +692,8 @@ export function MediaDetailDrawer() {
       const opened = openInExternalAndroidPlayer(
         src.url,
         `${item.title} ${targetEp.episodeKey}`,
-        src.streamType
+        src.streamType,
+        src.headers
       );
       if (!opened) {
         pushToast("error", "External player unavailable");
@@ -671,6 +704,7 @@ export function MediaDetailDrawer() {
     const src = activeSource;
     let url = src?.url ?? item.streamUrl;
     let streamType = src?.streamType;
+    let headers = src?.headers;
     if (!url) {
       setResolvingPrimary(true);
       try {
@@ -681,13 +715,25 @@ export function MediaDetailDrawer() {
           undefined,
           detail.stremioType
         );
-        const sorted = sortSourcesByAudioPreference(
-          resolved.sources,
-          settings.audioPreference,
-          settings.preferredAudioLang
+        let foundSources = resolved.sources;
+        if (foundSources.length === 0 && hasNativeCloudStreamHost()) {
+          foundSources = await resolveCs3StreamsForTitle({
+            title: item.title,
+            year: item.year,
+            category: item.category,
+          }).catch(() => []);
+        }
+        const sorted = sortStreamSourcesByPreferredQuality(
+          sortSourcesByAudioPreference(
+            foundSources,
+            settings.audioPreference,
+            settings.preferredAudioLang
+          ),
+          settings.preferredQuality ?? "auto"
         );
         url = sorted[0]?.url;
         streamType = sorted[0]?.streamType;
+        headers = sorted[0]?.headers;
       } catch (err) {
         pushToast("error", "Stream resolve failed", parseIpcError(err).message);
         return;
@@ -699,7 +745,7 @@ export function MediaDetailDrawer() {
       pushToast("info", "No playable stream URL found yet");
       return;
     }
-    const opened = openInExternalAndroidPlayer(url, item.title, streamType);
+    const opened = openInExternalAndroidPlayer(url, item.title, streamType, headers);
     if (!opened) {
       pushToast("error", "External player unavailable");
     }

@@ -24,6 +24,7 @@ export interface ExtRepo {
   lastFetchedAt?: number | null;
   lastError?: string | null;
   extensionCount?: number;
+  enabled?: boolean;
 }
 
 export interface ExtCatalogEntry {
@@ -88,26 +89,69 @@ export interface ExtDomainOverrides {
   updatedAt?: number | null;
 }
 
-export function extGetDomainOverrides(): Promise<ExtDomainOverrides> {
-  return invoke<ExtDomainOverrides>("ext_get_domain_overrides");
+export async function extGetDomainOverrides(): Promise<ExtDomainOverrides> {
+  const res = await invoke<ExtDomainOverrides>("ext_get_domain_overrides");
+  if (hasNativeCloudStreamHost()) {
+    void cs3Invoke("setDomainOverrides", {
+      domainsJson: JSON.stringify(res.domains ?? {}),
+    }).catch(() => {});
+  }
+  return res;
 }
 
-export function extSaveDomainOverrides(
+export async function extSaveDomainOverrides(
   rawText: string,
   sourceUrl?: string | null
 ): Promise<ExtDomainOverrides> {
-  return invoke<ExtDomainOverrides>("ext_save_domain_overrides", {
+  const res = await invoke<ExtDomainOverrides>("ext_save_domain_overrides", {
     rawText,
     sourceUrl: sourceUrl ?? null,
   });
+  if (hasNativeCloudStreamHost()) {
+    void cs3Invoke("setDomainOverrides", {
+      domainsJson: JSON.stringify(res.domains ?? {}),
+    }).catch(() => {});
+  }
+  return res;
 }
 
-export function extImportDomainOverridesUrl(url: string): Promise<ExtDomainOverrides> {
-  return invoke<ExtDomainOverrides>("ext_import_domain_overrides_url", { url });
+export async function extImportDomainOverridesUrl(url: string): Promise<ExtDomainOverrides> {
+  const res = await invoke<ExtDomainOverrides>("ext_import_domain_overrides_url", { url });
+  if (hasNativeCloudStreamHost()) {
+    void cs3Invoke("setDomainOverrides", {
+      domainsJson: JSON.stringify(res.domains ?? {}),
+    }).catch(() => {});
+  }
+  return res;
 }
 
-export function extClearDomainOverrides(): Promise<ExtDomainOverrides> {
-  return invoke<ExtDomainOverrides>("ext_clear_domain_overrides");
+export async function extClearDomainOverrides(): Promise<ExtDomainOverrides> {
+  const res = await invoke<ExtDomainOverrides>("ext_clear_domain_overrides");
+  if (hasNativeCloudStreamHost()) {
+    void cs3Invoke("setDomainOverrides", { domainsJson: "{}" }).catch(() => {});
+  }
+  return res;
+}
+
+export interface Cs3BackupPayload {
+  repos: ExtRepo[];
+  installed: ExtInstalledEntry[];
+}
+
+export async function extExportCs3Backup(): Promise<Cs3BackupPayload | null> {
+  if (!hasNativeCloudStreamHost()) return null;
+  return cs3Invoke<Cs3BackupPayload>("exportBackup").catch(() => null);
+}
+
+export async function extImportCs3Backup(
+  payload: Cs3BackupPayload
+): Promise<{ reposRestored: number; pluginsRestored: number }> {
+  if (!hasNativeCloudStreamHost()) {
+    return { reposRestored: 0, pluginsRestored: 0 };
+  }
+  return cs3Invoke<{ reposRestored: number; pluginsRestored: number }>("importBackup", {
+    backupJson: JSON.stringify(payload),
+  }).catch(() => ({ reposRestored: 0, pluginsRestored: 0 }));
 }
 
 export interface NuvioPluginHealthEntry {
@@ -154,6 +198,7 @@ export interface ExtHomeItem {
   url: string;
   posterUrl: string;
   mediaType?: "movie" | "series" | "anime" | "live" | string;
+  isNsfw?: boolean;
 }
 
 export interface ExtHomeSection {
@@ -169,6 +214,9 @@ export interface ExtSearchPage {
 export interface ExtEpisode {
   name: string;
   url: string;
+  season?: number;
+  episode?: number;
+  dubStatus?: "sub" | "dub" | string;
 }
 
 export interface ExtDetail {
@@ -178,6 +226,7 @@ export interface ExtDetail {
   genres: string[];
   status: number | null;
   url: string;
+  mediaType?: "movie" | "series" | "anime" | "live" | string;
   episodes: ExtEpisode[];
 }
 
@@ -190,6 +239,7 @@ export interface ExtSubtitle {
 export interface ExtVideoSource {
   url: string;
   quality: string;
+  streamType?: "hls" | "dash" | "mp4" | string;
   headers: Record<string, string>;
   subtitles: ExtSubtitle[];
 }
@@ -273,6 +323,17 @@ export async function extListRepos(): Promise<ExtRepo[]> {
   const cs3Repos = await cs3Invoke<ExtRepo[]>("listRepos").catch(() => [] as ExtRepo[]);
   const migrated = await migrateMisplacedCs3Repos(rustRepos, cs3Repos);
   return dedupeExtRepos(migrated.rustRepos, migrated.cs3Repos);
+}
+
+export async function extToggleRepo(url: string, enabled: boolean): Promise<ExtRepo> {
+  if (hasNativeCloudStreamHost()) {
+    try {
+      return await cs3Invoke<ExtRepo>("toggleRepo", { url, enabled });
+    } catch {
+      return invoke<ExtRepo>("ext_toggle_repo", { url, enabled });
+    }
+  }
+  return invoke<ExtRepo>("ext_toggle_repo", { url, enabled });
 }
 
 export async function extRemoveRepo(url: string): Promise<void> {

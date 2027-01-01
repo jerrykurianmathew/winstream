@@ -12,6 +12,8 @@ import {
   Settings,
   User,
 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { EXT_UPDATE_COUNT_EVENT, getExtensionUpdateCount } from "../lib/homePreferences";
 import { isAndroidPlatform } from "../lib/platform";
 import { useAppActivity, useAppStore } from "../store/useAppStore";
 import { useSyncStore } from "../store/useSyncStore";
@@ -54,6 +56,13 @@ export function Sidebar() {
     syncStatus,
     setSyncModalOpen,
   } = useSyncStore();
+  const [extUpdateCount, setExtUpdateCount] = useState<number>(() => getExtensionUpdateCount());
+
+  useEffect(() => {
+    const syncCount = () => setExtUpdateCount(getExtensionUpdateCount());
+    window.addEventListener(EXT_UPDATE_COUNT_EVENT, syncCount);
+    return () => window.removeEventListener(EXT_UPDATE_COUNT_EVENT, syncCount);
+  }, []);
 
   return (
     <aside
@@ -118,7 +127,12 @@ export function Sidebar() {
                   active ? "text-indigo-400" : "text-[#a1a1aa] group-hover:text-[#fafafa]"
                 }`}
               />
-              {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+              {!sidebarCollapsed && <span className="flex-1 truncate text-left">{item.label}</span>}
+              {!sidebarCollapsed && item.id === "extensions" && extUpdateCount > 0 && (
+                <span className="rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                  {extUpdateCount}
+                </span>
+              )}
             </button>
           );
         })}

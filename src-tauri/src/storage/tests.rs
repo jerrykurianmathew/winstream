@@ -983,3 +983,125 @@ use super::*;
         db.clear_all_nuvio_plugin_health().expect("clear all");
         assert!(db.load_nuvio_plugin_health().expect("load empty").is_empty());
     }
+
+    #[test]
+    fn prunes_unreferenced_search_cache_while_preserving_favorites_and_history() {
+        let db = Database::open_in_memory().expect("db");
+        let repo_json = r#"{
+          "repoVersion": 1,
+          "id": "cache-test-repo",
+          "name": "Cache Test Repo",
+          "items": [
+            {
+              "id": "home-item",
+              "title": "Home Item",
+              "category": "movies",
+              "quality": "1080p",
+              "aspectRatio": "2:3",
+              "section": "Popular Movies",
+              "streamUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+              "streamType": "hls"
+            }
+          ]
+        }"#;
+        let repo: PluginRepository = serde_json::from_str(repo_json).expect("parse repo");
+        db.add_parsed_repository(&repo, "stremio", None, repo_json)
+            .expect("add repo");
+
+        let mk_search_item = |id: &str, title: &str| MediaItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            category: MediaCategory::Movies,
+            stream_url: None,
+            stream_type: Some(StreamType::Hls),
+            quality: QualityBadge::Fhd1080p,
+            sources: None,
+            seasons: None,
+            poster_url: None,
+            aspect_ratio: AspectRatio::Poster,
+            description: None,
+            year: Some(2024),
+            duration_label: None,
+            external_ids: None,
+            section: None,
+            backdrop_url: None,
+            rating: None,
+            genres: Vec::new(),
+            audio_languages: Vec::new(),
+            stremio_type: Some("movie".to_string()),
+        };
+
+        let entries = vec![
+            ("cache-test-repo".to_string(), "Cache Test Repo".to_string(), mk_search_item("s1", "Search 1")),
+            ("cache-test-repo".to_string(), "Cache Test Repo".to_string(), mk_search_item("s2", "Search 2")),
+            ("cache-test-repo".to_string(), "Cache Test Repo".to_string(), mk_search_item("s3", "Search 3")),
+            ("cache-test-repo".to_string(), "Cache Test Repo".to_string(), mk_search_item("s4", "Search 4")),
+        ];
+        db.upsert_search_catalog_items(&entries).expect("upsert search");
+
+        // Favorite s1 and add watch history for s2
+        assert!(db.toggle_favorite("cache-test-repo", "s1").expect("fav s1"));
+        db.record_history_launch(
+            "cache-test-repo",
+            "s2",
+            None,
+            "Search 2",
+            None,
+            "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+            StreamType::Hls,
+            &QualityBadge::Fhd1080p,
+            MediaCategory::Movies,
+            None,
+            30.0,
+        )
+        .expect("history s2");
+
+        // Keep only 1 unreferenced search cache row (s4 kept, s3 pruned; s1 & s2 protected)
+        let pruned = db.prune_search_cache(1).expect("prune 1");
+        assert_eq!(pruned, 1);
+        assert!(db.get_media_detail("cache-test-repo", "s1").is_ok());
+        assert!(db.get_media_detail("cache-test-repo", "s2").is_ok());
+        assert!(db.get_media_detail("cache-test-repo", "s4").is_ok());
+        assert!(db.get_media_detail("cache-test-repo", "s3").is_err());
+
+        // Clear all transient caches -> removes s4 + external_id_cache, keeps home-item, s1, s2
+        db.set_external_cache("meta:movie:test:0", "{}", 1000)
+            .expect("set ext cache");
+        let cleared = db.clear_transient_caches().expect("clear transient");
+        assert_eq!(cleared, 2);
+        assert!(db.get_media_detail("cache-test-repo", "home-item").is_ok());
+        assert!(db.get_media_detail("cache-test-repo", "s1").is_ok());
+        assert!(db.get_media_detail("cache-test-repo", "s2").is_ok());
+        assert!(db.get_media_detail("cache-test-repo", "s4").is_err());
+    }
+
+    #[test]
+    fn settings_round_trip_clamps_manual_skip_secs() {
+        let db = Database::open_in_memory().expect("db");
+        let defaults = db.get_settings().expect("defaults");
+        assert_eq!(defaults.manual_skip_secs, 85);
+
+        let updated = db
+            .update_settings(AppSettingsPatch {
+                manual_skip_secs: Some(90),
+                ..Default::default()
+            })
+            .expect("set 90");
+        assert_eq!(updated.manual_skip_secs, 90);
+
+        let clamped_low = db
+            .update_settings(AppSettingsPatch {
+                manual_skip_secs: Some(3),
+                ..Default::default()
+            })
+            .expect("clamp low");
+        assert_eq!(clamped_low.manual_skip_secs, 15);
+
+        let clamped_high = db
+            .update_settings(AppSettingsPatch {
+                manual_skip_secs: Some(999),
+                ..Default::default()
+            })
+            .expect("clamp high");
+        assert_eq!(clamped_high.manual_skip_secs, 300);
+    }

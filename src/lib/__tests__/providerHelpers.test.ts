@@ -61,6 +61,8 @@ describe("providerHelpers", () => {
 
     expect(isLiveMediaItem({ mediaType: "live" })).toBe(true);
     expect(isLiveMediaItem({ mediaType: "movie", section: "Live News" })).toBe(true);
+    expect(isLiveMediaItem({ mediaType: "movie", section: "Live Action" })).toBe(false);
+    expect(isLiveMediaItem({ mediaType: "movie", section: "Alive" })).toBe(false);
     expect(isLiveMediaItem({ mediaType: "movie", section: "Popular" })).toBe(false);
   });
 

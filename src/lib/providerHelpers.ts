@@ -85,7 +85,9 @@ export function isLiveMediaItem(
   item: Pick<ProviderMediaItem, "mediaType" | "section">
 ): boolean {
   if (item.mediaType.toLowerCase() === "live") return true;
-  return item.section?.toLowerCase().includes("live") ?? false;
+  const section = item.section?.trim() ?? "";
+  if (!section || /\blive[\s-]*action\b/i.test(section)) return false;
+  return /\blive\b/i.test(section) || /\biptv\b/i.test(section);
 }
 
 export function pruneByActiveIds<T>(

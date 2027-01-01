@@ -1,8 +1,10 @@
 import { ExternalLink, Film, Loader2, Play, Search, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { resolveCs3StreamsForTitle } from "../lib/cloudstreamAndroid";
+import { sortStreamSourcesByPreferredQuality } from "../lib/features";
 import { isAndroidPlatform } from "../lib/platform";
 import { resolveCrossSourceStreams } from "../lib/tauri";
+import { useAppStore } from "../store/useAppStore";
 import type { MediaCategory, StreamSource } from "../types/media";
 
 interface CrossSourceFallbackBoxProps {
@@ -36,6 +38,7 @@ export function CrossSourceFallbackBox({
   onPlaySource,
   onSearchOtherSources,
 }: CrossSourceFallbackBoxProps) {
+  const { settings } = useAppStore();
   const [loading, setLoading] = useState(false);
   const [checked, setChecked] = useState(false);
   const [sources, setSources] = useState<StreamSource[]>([]);
@@ -88,8 +91,12 @@ export function CrossSourceFallbackBox({
       };
       if (cs3Res.status === "fulfilled") pushUnique(cs3Res.value);
       if (rustRes.status === "fulfilled") pushUnique(rustRes.value);
-      setSources(merged);
-      if (merged.length === 0 && rustRes.status === "rejected" && cs3Res.status === "rejected") {
+      const sorted = sortStreamSourcesByPreferredQuality(
+        merged,
+        settings.preferredQuality ?? "auto"
+      );
+      setSources(sorted);
+      if (sorted.length === 0 && rustRes.status === "rejected" && cs3Res.status === "rejected") {
         setErrorMsg(
           rustRes.reason instanceof Error ? rustRes.reason.message : String(rustRes.reason)
         );

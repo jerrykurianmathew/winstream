@@ -433,6 +433,21 @@ impl ExtensionManager {
         }
     }
 
+    pub fn clear_all_runtime_caches(&self) {
+        if let Ok(mut sc) = self.search_cache.lock() {
+            sc.clear();
+        }
+        if let Ok(mut dc) = self.detail_cache.lock() {
+            dc.clear();
+        }
+        if let Ok(mut nc) = self.nuvio_stream_cache.lock() {
+            nc.clear();
+        }
+        if let Ok(mut dh) = self.dead_stream_hosts.lock() {
+            dh.clear();
+        }
+    }
+
     pub fn get_nuvio_health_snapshot(&self) -> HashMap<String, NuvioPluginHealth> {
         self.nuvio_health
             .lock()
@@ -689,6 +704,7 @@ impl ExtensionManager {
             last_fetched_at: Some(chrono::Utc::now().timestamp_millis()),
             last_error: None,
             extension_count: parsed.entries.len(),
+            enabled: true,
         };
         repos.retain(|r| r.url != valid_url);
         repos.push(repo.clone());
@@ -722,6 +738,29 @@ impl ExtensionManager {
                 message: err,
             }),
         }
+    }
+
+    pub fn toggle_repo(&self, url: String, enabled: bool) -> Result<ExtRepo, String> {
+        let clean = url.trim();
+        let mut repos = self.list_repos();
+        let idx = repos
+            .iter()
+            .position(|r| r.url.trim().eq_ignore_ascii_case(clean))
+            .ok_or_else(|| format!("Extension repository not found: {clean}"))?;
+        repos[idx].enabled = enabled;
+        if enabled {
+            repos[idx].last_error = None;
+        }
+        let updated = repos[idx].clone();
+        self.write_json_atomic(&self.repos_file, &repos)?;
+        if !enabled {
+            let repo_url = updated.url.clone();
+            if let Ok(mut cache) = self.catalog_cache.lock() {
+                cache.retain(|entry| !entry.repo_url.trim().eq_ignore_ascii_case(repo_url.trim()));
+                let _ = self.write_json_atomic(&self.catalog_cache_file, &*cache);
+            }
+        }
+        Ok(updated)
     }
 
     pub fn remove_repo(&self, url: String) -> Result<(), String> {
@@ -798,9 +837,10 @@ impl ExtensionManager {
 
     pub async fn fetch_catalog(&self) -> Result<Vec<ExtCatalogEntry>, String> {
         let mut repos = self.list_repos();
-        if repos.is_empty() {
+        if repos.is_empty() || !repos.iter().any(|r| r.enabled) {
             if let Ok(mut cache) = self.catalog_cache.lock() {
                 cache.clear();
+                let _ = self.write_json_atomic(&self.catalog_cache_file, &*cache);
             }
             return Ok(Vec::new());
         }
@@ -810,9 +850,12 @@ impl ExtensionManager {
             .map(|e| (e.id.clone(), e))
             .collect();
 
-        // Fetch all repositories concurrently
+        // Fetch only enabled repositories concurrently
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, repo) in repos.iter().enumerate() {
+            if !repo.enabled {
+                continue;
+            }
             let http = self.http.clone();
             let repo_url = repo.url.clone();
             join_set.spawn(async move {
@@ -1214,6 +1257,7 @@ impl ExtensionManager {
                 last_fetched_at: None,
                 last_error: None,
                 extension_count: 0,
+                enabled: true,
             });
             added += 1;
         }
@@ -1241,6 +1285,7 @@ impl ExtensionManager {
                 last_fetched_at: None,
                 last_error: None,
                 extension_count: 0,
+                enabled: true,
             });
             changed = true;
         }
@@ -1774,6 +1819,7 @@ mod tests {
                 last_fetched_at: None,
                 last_error: None,
                 extension_count: 0,
+                enabled: true,
             },
             ExtRepo {
                 url: "https://secondary.example/manifest.json".to_string(),
@@ -1782,6 +1828,7 @@ mod tests {
                 last_fetched_at: None,
                 last_error: None,
                 extension_count: 0,
+                enabled: true,
             },
         ];
         let mk_entry = |ver: &str, url: &str| ParsedRepoEntry {
@@ -1818,5 +1865,47 @@ mod tests {
         let picked = merged.get("nuvio-demo").expect("merged entry");
         assert_eq!(picked.version, "1.0.3");
         assert_eq!(picked.repo_url, "https://primary.example/manifest.json");
+    }
+
+    #[tokio::test]
+    async fn toggle_repo_disables_repo_prunes_cache_and_skips_fetch() {
+        let dir = std::env::temp_dir().join(format!("ws_ext_toggle_{}", uuid::Uuid::new_v4()));
+        let mgr = ExtensionManager::new(&dir).expect("init manager");
+        let repo_url = "https://example.com/owner/repo/anime_index.json".to_string();
+        mgr.import_repo_urls(std::slice::from_ref(&repo_url))
+            .expect("import repo");
+
+        if let Ok(mut cache) = mgr.catalog_cache.lock() {
+            cache.push(ExtCatalogEntry {
+                id: "ext-1".to_string(),
+                name: "Sample Ext".to_string(),
+                version: "1.0.0".to_string(),
+                lang: "en".to_string(),
+                icon_url: String::new(),
+                source_code_url: "https://example.com/owner/repo/ext.js".to_string(),
+                base_url: String::new(),
+                is_nsfw: false,
+                has_cloudflare: false,
+                repo_url: repo_url.clone(),
+                installed: false,
+                installed_version: None,
+                update_available: false,
+                kind: EXT_KIND_MANGAYOMI.to_string(),
+                description: String::new(),
+                supported_types: Vec::new(),
+            });
+        }
+
+        let disabled = mgr.toggle_repo(repo_url.clone(), false).expect("disable repo");
+        assert!(!disabled.enabled);
+        assert!(mgr.catalog_cache.lock().expect("cache lock").is_empty());
+
+        let fetched = mgr.fetch_catalog().await.expect("fetch with all disabled");
+        assert!(fetched.is_empty());
+
+        let reenabled = mgr.toggle_repo(repo_url, true).expect("re-enable repo");
+        assert!(reenabled.enabled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

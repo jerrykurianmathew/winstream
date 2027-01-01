@@ -13,6 +13,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import {
   checkForUpdates,
+  clearMetadataCache,
   clearRecentLogs,
   clearTmdbApiKey,
   exportDiagnosticsReport,
@@ -28,9 +29,17 @@ import {
 } from "../lib/features";
 import {
   HOME_PREFS_UPDATED_EVENT,
+  clearCachedExtHomeFeeds,
+  clearCachedHomeFeeds,
   getHideNsfw,
   setHideNsfw as persistHideNsfw,
 } from "../lib/homePreferences";
+import {
+  extExportCs3Backup,
+  extImportCs3Backup,
+  notifyExtensionsUpdated,
+  type Cs3BackupPayload,
+} from "../types/extensions";
 import { LANGUAGE_PREFERENCE_OPTIONS } from "../lib/languages";
 import { exportReposBackup, parseIpcError, testDnsMode } from "../lib/tauri";
 import { useAppActivity, useAppStore } from "../store/useAppStore";
@@ -50,6 +59,7 @@ const QUALITY_PREF_OPTIONS = [
   { id: "720p", label: "720p HD" },
   { id: "sd", label: "SD / 480p (Data Saver)" },
 ];
+const MANUAL_SKIP_OPTIONS = [60, 75, 85, 90, 120];
 
 export function SettingsView() {
   const {
@@ -89,6 +99,7 @@ export function SettingsView() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [tmdbStatus, setTmdbStatus] = useState<TmdbConfigStatus>({
     configured: false,
@@ -147,7 +158,20 @@ export function SettingsView() {
 
   const handleExportFullBackup = async () => {
     try {
-      const jsonText = await exportFullBackup();
+      const [rawText, cs3Backup] = await Promise.all([
+        exportFullBackup(),
+        extExportCs3Backup(),
+      ]);
+      let jsonText = rawText;
+      if (cs3Backup && (cs3Backup.repos.length > 0 || cs3Backup.installed.length > 0)) {
+        try {
+          const parsed = JSON.parse(rawText) as Record<string, unknown>;
+          parsed.cs3Backup = cs3Backup;
+          jsonText = JSON.stringify(parsed, null, 2);
+        } catch {
+          // Keep original backup text if parsing fails
+        }
+      }
       const blob = new Blob([jsonText], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -155,7 +179,12 @@ export function SettingsView() {
       anchor.download = "winstream-full-backup.json";
       anchor.click();
       URL.revokeObjectURL(url);
-      pushToast("success", "Exported full backup (repos, providers, history, playlists)");
+      pushToast(
+        "success",
+        cs3Backup
+          ? "Exported full backup (including CloudStream .cs3 plugins)"
+          : "Exported full backup (repos, providers, history, playlists)"
+      );
     } catch (err) {
       pushToast("error", "Full backup failed", parseIpcError(err).message);
     }
@@ -169,6 +198,19 @@ export function SettingsView() {
     try {
       const rawJson = await file.text();
       const summary = await importFullBackup(rawJson);
+      let cs3Summary = { reposRestored: 0, pluginsRestored: 0 };
+      try {
+        const parsed = JSON.parse(rawJson) as { cs3Backup?: Cs3BackupPayload };
+        if (parsed.cs3Backup) {
+          cs3Summary = await extImportCs3Backup(parsed.cs3Backup);
+          if (cs3Summary.reposRestored > 0 || cs3Summary.pluginsRestored > 0) {
+            clearCachedExtHomeFeeds();
+            notifyExtensionsUpdated();
+          }
+        }
+      } catch {
+        // Ignore optional cs3Backup parse errors
+      }
       await refreshAll();
       if (syncSession && activeSyncProfile) {
         void syncActiveProfile();
@@ -180,6 +222,12 @@ export function SettingsView() {
       if (summary.extensionReposRestored && summary.extensionReposRestored > 0) {
         extras.push(`${summary.extensionReposRestored} ext repo(s)`);
       }
+      if (cs3Summary.reposRestored > 0) {
+        extras.push(`${cs3Summary.reposRestored} CS3 repo(s)`);
+      }
+      if (cs3Summary.pluginsRestored > 0) {
+        extras.push(`${cs3Summary.pluginsRestored} CS3 plugin(s)`);
+      }
       const baseMsg = `${summary.repositoriesRestored} repo(s), ${summary.historyRestored} history, ${summary.playlistsRestored} playlist item(s)`;
       pushToast(
         "success",
@@ -190,6 +238,27 @@ export function SettingsView() {
       pushToast("error", "Restore failed", parseIpcError(err).message);
     } finally {
       setRestoringBackup(false);
+    }
+  };
+
+  const handleClearMetadataCache = async () => {
+    setClearingCache(true);
+    try {
+      const res = await clearMetadataCache();
+      clearCachedHomeFeeds();
+      clearCachedExtHomeFeeds();
+      await refreshAll();
+      pushToast(
+        "success",
+        "Cleared metadata & stream caches",
+        res.removedDbRows > 0
+          ? `Removed ${res.removedDbRows} cached database entries`
+          : "All in-memory & feed caches refreshed"
+      );
+    } catch (err) {
+      pushToast("error", "Failed to clear cache", parseIpcError(err).message);
+    } finally {
+      setClearingCache(false);
     }
   };
 
@@ -591,6 +660,30 @@ export function SettingsView() {
             </div>
           </div>
 
+          <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+            <label className="space-y-1.5">
+              <span className="block text-[12px] font-medium text-[#fafafa]">
+                Manual Skip Intro Step
+              </span>
+              <select
+                aria-label="Manual skip intro seconds"
+                value={settings.manualSkipSecs || 85}
+                onChange={(e) => {
+                  const secs = Number(e.target.value);
+                  void saveSettings({ manualSkipSecs: secs });
+                  pushToast("info", `Manual skip button set to +${secs}s`);
+                }}
+                className="h-9 w-full rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-[12px] text-[#fafafa] tabular-nums focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              >
+                {MANUAL_SKIP_OPTIONS.map((secs) => (
+                  <option key={secs} value={secs}>
+                    +{secs} seconds{secs === 85 ? " (Standard Intro)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
           <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 py-2.5">
             <div className="min-w-0">
               <span className="block text-[12px] font-medium text-[#fafafa]">
@@ -978,6 +1071,15 @@ export function SettingsView() {
               onChange={(e) => void handleRestoreBackupFile(e)}
               className="hidden"
             />
+            <button
+              type="button"
+              disabled={clearingCache}
+              onClick={() => void handleClearMetadataCache()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#111114] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-60"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-amber-300" />
+              <span>{clearingCache ? "Clearing..." : "Clear Cache"}</span>
+            </button>
             <button
               type="button"
               disabled={restoringBackup}

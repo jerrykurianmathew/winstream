@@ -12,6 +12,7 @@
 import {
   hasNativeAndroidPlayer,
   launchNativeAndroidPlayer,
+  type AndroidPlayerPayload,
 } from "../lib/androidPlayer";
 import {
   formatEpisodeBadge,
@@ -21,7 +22,11 @@ import {
   providerQualityRank,
   resolveEpisodeStreamSources,
 } from "../lib/episodeStreams";
-import { fetchSkipTimes, markEpisodeWatched } from "../lib/features";
+import {
+  markEpisodeWatched,
+  resolveSkipIntervals,
+  sortStreamSourcesByPreferredQuality,
+} from "../lib/features";
 import { isWindowsPlatform } from "../lib/platform";
 import { cleanSearchTitle } from "../lib/contentFilter";
 import { parseSeasonEpisodeKey, resolveHistoryDetailTarget } from "../lib/historyDetail";
@@ -282,6 +287,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferredSubtitleLang: "en",
   preferredQuality: "auto",
   autoSkipIntro: false,
+  manualSkipSecs: 85,
   dnsMode: "system",
 };
 
@@ -565,8 +571,8 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     [languageCatalogPool]
   );
   const untaggedLanguageCount = useMemo(
-    () => countUntaggedItems(languageCatalogPool),
-    [languageCatalogPool]
+    () => countUntaggedItems(rawCatalog),
+    [rawCatalog]
   );
 
   const catalog = useMemo(
@@ -793,7 +799,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const playStreamRequest = useCallback(
     async (request: PlayRequest, options?: PlayOptions) => {
-      const useExternal = Boolean(options?.forceExternal || settings.defaultPlayer === "mpv");
+      const isDashStream = /\.mpd($|\?)/i.test(request.streamUrl);
+      const useExternal = Boolean(
+        options?.forceExternal ||
+          settings.defaultPlayer === "mpv" ||
+          (isDashStream && !hasNativeAndroidPlayer() && !isWindowsPlatform() && mpvStatus.found)
+      );
       const currentBadge = request.episodeKey
         ? formatEpisodeBadge({
             episodeKey: request.episodeKey,
@@ -827,13 +838,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         if (hasNativeAndroidPlayer()) {
           void recordPlaybackStart(request).catch(() => {});
 
-          const episodes = normalizeEpisodeOrder(options?.episodes ?? []);
+          let sessionEpisodes = normalizeEpisodeOrder(options?.episodes ?? []);
           const currentEpIdx = request.episodeKey
-            ? episodes.findIndex((e) => e.episodeKey === request.episodeKey)
+            ? sessionEpisodes.findIndex((e) => e.episodeKey === request.episodeKey)
             : -1;
           const nextEp =
-            currentEpIdx >= 0 && currentEpIdx + 1 < episodes.length
-              ? episodes[currentEpIdx + 1]
+            currentEpIdx >= 0 && currentEpIdx + 1 < sessionEpisodes.length
+              ? sessionEpisodes[currentEpIdx + 1]
               : undefined;
 
           const sourceList = options?.sources && options.sources.length > 0 ? options.sources : [];
@@ -878,59 +889,228 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           setLaunchingPlayback(null);
           setPlayingItemId(null);
 
-          const malId = request.externalIds?.malId;
-          const skipIntervals =
-            malId && request.episodeNumber
-              ? await Promise.race([
-                  fetchSkipTimes(malId, request.episodeNumber).catch(() => []),
-                  new Promise<[]>((resolve) => window.setTimeout(() => resolve([]), 1500)),
-                ])
-              : [];
+          const skipIntervals = await Promise.race([
+            resolveSkipIntervals({
+              malId: request.externalIds?.malId,
+              imdbId: request.externalIds?.imdbId,
+              tmdbId: request.externalIds?.tmdbId,
+              title: request.title,
+              category: request.category,
+              seasonNumber: request.seasonNumber,
+              episodeNumber: request.episodeNumber,
+            }).catch(() => []),
+            new Promise<[]>((resolve) => window.setTimeout(() => resolve([]), 1500)),
+          ]);
 
-          const result = await launchNativeAndroidPlayer({
-            title: request.title,
-            episodeKey: request.episodeKey,
-            episodeBadge: currentBadge ?? undefined,
-            episodeTitle: request.episodeTitle,
-            pluginName: request.pluginName,
-            resumeSecs: request.resumeSecs,
-            scrobbleThreshold: settings.scrobbleThreshold,
-            hasNextEpisode: Boolean(nextEp),
-            nextEpisodeKey: nextEp?.episodeKey,
-            nextEpisodeLabel: nextEp ? `Next (${formatEpisodeBadge(nextEp)})` : undefined,
-            selectedSourceIndex: selectedIdx,
-            preferredAudioLang: settings.preferredAudioLang,
-            preferredSubtitleLang: settings.preferredSubtitleLang,
-            audioPreference: settings.audioPreference,
-            autoSkipIntro: settings.autoSkipIntro,
-            skipIntervals: skipIntervals.map((sk) => ({
-              label: sk.label,
-              startSecs: sk.startSecs,
-              endSecs: sk.endSecs,
-            })),
-            sources: payloadSources,
-            episodes: episodes.map((ep) => ({
-              episodeKey: ep.episodeKey,
-              displayLabel: formatEpisodeBadge(ep),
-              title: ep.title,
-              completed: ep.completed,
-              positionSecs: ep.positionSecs,
-              durationSecs: ep.durationSecs,
-            })),
-          });
+          window.__onAndroidEpisodeProgress = (prog) => {
+            const epMatch = sessionEpisodes.find((e) => e.episodeKey === prog.episodeKey);
+            sessionEpisodes = sessionEpisodes.map((ep) =>
+              ep.episodeKey === prog.episodeKey
+                ? {
+                    ...ep,
+                    positionSecs: Math.max(0, prog.positionSecs),
+                    durationSecs: Math.max(ep.durationSecs, Math.max(0, prog.durationSecs)),
+                    completed: ep.completed || prog.completed,
+                  }
+                : ep
+            );
+            void reportPlaybackProgress({
+              pluginId: request.pluginId,
+              itemId: request.itemId,
+              episodeKey: prog.episodeKey,
+              title: request.title,
+              category: request.category,
+              seasonNumber: epMatch?.seasonNumber ?? request.seasonNumber,
+              episodeNumber: epMatch?.episodeNumber ?? request.episodeNumber,
+              positionSecs: Math.max(0, prog.positionSecs),
+              durationSecs: Math.max(0, prog.durationSecs),
+              paused: !prog.completed,
+              ended: prog.completed,
+              externalIds: request.externalIds,
+            }).catch(() => {});
+          };
+
+          window.__resolveAndroidEpisodePayload = (reqId: string, targetEpKey: string) => {
+            void (async () => {
+              const deliver = window.WinStreamAndroid?.deliverEpisodePayload?.bind(
+                window.WinStreamAndroid
+              );
+              if (!deliver) return;
+              const epIdx = sessionEpisodes.findIndex((e) => e.episodeKey === targetEpKey);
+              const targetEp = epIdx >= 0 ? sessionEpisodes[epIdx] : undefined;
+              if (!targetEp) {
+                deliver(reqId, false, "Episode not found");
+                return;
+              }
+              try {
+                let nextSources = await resolveEpisodeStreamSources({
+                  pluginId: request.pluginId,
+                  pluginName: request.pluginName,
+                  itemId: request.itemId,
+                  category: request.category,
+                  episode: targetEp,
+                  stremioType: options?.stremioType,
+                });
+                nextSources = sortStreamSourcesByPreferredQuality(
+                  sortSourcesByAudioPreference(
+                    nextSources,
+                    settings.audioPreference,
+                    settings.preferredAudioLang
+                  ),
+                  settings.preferredQuality
+                );
+                const firstSrc = nextSources[0];
+                if (!firstSrc) {
+                  deliver(reqId, false, "No playable streams found");
+                  return;
+                }
+                const nextSkipIntervals = await Promise.race([
+                  resolveSkipIntervals({
+                    malId: request.externalIds?.malId,
+                    imdbId: request.externalIds?.imdbId,
+                    tmdbId: request.externalIds?.tmdbId,
+                    title: request.title,
+                    category: request.category,
+                    seasonNumber: targetEp.seasonNumber,
+                    episodeNumber: targetEp.episodeNumber,
+                  }).catch(() => []),
+                  new Promise<[]>((resolve) => window.setTimeout(() => resolve([]), 1500)),
+                ]);
+                const afterEp =
+                  epIdx + 1 < sessionEpisodes.length ? sessionEpisodes[epIdx + 1] : undefined;
+                const badge = formatEpisodeBadge(targetEp);
+                const resume =
+                  !targetEp.completed && targetEp.positionSecs >= 10
+                    ? targetEp.positionSecs
+                    : undefined;
+                void recordPlaybackStart({
+                  ...request,
+                  episodeKey: targetEp.episodeKey,
+                  episodeTitle: targetEp.title,
+                  seasonNumber: targetEp.seasonNumber,
+                  episodeNumber: targetEp.episodeNumber,
+                  streamUrl: firstSrc.url,
+                  streamType: firstSrc.streamType,
+                  quality: firstSrc.quality,
+                  headers: firstSrc.headers,
+                  subtitles: firstSrc.subtitles,
+                  resumeSecs: resume,
+                }).catch(() => {});
+
+                const epPayload: AndroidPlayerPayload = {
+                  title: request.title,
+                  episodeKey: targetEp.episodeKey,
+                  episodeBadge: badge,
+                  episodeTitle: targetEp.title,
+                  pluginName: request.pluginName,
+                  resumeSecs: resume,
+                  scrobbleThreshold: settings.scrobbleThreshold,
+                  hasNextEpisode: Boolean(afterEp),
+                  nextEpisodeKey: afterEp?.episodeKey,
+                  nextEpisodeLabel: afterEp ? `Next (${formatEpisodeBadge(afterEp)})` : undefined,
+                  selectedSourceIndex: 0,
+                  preferredAudioLang: settings.preferredAudioLang,
+                  preferredSubtitleLang: settings.preferredSubtitleLang,
+                  audioPreference: settings.audioPreference,
+                  autoSkipIntro: settings.autoSkipIntro,
+                  manualSkipSecs: settings.manualSkipSecs,
+                  imdbId: request.externalIds?.imdbId,
+                  category: request.category,
+                  seasonNumber: targetEp.seasonNumber,
+                  episodeNumber: targetEp.episodeNumber,
+                  skipIntervals: nextSkipIntervals.map((sk) => ({
+                    label: sk.label,
+                    startSecs: sk.startSecs,
+                    endSecs: sk.endSecs,
+                  })),
+                  sources: nextSources.map((src) => ({
+                    url: src.url,
+                    label: src.label,
+                    quality: src.quality,
+                    streamType: src.streamType,
+                    headers: src.headers ?? request.headers,
+                    subtitles: (src.subtitles ?? []).map((sub) => ({
+                      url: sub.url,
+                      label: sub.label,
+                      lang: sub.lang ?? "",
+                    })),
+                  })),
+                  episodes: sessionEpisodes.map((ep) => ({
+                    episodeKey: ep.episodeKey,
+                    displayLabel: formatEpisodeBadge(ep),
+                    title: ep.title,
+                    completed: ep.completed,
+                    positionSecs: ep.positionSecs,
+                    durationSecs: ep.durationSecs,
+                  })),
+                };
+                deliver(reqId, true, JSON.stringify(epPayload));
+              } catch (err) {
+                deliver(reqId, false, parseIpcError(err).message);
+              }
+            })();
+          };
+
+          let result;
+          try {
+            result = await launchNativeAndroidPlayer({
+              title: request.title,
+              episodeKey: request.episodeKey,
+              episodeBadge: currentBadge ?? undefined,
+              episodeTitle: request.episodeTitle,
+              pluginName: request.pluginName,
+              resumeSecs: request.resumeSecs,
+              scrobbleThreshold: settings.scrobbleThreshold,
+              hasNextEpisode: Boolean(nextEp),
+              nextEpisodeKey: nextEp?.episodeKey,
+              nextEpisodeLabel: nextEp ? `Next (${formatEpisodeBadge(nextEp)})` : undefined,
+              selectedSourceIndex: selectedIdx,
+              preferredAudioLang: settings.preferredAudioLang,
+              preferredSubtitleLang: settings.preferredSubtitleLang,
+              audioPreference: settings.audioPreference,
+              autoSkipIntro: settings.autoSkipIntro,
+              manualSkipSecs: settings.manualSkipSecs,
+              imdbId: request.externalIds?.imdbId,
+              category: request.category,
+              seasonNumber: request.seasonNumber,
+              episodeNumber: request.episodeNumber,
+              skipIntervals: skipIntervals.map((sk) => ({
+                label: sk.label,
+                startSecs: sk.startSecs,
+                endSecs: sk.endSecs,
+              })),
+              sources: payloadSources,
+              episodes: sessionEpisodes.map((ep) => ({
+                episodeKey: ep.episodeKey,
+                displayLabel: formatEpisodeBadge(ep),
+                title: ep.title,
+                completed: ep.completed,
+                positionSecs: ep.positionSecs,
+                durationSecs: ep.durationSecs,
+              })),
+            });
+          } finally {
+            window.__onAndroidEpisodeProgress = undefined;
+            window.__resolveAndroidEpisodePayload = undefined;
+          }
 
           if (result.error) {
             pushToast("error", "Native player error", result.error);
           }
 
+          const finalEpKey = result.finalEpisodeKey || request.episodeKey;
+          const finalEpObj = finalEpKey
+            ? sessionEpisodes.find((e) => e.episodeKey === finalEpKey)
+            : undefined;
+
           void reportPlaybackProgress({
             pluginId: request.pluginId,
             itemId: request.itemId,
-            episodeKey: request.episodeKey,
+            episodeKey: finalEpKey,
             title: request.title,
             category: request.category,
-            seasonNumber: request.seasonNumber,
-            episodeNumber: request.episodeNumber,
+            seasonNumber: finalEpObj?.seasonNumber ?? request.seasonNumber,
+            episodeNumber: finalEpObj?.episodeNumber ?? request.episodeNumber,
             positionSecs: Math.max(0, result.positionSecs),
             durationSecs: Math.max(0, result.durationSecs),
             paused: !result.completed,
@@ -942,8 +1122,8 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
               window.setTimeout(() => void refreshAll(), 60);
             });
 
-          const updatedEpisodes = episodes.map((ep) =>
-            request.episodeKey && ep.episodeKey === request.episodeKey
+          const updatedEpisodes = sessionEpisodes.map((ep) =>
+            finalEpKey && ep.episodeKey === finalEpKey
               ? {
                   ...ep,
                   positionSecs: Math.max(0, result.positionSecs),
@@ -1057,7 +1237,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       settings.audioPreference,
       settings.autoSkipIntro,
       settings.defaultPlayer,
+      settings.manualSkipSecs,
       settings.preferredAudioLang,
+      settings.preferredQuality,
       settings.preferredSubtitleLang,
       settings.scrobbleThreshold,
     ]

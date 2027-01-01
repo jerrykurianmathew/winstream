@@ -54,11 +54,13 @@ const SIMKL_STATUS_OPTIONS: SimklStatus[] = [
 
 function qualityScore(q: string): number {
   const lower = q.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return 2160;
-  if (lower.includes("1440") || lower.includes("2k")) return 1440;
-  if (lower.includes("1080")) return 1080;
-  if (lower.includes("720")) return 720;
-  if (lower.includes("480")) return 480;
+  if (lower.includes("2160") || lower.includes("4k") || lower.includes("uhd") || lower.includes("8k")) {
+    return 2160;
+  }
+  if (lower.includes("1440") || lower.includes("2k") || lower.includes("qhd")) return 1440;
+  if (lower.includes("1080") || lower.includes("fhd")) return 1080;
+  if (lower.includes("720") || /\bhd\b/.test(lower)) return 720;
+  if (lower.includes("480") || /\bsd\b/.test(lower)) return 480;
   if (lower.includes("360")) return 360;
   return 500;
 }
@@ -748,11 +750,15 @@ export function ProviderDetailPanel({
                         <button
                           type="button"
                           onClick={() => {
+                            const mapped = mapProviderStreamToStreamSource(
+                              selectedStream,
+                              provider.name
+                            );
                             const ok = openInExternalAndroidPlayer(
                               selectedStream.url,
                               details?.title ?? item.title,
-                              mapProviderStreamToStreamSource(selectedStream, provider.name)
-                                .streamType
+                              mapped.streamType,
+                              mapped.headers
                             );
                             if (!ok) {
                               pushToast("info", "No external player app handled this stream");

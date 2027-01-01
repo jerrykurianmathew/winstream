@@ -452,6 +452,10 @@ fn default_quality_auto() -> String {
     "auto".to_string()
 }
 
+fn default_manual_skip_secs() -> u32 {
+    85
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -472,6 +476,8 @@ pub struct AppSettings {
     pub preferred_quality: String,
     #[serde(default)]
     pub auto_skip_intro: bool,
+    #[serde(default = "default_manual_skip_secs")]
+    pub manual_skip_secs: u32,
     #[serde(default)]
     pub dns_mode: DnsMode,
 }
@@ -490,6 +496,7 @@ impl Default for AppSettings {
             preferred_subtitle_lang: default_lang_en(),
             preferred_quality: default_quality_auto(),
             auto_skip_intro: false,
+            manual_skip_secs: default_manual_skip_secs(),
             dns_mode: DnsMode::System,
         }
     }
@@ -509,6 +516,7 @@ pub struct AppSettingsPatch {
     pub preferred_subtitle_lang: Option<String>,
     pub preferred_quality: Option<String>,
     pub auto_skip_intro: Option<bool>,
+    pub manual_skip_secs: Option<u32>,
     pub dns_mode: Option<DnsMode>,
 }
 
@@ -719,6 +727,8 @@ pub struct EmbeddedMpvSnapshot {
     pub subtitle_scale: f64,
     #[serde(default)]
     pub auto_skip_intro: bool,
+    #[serde(default = "default_manual_skip_secs")]
+    pub manual_skip_secs: u32,
     pub audio_preference: AudioPreference,
     pub preferred_audio_lang: String,
     pub preferred_subtitle_lang: String,
@@ -770,4 +780,10 @@ pub struct LanguageScanSummary {
     pub scanned: usize,
     pub enriched: usize,
     pub remaining_untagged: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearCacheSummary {
+    pub removed_db_rows: usize,
 }

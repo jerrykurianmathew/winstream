@@ -1709,7 +1709,12 @@ pub fn infer_stremio_quality(label: &str, url: &str, stream_type: StreamType) ->
             || has_quality_token(text, "uhd")
         {
             Some(QualityBadge::Uhd4k)
-        } else if has_quality_token(text, "1080p") || has_quality_token(text, "fhd") {
+        } else if has_quality_token(text, "1440p")
+            || has_quality_token(text, "2k")
+            || has_quality_token(text, "qhd")
+            || has_quality_token(text, "1080p")
+            || has_quality_token(text, "fhd")
+        {
             Some(QualityBadge::Fhd1080p)
         } else if has_quality_token(text, "720p") || has_quality_token(text, "hd") {
             Some(QualityBadge::Hd720p)

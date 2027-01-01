@@ -46,6 +46,11 @@ export interface AndroidPlayerPayload {
   preferredSubtitleLang: string;
   audioPreference: "sub" | "dub";
   autoSkipIntro?: boolean;
+  manualSkipSecs?: number;
+  imdbId?: string;
+  category?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
   skipIntervals?: AndroidSkipIntervalPayload[];
   sources: AndroidSourcePayload[];
   episodes?: AndroidEpisodePayload[];
@@ -55,20 +60,42 @@ export interface AndroidPlayerResult {
   positionSecs: number;
   durationSecs: number;
   completed: boolean;
+  finalEpisodeKey?: string | null;
   nextEpisodeKey?: string | null;
   error?: string | null;
+}
+
+export interface AndroidIntermediateProgress {
+  episodeKey: string;
+  positionSecs: number;
+  durationSecs: number;
+  completed: boolean;
 }
 
 interface WinStreamAndroidBridge {
   isAvailable: () => boolean;
   play: (payloadJson: string) => void;
+  deliverEpisodePayload?: (
+    requestId: string,
+    ok: boolean,
+    payloadJson: string
+  ) => void;
   openExternal: (url: string, title: string, mimeType: string) => boolean;
+  openExternalWithHeaders?: (
+    url: string,
+    title: string,
+    mimeType: string,
+    headersJson: string
+  ) => boolean;
 }
 
 declare global {
   interface Window {
     WinStreamAndroid?: WinStreamAndroidBridge;
     __onAndroidPlayerResult?: (result: AndroidPlayerResult) => void;
+    __resolveAndroidEpisodePayload?: (requestId: string, episodeKey: string) => void;
+    __onAndroidEpisodeProgress?: (progress: AndroidIntermediateProgress) => void;
+    __handleAndroidBack?: () => boolean;
   }
 }
 
@@ -137,13 +164,27 @@ export function launchNativeAndroidPlayer(
 export function openInExternalAndroidPlayer(
   url: string,
   title: string,
-  streamType?: StreamType
+  streamType?: StreamType | "dash",
+  headers?: Record<string, string>
 ): boolean {
   if (typeof window === "undefined" || !url.trim()) return false;
   const bridge = window.WinStreamAndroid;
   if (!bridge) return false;
+  const mimeType = inferAndroidMimeType(url, streamType);
   try {
-    return bridge.openExternal(url, title, inferAndroidMimeType(url, streamType));
+    if (
+      headers &&
+      Object.keys(headers).length > 0 &&
+      typeof bridge.openExternalWithHeaders === "function"
+    ) {
+      return bridge.openExternalWithHeaders(
+        url,
+        title,
+        mimeType,
+        JSON.stringify(headers)
+      );
+    }
+    return bridge.openExternal(url, title, mimeType);
   } catch {
     return false;
   }

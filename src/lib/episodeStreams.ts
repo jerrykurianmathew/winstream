@@ -12,19 +12,73 @@ import type {
 import { resolveMediaStreams } from "./tauri";
 import { getStreams, mapProviderStreamToStreamSource } from "./tauriApi";
 
-export function inferExtStreamType(url: string): StreamType {
+export function inferExtStreamType(url: string, explicitType?: string): StreamType {
+  if (explicitType?.toLowerCase() === "hls") return "hls";
   const lower = url.toLowerCase();
   if (lower.includes(".m3u8")) return "hls";
   return "mp4";
 }
 
+export function inferAndroidExtStreamType(
+  url: string,
+  explicitType?: string
+): StreamType | "dash" {
+  const exp = explicitType?.toLowerCase();
+  if (exp === "hls") return "hls";
+  if (exp === "dash") return "dash";
+  const lower = url.toLowerCase();
+  if (lower.includes(".m3u8")) return "hls";
+  if (lower.includes(".mpd")) return "dash";
+  return "mp4";
+}
+
 export function inferExtQualityBadge(quality: string): QualityBadge {
   const lower = quality.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return "4K";
-  if (lower.includes("1080")) return "1080p";
-  if (lower.includes("720")) return "720p";
-  if (lower.includes("480") || lower.includes("360") || lower.includes("sd")) return "SD";
+  if (lower.includes("2160") || lower.includes("4k") || lower.includes("uhd") || lower.includes("8k")) {
+    return "4K";
+  }
+  if (
+    lower.includes("1440") ||
+    lower.includes("2k") ||
+    lower.includes("qhd") ||
+    lower.includes("1080") ||
+    lower.includes("fhd")
+  ) {
+    return "1080p";
+  }
+  if (lower.includes("720") || /\bhd\b/.test(lower)) return "720p";
+  if (
+    lower.includes("480") ||
+    lower.includes("360") ||
+    lower.includes("240") ||
+    lower.includes("sd")
+  ) {
+    return "SD";
+  }
   return "HLS";
+}
+
+export function parseExtSeasonEpisode(
+  name: string,
+  fallbackIdx: number
+): { season?: number; episode: number } {
+  const seMatch = /\bs0*(\d+)\s*[ex]0*(\d+(?:\.\d+)?)\b/i.exec(name);
+  if (seMatch?.[1] && seMatch[2]) {
+    const season = Number(seMatch[1]);
+    const episode = Math.floor(Number(seMatch[2]));
+    if (Number.isFinite(season) && season > 0 && Number.isFinite(episode) && episode > 0) {
+      return { season, episode };
+    }
+  }
+  const verboseMatch = /\bseason\s*0*(\d+)\D+ep(?:isode)?\.?\s*0*(\d+(?:\.\d+)?)\b/i.exec(name);
+  if (verboseMatch?.[1] && verboseMatch[2]) {
+    const season = Number(verboseMatch[1]);
+    const episode = Math.floor(Number(verboseMatch[2]));
+    if (Number.isFinite(season) && season > 0 && Number.isFinite(episode) && episode > 0) {
+      return { season, episode };
+    }
+  }
+  return { episode: parseExtEpisodeNumber(name, fallbackIdx) };
 }
 
 export function parseExtEpisodeNumber(name: string, fallbackIdx: number): number {
@@ -50,7 +104,7 @@ export function mapExtVideoToStreamSource(v: ExtVideoSource): StreamSource {
   return {
     label: v.quality || "Stream",
     url: v.url,
-    streamType: inferExtStreamType(v.url),
+    streamType: inferExtStreamType(v.url, v.streamType),
     quality: inferExtQualityBadge(v.quality),
     headers: Object.keys(v.headers).length > 0 ? v.headers : undefined,
     subtitles: v.subtitles.map((s) => ({
@@ -63,10 +117,12 @@ export function mapExtVideoToStreamSource(v: ExtVideoSource): StreamSource {
 
 export function providerQualityRank(q: string): number {
   const lower = q.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return 2160;
-  if (lower.includes("1440") || lower.includes("2k")) return 1440;
-  if (lower.includes("1080")) return 1080;
-  if (lower.includes("720")) return 720;
+  if (lower.includes("2160") || lower.includes("4k") || lower.includes("uhd") || lower.includes("8k")) {
+    return 2160;
+  }
+  if (lower.includes("1440") || lower.includes("2k") || lower.includes("qhd")) return 1440;
+  if (lower.includes("1080") || lower.includes("fhd")) return 1080;
+  if (lower.includes("720") || /\bhd\b/.test(lower)) return 720;
   if (lower.includes("480")) return 480;
   if (lower.includes("360")) return 360;
   return 500;
@@ -149,15 +205,27 @@ export async function resolveEpisodeStreamSources(params: {
   if (params.pluginId.startsWith("ext:")) {
     const extId = params.pluginId.slice("ext:".length);
     const videos = await extGetVideoList(extId, params.episode.episodeKey);
+    const seen = new Set<string>();
     return [...videos]
       .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
+      .filter((v) => {
+        if (!v.url || seen.has(v.url)) return false;
+        seen.add(v.url);
+        return true;
+      })
       .map(mapExtVideoToStreamSource);
   }
   if (params.pluginId.startsWith("provider:")) {
     const providerId = params.pluginId.slice("provider:".length);
     const found = await getStreams(providerId, params.itemId, params.episode.episodeKey);
+    const seen = new Set<string>();
     return [...found]
       .sort((a, b) => providerQualityRank(b.quality) - providerQualityRank(a.quality))
+      .filter((s) => {
+        if (!s.url || seen.has(s.url)) return false;
+        seen.add(s.url);
+        return true;
+      })
       .map((s) => mapProviderStreamToStreamSource(s, params.pluginName));
   }
   const res = await resolveMediaStreams(

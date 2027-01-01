@@ -54,9 +54,14 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class NativeSubtitle(
   val url: String,
@@ -97,6 +102,7 @@ class PlayerActivity : AppCompatActivity() {
     const val RESULT_DURATION_SECS = "duration_secs"
     const val RESULT_COMPLETED = "completed"
     const val RESULT_NEXT_EPISODE_KEY = "next_episode_key"
+    const val RESULT_FINAL_EPISODE_KEY = "final_episode_key"
     const val RESULT_ERROR = "error"
 
     private const val DEFAULT_USER_AGENT =
@@ -176,9 +182,15 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var btnSources: LinearLayout
   private lateinit var btnTracks: LinearLayout
   private lateinit var btnSpeed: LinearLayout
+  private lateinit var btnSleep: TextView
   private lateinit var btnResize: ImageButton
   private lateinit var btnPip: TextView
   private lateinit var btnSkipInterval: Button
+  private lateinit var upNextCard: LinearLayout
+  private lateinit var txtUpNextCountdown: TextView
+  private lateinit var txtUpNextTitle: TextView
+  private lateinit var btnUpNextCancel: Button
+  private lateinit var btnUpNextPlay: Button
   private lateinit var btnLock: ImageButton
   private lateinit var btnUnlock: LinearLayout
   private lateinit var btnCenterRew: ImageButton
@@ -223,8 +235,42 @@ class PlayerActivity : AppCompatActivity() {
   private var preferredAudioLang: String = "en"
   private var preferredSubtitleLang: String = "en"
   private var audioPreference: String = "sub"
+  private var manualSkipSecs: Int = 85
+  private var imdbId: String = ""
+  private var mediaCategory: String = "movies"
+  private var seasonNumber: Int = 0
+  private var episodeNumber: Int = 0
 
   private val sources = mutableListOf<NativeSource>()
+  private val onlineSubtitles = mutableListOf<NativeSubtitle>()
+  private val localSubtitleFiles = mutableMapOf<String, File>()
+  private var subtitleOffsetMs: Long = 0L
+  private var selectedOnlineSubUrl: String? = null
+  private var autoOnlineSubChecked: Boolean = false
+  private var manualSkipUsed: Boolean = false
+  private var isManualSkipShowing: Boolean = false
+  private var isLongPressSpeedActive: Boolean = false
+  private var sleepTimerRemainingSecs: Int = 0
+  private var sleepTimerEndOfEpisode: Boolean = false
+  private var sleepTimerRunnable: Runnable? = null
+  private var upNextCountdownSecs: Int = -1
+  private var upNextRunnable: Runnable? = null
+  private var transientRetryRunnable: Runnable? = null
+  private val transientRetriesPerSource = mutableMapOf<Int, Int>()
+  private val prewarmedKeysRequested = mutableSetOf<String>()
+  private var isSwitchingEpisodeInPlace: Boolean = false
+  private var initialEpisodeKeyFromIntent: String = ""
+  private var switchedEpisodeInPlace: Boolean = false
+
+  private val sidecarHttp by lazy {
+    OkHttpClient.Builder()
+      .connectTimeout(7, TimeUnit.SECONDS)
+      .readTimeout(10, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
   private val episodes = mutableListOf<NativeEpisode>()
   private val skipIntervals = mutableListOf<NativeSkipInterval>()
   private val autoSkippedIndices = mutableSetOf<Int>()
@@ -281,12 +327,19 @@ class PlayerActivity : AppCompatActivity() {
           showOsd("Screen locked")
           return
         }
+        if (upNextCard.visibility == View.VISIBLE) {
+          cancelUpNextCountdown()
+          return
+        }
         finishWithProgress(null)
       }
     })
 
+    initialEpisodeKeyFromIntent = episodeKey
     handler.post(progressTickRunnable)
     loadSource(currentSourceIndex, resumeOverrideSecs = resumeSecs, clearFailures = false)
+    maybeFetchOnlineSkipIntervals()
+    maybeAutoAttachOnlineSubtitles()
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -312,6 +365,7 @@ class PlayerActivity : AppCompatActivity() {
       hudContainer.visibility = View.GONE
       btnUnlock.visibility = View.GONE
       btnSkipInterval.visibility = View.GONE
+      upNextCard.visibility = View.GONE
       txtOsd.visibility = View.GONE
       txtStatusBanner.visibility = View.GONE
     } else {
@@ -335,13 +389,33 @@ class PlayerActivity : AppCompatActivity() {
     hideHudRunnable?.let { handler.removeCallbacks(it) }
     hideOsdRunnable?.let { handler.removeCallbacks(it) }
     hideStatusRunnable?.let { handler.removeCallbacks(it) }
+    sleepTimerRunnable?.let { handler.removeCallbacks(it) }
+    upNextRunnable?.let { handler.removeCallbacks(it) }
+    transientRetryRunnable?.let { handler.removeCallbacks(it) }
     releasePlayer()
+    runCatching { sidecarHttp.dispatcher.executorService.shutdown() }
     super.onDestroy()
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
     if (event.action == KeyEvent.ACTION_DOWN) {
       when (event.keyCode) {
+        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+          if (upNextCard.visibility == View.VISIBLE) {
+            cancelUpNextCountdown()
+            return true
+          }
+          if (isHudVisible && !isScreenLocked && !isDialogOpen && errorCard.visibility != View.VISIBLE) {
+            setHudVisible(false)
+            return true
+          }
+        }
+        KeyEvent.KEYCODE_MENU -> {
+          if (!isScreenLocked) {
+            showTracksDialog()
+            return true
+          }
+        }
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
           togglePlayPause()
           return true
@@ -353,6 +427,13 @@ class PlayerActivity : AppCompatActivity() {
         KeyEvent.KEYCODE_MEDIA_REWIND -> {
           seekRelativeMs(-SEEK_INCREMENT_MS)
           return true
+        }
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+          if (!isHudVisible && !isScreenLocked) {
+            setHudVisible(true)
+            btnCenterPlayPause.requestFocus()
+            return true
+          }
         }
         KeyEvent.KEYCODE_DPAD_LEFT -> {
           if (!isHudVisible && !isScreenLocked) {
@@ -369,6 +450,7 @@ class PlayerActivity : AppCompatActivity() {
         KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
           if (!isHudVisible && !isScreenLocked) {
             setHudVisible(true)
+            btnCenterPlayPause.requestFocus()
             return true
           }
         }
@@ -407,9 +489,15 @@ class PlayerActivity : AppCompatActivity() {
     btnSources = findViewById(R.id.btn_sources)
     btnTracks = findViewById(R.id.btn_tracks)
     btnSpeed = findViewById(R.id.btn_speed)
+    btnSleep = findViewById(R.id.btn_sleep)
     btnResize = findViewById(R.id.btn_resize)
     btnPip = findViewById(R.id.btn_pip)
     btnSkipInterval = findViewById(R.id.btn_skip_interval)
+    upNextCard = findViewById(R.id.up_next_card)
+    txtUpNextCountdown = findViewById(R.id.txt_up_next_countdown)
+    txtUpNextTitle = findViewById(R.id.txt_up_next_title)
+    btnUpNextCancel = findViewById(R.id.btn_up_next_cancel)
+    btnUpNextPlay = findViewById(R.id.btn_up_next_play)
     btnLock = findViewById(R.id.btn_lock)
     btnUnlock = findViewById(R.id.btn_unlock)
     btnCenterRew = findViewById(R.id.btn_center_rew)
@@ -445,6 +533,21 @@ class PlayerActivity : AppCompatActivity() {
       preferredSubtitleLang = root.optString("preferredSubtitleLang", "en").ifBlank { "en" }
       audioPreference = root.optString("audioPreference", "sub").ifBlank { "sub" }
       autoSkipIntro = root.optBoolean("autoSkipIntro", false)
+      manualSkipSecs = root.optInt("manualSkipSecs", 85).coerceIn(15, 300)
+      imdbId = root.optString("imdbId", "").trim().substringBefore(":")
+      mediaCategory = root.optString("category", "movies").trim().lowercase(Locale.US).ifBlank { "movies" }
+      seasonNumber = root.optInt("seasonNumber", 0).coerceAtLeast(0)
+      episodeNumber = root.optInt("episodeNumber", 0).coerceAtLeast(0)
+
+      onlineSubtitles.clear()
+      selectedOnlineSubUrl = null
+      autoOnlineSubChecked = false
+      subtitleOffsetMs = 0L
+      manualSkipUsed = false
+      isManualSkipShowing = false
+      playbackEnded = false
+      lastKnownDurSecs = 0.0
+      transientRetriesPerSource.clear()
 
       val skipArr = root.optJSONArray("skipIntervals") ?: JSONArray()
       skipIntervals.clear()
@@ -555,24 +658,54 @@ class PlayerActivity : AppCompatActivity() {
     btnErrorSources.setOnClickListener { showSourcePickerDialog() }
     btnTracks.setOnClickListener { showTracksDialog() }
     btnSpeed.setOnClickListener { showSpeedDialog() }
+    btnSleep.setOnClickListener { showSleepTimerDialog() }
     btnResize.setOnClickListener { cycleResizeMode() }
     val pipSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
       packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     btnPip.visibility = if (pipSupported) View.VISIBLE else View.GONE
     btnPip.setOnClickListener { enterPipMode() }
     btnSkipInterval.setOnClickListener {
-      val interval = activeSkipInterval ?: return@setOnClickListener
       val exo = player ?: return@setOnClickListener
-      val targetMs = (interval.endSecs * 1000.0).toLong().coerceAtLeast(0L)
-      exo.seekTo(targetMs)
-      lastKnownPosSecs = interval.endSecs
-      btnSkipInterval.visibility = View.GONE
-      showOsd(interval.label.replace("Skip ", "Skipped "))
+      val interval = activeSkipInterval
+      if (interval != null) {
+        val targetMs = (interval.endSecs * 1000.0).toLong().coerceAtLeast(0L)
+        exo.seekTo(targetMs)
+        lastKnownPosSecs = interval.endSecs
+        btnSkipInterval.visibility = View.GONE
+        showOsd(interval.label.replace("Skip ", "Skipped "))
+      } else if (isManualSkipShowing) {
+        manualSkipUsed = true
+        isManualSkipShowing = false
+        btnSkipInterval.visibility = View.GONE
+        val durMs = exo.duration
+        val rawTarget = exo.currentPosition + (manualSkipSecs.toLong() * 1000L)
+        val clamped = if (durMs != C.TIME_UNSET && durMs > 0L) {
+          rawTarget.coerceIn(0L, (durMs - 5000L).coerceAtLeast(0L))
+        } else {
+          rawTarget.coerceAtLeast(0L)
+        }
+        exo.seekTo(clamped)
+        lastKnownPosSecs = clamped / 1000.0
+        showOsd("Skipped +${manualSkipSecs}s")
+      }
+    }
+    btnUpNextCancel.setOnClickListener { cancelUpNextCountdown() }
+    btnUpNextPlay.setOnClickListener {
+      val target = nextEpisodeKey
+      cancelUpNextCountdown()
+      if (!target.isNullOrBlank()) {
+        triggerEpisodeSwitch(target)
+      }
     }
     btnLock.setOnClickListener { setScreenLocked(true) }
     btnUnlock.setOnClickListener { setScreenLocked(false) }
     btnEpisodes.setOnClickListener { showEpisodesDialog() }
-    btnNextEpisode.setOnClickListener { finishWithProgress(nextEpisodeKey) }
+    btnNextEpisode.setOnClickListener {
+      val target = nextEpisodeKey
+      if (!target.isNullOrBlank()) {
+        triggerEpisodeSwitch(target)
+      }
+    }
     btnBottomExternal.setOnClickListener { openCurrentInExternalPlayer() }
     btnExternalPlayer.setOnClickListener { openCurrentInExternalPlayer() }
 
@@ -648,6 +781,19 @@ class PlayerActivity : AppCompatActivity() {
         }
         return true
       }
+
+      override fun onLongPress(e: MotionEvent) {
+        if (isScreenLocked || isInPipMode) return
+        val exo = player ?: return
+        if (exo.isPlaying && !isLongPressSpeedActive) {
+          isLongPressSpeedActive = true
+          exo.setPlaybackSpeed(2.0f)
+          txtOsd.text = "2× Speed (Hold)"
+          txtOsd.visibility = View.VISIBLE
+          txtOsd.alpha = 1f
+          hideOsdRunnable?.let { handler.removeCallbacks(it) }
+        }
+      }
     })
 
     val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -695,6 +841,13 @@ class PlayerActivity : AppCompatActivity() {
           }
         }
         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          if (isLongPressSpeedActive) {
+            isLongPressSpeedActive = false
+            player?.setPlaybackSpeed(currentSpeed)
+            val label = if (currentSpeed == 1.0f) "1x" else "${currentSpeed}x"
+            showOsd("Speed: $label")
+            return@setOnTouchListener true
+          }
           if (swipeMode != 0) {
             swipeMode = 0
             return@setOnTouchListener true
@@ -830,18 +983,27 @@ class PlayerActivity : AppCompatActivity() {
       val bufMs = exo.bufferedPosition.coerceAtLeast(0L)
       seekBar.secondaryProgress = ((bufMs * 1000L) / durMs).toInt().coerceIn(0, 1000)
       txtTime.text = "${formatDuration(posMs)} / ${formatDuration(durMs)}"
+
+      // Pre-warm next episode payload at 85% progress so episode transitions are instant
+      val pct = (posMs.toDouble() / durMs.toDouble()) * 100.0
+      val nextKey = nextEpisodeKey
+      if (pct >= 85.0 && hasNextEpisode && !nextKey.isNullOrBlank() && prewarmedKeysRequested.add(nextKey)) {
+        MainActivity.prewarmEpisodePayload(nextKey)
+      }
     } else {
       txtTime.text = formatDuration(posMs)
     }
 
-    if (isInPipMode || isScreenLocked || skipIntervals.isEmpty()) {
+    if (isInPipMode || isScreenLocked || upNextCard.visibility == View.VISIBLE) {
       btnSkipInterval.visibility = View.GONE
       activeSkipInterval = null
+      isManualSkipShowing = false
       return
     }
     val posSecs = posMs / 1000.0
     val matchIdx = skipIntervals.indexOfFirst { posSecs >= it.startSecs && posSecs < it.endSecs - 1.5 }
     if (matchIdx >= 0) {
+      isManualSkipShowing = false
       val interval = skipIntervals[matchIdx]
       if (autoSkipIntro && interval.label.contains("Intro", ignoreCase = true) && !autoSkippedIndices.contains(matchIdx)) {
         autoSkippedIndices.add(matchIdx)
@@ -857,7 +1019,22 @@ class PlayerActivity : AppCompatActivity() {
       }
     } else {
       activeSkipInterval = null
-      btnSkipInterval.visibility = View.GONE
+      val isEpisodic = episodeKey.isNotBlank() || mediaCategory == "series" || mediaCategory == "anime"
+      val durSecs = if (durMs != C.TIME_UNSET && durMs > 0L) durMs / 1000.0 else 0.0
+      val canManualSkip = isEpisodic &&
+        !manualSkipUsed &&
+        isHudVisible &&
+        posSecs >= 3.0 &&
+        posSecs <= 360.0 &&
+        (durSecs <= 0.0 || posSecs + manualSkipSecs + 15.0 < durSecs)
+      if (canManualSkip) {
+        isManualSkipShowing = true
+        btnSkipInterval.text = "Skip +${manualSkipSecs}s"
+        btnSkipInterval.visibility = View.VISIBLE
+      } else {
+        isManualSkipShowing = false
+        btnSkipInterval.visibility = View.GONE
+      }
     }
   }
 
@@ -973,16 +1150,35 @@ class PlayerActivity : AppCompatActivity() {
 
     val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
-    val subtitleConfigs = src.subtitles.mapIndexed { idx, sub ->
-      val lower = sub.url.lowercase(Locale.US)
-      val mime = if (lower.contains(".srt")) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT
-      val builder = MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+    val combinedSubtitles = buildList {
+      val selectedOnline = onlineSubtitles.firstOrNull { it.url == selectedOnlineSubUrl }
+      if (selectedOnline != null) add(selectedOnline)
+      addAll(src.subtitles)
+      for (onSub in onlineSubtitles) {
+        if (onSub.url != selectedOnlineSubUrl && none { it.url == onSub.url }) {
+          add(onSub)
+        }
+      }
+    }
+
+    val subtitleConfigs = combinedSubtitles.mapIndexed { idx, sub ->
+      val localFile = localSubtitleFiles[sub.url]
+      val effectiveUri = if (localFile != null && localFile.exists()) {
+        Uri.fromFile(localFile)
+      } else {
+        Uri.parse(sub.url)
+      }
+      val lower = (localFile?.name ?: sub.url).lowercase(Locale.US)
+      val mime = if (lower.contains(".vtt")) MimeTypes.TEXT_VTT else if (lower.contains(".srt") || sub.url.contains("strem.io")) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT
+      val builder = MediaItem.SubtitleConfiguration.Builder(effectiveUri)
         .setMimeType(mime)
         .setLabel(sub.label)
       if (sub.lang.isNotBlank()) {
         builder.setLanguage(sub.lang)
       }
-      if (idx == 0 && audioPreference.equals("sub", ignoreCase = true)) {
+      val shouldSelect = (selectedOnlineSubUrl != null && sub.url == selectedOnlineSubUrl) ||
+        (selectedOnlineSubUrl == null && idx == 0 && audioPreference.equals("sub", ignoreCase = true))
+      if (shouldSelect) {
         builder.setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
       }
       builder.build()
@@ -1028,6 +1224,7 @@ class PlayerActivity : AppCompatActivity() {
             centerControls.visibility = View.INVISIBLE
           }
           Player.STATE_READY -> {
+            transientRetriesPerSource[currentSourceIndex] = 0
             loadingSpinner.visibility = View.GONE
             centerControls.visibility = View.VISIBLE
             errorCard.visibility = View.GONE
@@ -1049,8 +1246,13 @@ class PlayerActivity : AppCompatActivity() {
             centerControls.visibility = View.VISIBLE
             playbackEnded = true
             snapshotProgress()
-            if (hasNextEpisode && !nextEpisodeKey.isNullOrBlank()) {
-              finishWithProgress(nextEpisodeKey)
+            if (sleepTimerEndOfEpisode) {
+              sleepTimerEndOfEpisode = false
+              updateSleepPillText()
+              showOsd("Sleep timer: Episode finished")
+              finishWithProgress(null)
+            } else if (hasNextEpisode && !nextEpisodeKey.isNullOrBlank()) {
+              startUpNextCountdown()
             } else {
               finishWithProgress(null)
             }
@@ -1086,6 +1288,27 @@ class PlayerActivity : AppCompatActivity() {
       override fun onPlayerError(error: PlaybackException) {
         loadingSpinner.visibility = View.GONE
         centerControls.visibility = View.INVISIBLE
+        snapshotProgress()
+        val retries = transientRetriesPerSource[currentSourceIndex] ?: 0
+        if (retries < 2 && isTransientNetworkError(error)) {
+          val nextTry = retries + 1
+          transientRetriesPerSource[currentSourceIndex] = nextTry
+          showStatusBanner("Network drop — reconnecting ($nextTry/2)...")
+          loadingSpinner.visibility = View.VISIBLE
+          transientRetryRunnable?.let { handler.removeCallbacks(it) }
+          val retryTask = Runnable {
+            loadSource(
+              currentSourceIndex,
+              resumeOverrideSecs = lastKnownPosSecs,
+              clearFailures = false,
+              minResumeSecs = 1.0,
+            )
+          }
+          transientRetryRunnable = retryTask
+          handler.postDelayed(retryTask, 1400L * nextTry)
+          return
+        }
+
         failedSourceIndices.add(currentSourceIndex)
         val nextIndex = sources.indices.firstOrNull { !failedSourceIndices.contains(it) }
         if (nextIndex != null) {
@@ -1172,7 +1395,7 @@ class PlayerActivity : AppCompatActivity() {
           dialog.dismiss()
           val picked = episodes.getOrNull(which) ?: return@setSingleChoiceItems
           if (picked.episodeKey != episodeKey) {
-            finishWithProgress(picked.episodeKey)
+            triggerEpisodeSwitch(picked.episodeKey)
           }
         }
         .setNegativeButton("Close", null)
@@ -1202,9 +1425,19 @@ class PlayerActivity : AppCompatActivity() {
 
   private fun showTracksDialog() {
     val decoderLabel = if (preferFfmpegAudio) "Prefer FFmpeg" else "Auto (Hardware + FFmpeg)"
+    val offsetSec = subtitleOffsetMs / 1000.0
+    val offsetLabel = if (subtitleOffsetMs == 0L) {
+      "0.0s"
+    } else if (subtitleOffsetMs > 0L) {
+      String.format(Locale.US, "+%.1fs", offsetSec)
+    } else {
+      String.format(Locale.US, "%.1fs", offsetSec)
+    }
     val options = arrayOf(
       "Audio Track",
       "Subtitles (Track)",
+      "Search Online Subtitles (OpenSubtitles)",
+      "Subtitle Timing Sync ($offsetLabel)",
       "Subtitle Style & Controls",
       "Video Quality",
       "Audio Decoder: $decoderLabel",
@@ -1216,9 +1449,11 @@ class PlayerActivity : AppCompatActivity() {
           when (which) {
             0 -> showTrackTypeDialog(C.TRACK_TYPE_AUDIO, "Audio Track", allowDisable = false)
             1 -> showTrackTypeDialog(C.TRACK_TYPE_TEXT, "Subtitles", allowDisable = true)
-            2 -> showSubtitleSettingsDialog()
-            3 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
-            4 -> {
+            2 -> fetchAndShowOnlineSubtitlesDialog()
+            3 -> showSubtitleTimingDialog()
+            4 -> showSubtitleSettingsDialog()
+            5 -> showTrackTypeDialog(C.TRACK_TYPE_VIDEO, "Video Quality", allowDisable = false)
+            6 -> {
               preferFfmpegAudio = !preferFfmpegAudio
               getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putBoolean("prefer_ffmpeg_audio", preferFfmpegAudio)
@@ -1545,6 +1780,550 @@ class PlayerActivity : AppCompatActivity() {
     )
   }
 
+  private fun isTransientNetworkError(error: PlaybackException): Boolean {
+    return when (error.errorCode) {
+      PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+      PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+      PlaybackException.ERROR_CODE_TIMEOUT,
+      PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> true
+      else -> false
+    }
+  }
+
+  private fun updateSleepPillText() {
+    btnSleep.text = when {
+      sleepTimerEndOfEpisode -> "Sleep: End"
+      sleepTimerRemainingSecs > 0 -> {
+        val mins = (sleepTimerRemainingSecs + 59) / 60
+        "Sleep: ${mins}m"
+      }
+      else -> "Sleep"
+    }
+  }
+
+  private fun showSleepTimerDialog() {
+    val options = arrayOf(
+      "Off",
+      "15 Minutes",
+      "30 Minutes",
+      "45 Minutes",
+      "60 Minutes",
+      "End of Episode",
+    )
+    val checked = when {
+      sleepTimerEndOfEpisode -> 5
+      sleepTimerRemainingSecs in 1..900 -> 1
+      sleepTimerRemainingSecs in 901..1800 -> 2
+      sleepTimerRemainingSecs in 1801..2700 -> 3
+      sleepTimerRemainingSecs > 2700 -> 4
+      else -> 0
+    }
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Sleep Timer")
+        .setSingleChoiceItems(options, checked) { dialog, which ->
+          dialog.dismiss()
+          sleepTimerRunnable?.let { handler.removeCallbacks(it) }
+          sleepTimerRunnable = null
+          when (which) {
+            0 -> {
+              sleepTimerRemainingSecs = 0
+              sleepTimerEndOfEpisode = false
+              showOsd("Sleep Timer: Off")
+            }
+            5 -> {
+              sleepTimerRemainingSecs = 0
+              sleepTimerEndOfEpisode = true
+              showOsd("Sleep Timer: End of Episode")
+            }
+            else -> {
+              val mins = when (which) {
+                1 -> 15
+                2 -> 30
+                3 -> 45
+                else -> 60
+              }
+              sleepTimerEndOfEpisode = false
+              sleepTimerRemainingSecs = mins * 60
+              startSleepTimerTick()
+              showOsd("Sleep Timer: $mins min")
+            }
+          }
+          updateSleepPillText()
+        }
+        .setNegativeButton("Cancel", null)
+    )
+  }
+
+  private fun startSleepTimerTick() {
+    val runnable = object : Runnable {
+      override fun run() {
+        if (sleepTimerRemainingSecs <= 0) return
+        sleepTimerRemainingSecs -= 1
+        updateSleepPillText()
+        if (sleepTimerRemainingSecs <= 0) {
+          player?.pause()
+          updatePlayPauseIcons(false)
+          setHudVisible(true)
+          showOsd("Sleep timer paused playback")
+        } else {
+          handler.postDelayed(this, 1000L)
+        }
+      }
+    }
+    sleepTimerRunnable = runnable
+    handler.postDelayed(runnable, 1000L)
+  }
+
+  private fun startUpNextCountdown() {
+    val nextKey = nextEpisodeKey ?: return
+    cancelUpNextCountdown()
+    upNextCountdownSecs = 5
+    val nextEpObj = episodes.firstOrNull { it.episodeKey == nextKey }
+    txtUpNextTitle.text = nextEpObj?.let {
+      val badge = it.displayLabel.ifBlank { it.episodeKey }
+      if (it.title.isNotBlank() && !it.title.equals(badge, ignoreCase = true)) "$badge · ${it.title}" else badge
+    } ?: nextEpisodeLabel
+    txtUpNextCountdown.text = "UP NEXT IN 5S"
+    btnSkipInterval.visibility = View.GONE
+    upNextCard.visibility = View.VISIBLE
+
+    val tick = object : Runnable {
+      override fun run() {
+        if (upNextCountdownSecs <= 0) return
+        upNextCountdownSecs -= 1
+        if (upNextCountdownSecs <= 0) {
+          upNextCard.visibility = View.GONE
+          triggerEpisodeSwitch(nextKey)
+        } else {
+          txtUpNextCountdown.text = "UP NEXT IN ${upNextCountdownSecs}S"
+          handler.postDelayed(this, 1000L)
+        }
+      }
+    }
+    upNextRunnable = tick
+    handler.postDelayed(tick, 1000L)
+  }
+
+  private fun cancelUpNextCountdown() {
+    upNextRunnable?.let { handler.removeCallbacks(it) }
+    upNextRunnable = null
+    upNextCountdownSecs = -1
+    upNextCard.visibility = View.GONE
+  }
+
+  private fun triggerEpisodeSwitch(targetEpisodeKey: String) {
+    if (isSwitchingEpisodeInPlace || targetEpisodeKey.isBlank()) return
+    cancelUpNextCountdown()
+    snapshotProgress()
+    val pct = if (lastKnownDurSecs > 0.0) (lastKnownPosSecs / lastKnownDurSecs) * 100.0 else 0.0
+    val completedCurrent = playbackEnded || (lastKnownDurSecs > 0.0 && pct >= scrobbleThreshold)
+    if (episodeKey.isNotBlank()) {
+      MainActivity.reportIntermediateEpisodeProgress(
+        episodeKey = episodeKey,
+        positionSecs = lastKnownPosSecs,
+        durationSecs = lastKnownDurSecs,
+        completed = completedCurrent,
+      )
+    }
+
+    isSwitchingEpisodeInPlace = true
+    loadingSpinner.visibility = View.VISIBLE
+    centerControls.visibility = View.INVISIBLE
+    player?.pause()
+    showStatusBanner("Loading next episode...")
+
+    var settled = false
+    val timeoutTask = Runnable {
+      if (settled) return@Runnable
+      settled = true
+      isSwitchingEpisodeInPlace = false
+      finishWithProgress(targetEpisodeKey)
+    }
+    handler.postDelayed(timeoutTask, 9000L)
+
+    MainActivity.requestEpisodePayload(targetEpisodeKey) { ok, payloadJson ->
+      handler.post {
+        if (settled || isFinishing || isDestroyed) return@post
+        settled = true
+        handler.removeCallbacks(timeoutTask)
+        isSwitchingEpisodeInPlace = false
+        if (ok && payloadJson.isNotBlank() && parsePayload(payloadJson)) {
+          switchedEpisodeInPlace = true
+          setupHeaderAndButtons()
+          loadSource(currentSourceIndex, resumeOverrideSecs = resumeSecs, clearFailures = true)
+          maybeFetchOnlineSkipIntervals()
+          maybeAutoAttachOnlineSubtitles()
+        } else {
+          finishWithProgress(targetEpisodeKey)
+        }
+      }
+    }
+  }
+
+  private fun maybeFetchOnlineSkipIntervals() {
+    if (skipIntervals.isNotEmpty() || !imdbId.startsWith("tt")) return
+    val isEpisodic = episodeKey.isNotBlank() || mediaCategory == "series" || mediaCategory == "anime"
+    if (isEpisodic && episodeNumber <= 0) return
+    val targetImdb = imdbId
+    val targetSeason = seasonNumber.coerceAtLeast(1)
+    val targetEpisode = episodeNumber
+    val targetEpKey = episodeKey
+
+    Thread {
+      try {
+        val url = if (isEpisodic) {
+          "https://api.theintrodb.org/v2/media?imdb_id=$targetImdb&season=$targetSeason&episode=$targetEpisode"
+        } else {
+          "https://api.theintrodb.org/v2/media?imdb_id=$targetImdb"
+        }
+        val req = Request.Builder()
+          .url(url)
+          .header("User-Agent", "WinStream/0.5")
+          .build()
+        sidecarHttp.newCall(req).execute().use { resp ->
+          if (!resp.isSuccessful) return@Thread
+          val body = JSONObject(resp.body.string())
+          val parsed = mutableListOf<NativeSkipInterval>()
+          fun collectSection(key: String, label: String, allowOpenEnd: Boolean) {
+            val arr = body.optJSONArray(key) ?: return
+            for (i in 0 until arr.length()) {
+              val obj = arr.optJSONObject(i) ?: continue
+              val startMs = if (obj.isNull("start_ms")) {
+                if (!allowOpenEnd) 0.0 else -1.0
+              } else {
+                obj.optDouble("start_ms", -1.0)
+              }
+              if (startMs < 0.0) continue
+              val startSecs = startMs / 1000.0
+              val endSecs = if (!obj.isNull("end_ms")) {
+                obj.optDouble("end_ms", -1.0) / 1000.0
+              } else if (allowOpenEnd) {
+                if (lastKnownDurSecs > startSecs + 5.0) lastKnownDurSecs else startSecs + 180.0
+              } else {
+                -1.0
+              }
+              if (endSecs > startSecs + 2.5) {
+                parsed.add(NativeSkipInterval(label = label, startSecs = startSecs, endSecs = endSecs))
+              }
+            }
+          }
+          collectSection("recap", "Skip Recap", false)
+          collectSection("intro", "Skip Intro", false)
+          collectSection("credits", "Skip Credits", true)
+          if (parsed.isNotEmpty()) {
+            parsed.sortBy { it.startSecs }
+            handler.post {
+              if (!isFinishing && !isDestroyed && episodeKey == targetEpKey && skipIntervals.isEmpty()) {
+                skipIntervals.addAll(parsed)
+              }
+            }
+          }
+        }
+      } catch (_: Exception) {
+      }
+    }.apply {
+      isDaemon = true
+      start()
+    }
+  }
+
+  private fun mapOpenSubLang(raw: String): Pair<String, String> {
+    return when (raw.trim().lowercase(Locale.US)) {
+      "eng", "en" -> "en" to "English"
+      "hin", "hi" -> "hi" to "Hindi"
+      "tam", "ta" -> "ta" to "Tamil"
+      "tel", "te" -> "te" to "Telugu"
+      "mal", "ml" -> "ml" to "Malayalam"
+      "kan", "kn" -> "kn" to "Kannada"
+      "ben", "bn" -> "bn" to "Bengali"
+      "spa", "spn", "es" -> "es" to "Spanish"
+      "fre", "fra", "fr" -> "fr" to "French"
+      "ger", "deu", "de" -> "de" to "German"
+      "ita", "it" -> "it" to "Italian"
+      "por", "pob", "pt" -> "pt" to "Portuguese"
+      "rus", "ru" -> "ru" to "Russian"
+      "jpn", "ja" -> "ja" to "Japanese"
+      "kor", "ko" -> "ko" to "Korean"
+      "chi", "zho", "zh" -> "zh" to "Chinese"
+      "ara", "ar" -> "ar" to "Arabic"
+      "tur", "tr" -> "tr" to "Turkish"
+      "ind", "id" -> "id" to "Indonesian"
+      else -> raw.trim().lowercase(Locale.US) to raw.trim().uppercase(Locale.US)
+    }
+  }
+
+  private fun fetchOpenSubtitlesSync(): List<NativeSubtitle> {
+    if (!imdbId.startsWith("tt")) return emptyList()
+    val isEpisodic = (episodeKey.isNotBlank() || mediaCategory == "series" || mediaCategory == "anime") && episodeNumber > 0
+    val url = if (isEpisodic) {
+      val s = seasonNumber.coerceAtLeast(1)
+      "https://opensubtitles-v3.strem.io/subtitles/series/$imdbId:$s:$episodeNumber.json"
+    } else {
+      "https://opensubtitles-v3.strem.io/subtitles/movie/$imdbId.json"
+    }
+    val req = Request.Builder()
+      .url(url)
+      .header("User-Agent", "WinStream/0.5")
+      .build()
+    sidecarHttp.newCall(req).execute().use { resp ->
+      if (!resp.isSuccessful) return emptyList()
+      val root = JSONObject(resp.body.string())
+      val arr = root.optJSONArray("subtitles") ?: return emptyList()
+      val counts = mutableMapOf<String, Int>()
+      val seen = mutableSetOf<String>()
+      val pref = mapOpenSubLang(preferredSubtitleLang).first
+      data class RankedSub(val rank: Int, val name: String, val variant: Int, val sub: NativeSubtitle)
+      val out = mutableListOf<RankedSub>()
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val subUrl = obj.optString("url", "").trim()
+        if (!subUrl.startsWith("https://", true) && !subUrl.startsWith("http://", true)) continue
+        if (!seen.add(subUrl)) continue
+        val (iso, name) = mapOpenSubLang(obj.optString("lang", "eng"))
+        val nextCount = (counts[iso] ?: 0) + 1
+        if (nextCount > 3) continue
+        counts[iso] = nextCount
+        val label = if (nextCount == 1) "$name (Online)" else "$name #$nextCount (Online)"
+        val rank = when (iso) {
+          pref -> 0
+          "en" -> 1
+          else -> 2
+        }
+        out.add(RankedSub(rank, name, nextCount, NativeSubtitle(url = subUrl, label = label, lang = iso)))
+      }
+      return out.sortedWith(compareBy<RankedSub> { it.rank }.thenBy { it.name }.thenBy { it.variant })
+        .take(36)
+        .map { it.sub }
+    }
+  }
+
+  private fun cacheAndShiftSubtitleFile(subUrl: String, offsetMs: Long): File? {
+    return try {
+      val subsDir = File(cacheDir, "winstream_subs").apply { mkdirs() }
+      val hash = MessageDigest.getInstance("SHA-256")
+        .digest(subUrl.toByteArray())
+        .take(10)
+        .joinToString("") { "%02x".format(it) }
+      val rawFile = File(subsDir, "raw_$hash.srt")
+      if (!rawFile.exists() || rawFile.length() == 0L) {
+        val req = Request.Builder()
+          .url(subUrl)
+          .header("User-Agent", DEFAULT_USER_AGENT)
+          .build()
+        sidecarHttp.newCall(req).execute().use { resp ->
+          if (!resp.isSuccessful) return null
+          rawFile.writeText(resp.body.string(), Charsets.UTF_8)
+        }
+      }
+      val rawText = rawFile.readText(Charsets.UTF_8)
+      val isVtt = rawText.trimStart().startsWith("WEBVTT", ignoreCase = true) ||
+        subUrl.lowercase(Locale.US).contains(".vtt")
+      val ext = if (isVtt) "vtt" else "srt"
+      if (offsetMs == 0L) {
+        val cleanFile = File(subsDir, "sub_${hash}_0.$ext")
+        if (!cleanFile.exists()) cleanFile.writeText(rawText, Charsets.UTF_8)
+        return cleanFile
+      }
+      val shiftedFile = File(subsDir, "sub_${hash}_${offsetMs}.$ext")
+      shiftedFile.writeText(shiftSubtitleTimestamps(rawText, offsetMs), Charsets.UTF_8)
+      shiftedFile
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun shiftSubtitleTimestamps(rawText: String, offsetMs: Long): String {
+    if (offsetMs == 0L) return rawText
+    val regex = Regex("(\\d{1,2}):(\\d{2}):(\\d{2})([,.])(\\d{3})\\s*-->\\s*(\\d{1,2}):(\\d{2}):(\\d{2})([,.])(\\d{3})")
+    fun toMs(h: String, m: String, s: String, ms: String): Long {
+      return h.toLong() * 3_600_000L + m.toLong() * 60_000L + s.toLong() * 1000L + ms.toLong()
+    }
+    fun formatMs(total: Long, sep: String): String {
+      val clamped = total.coerceAtLeast(0L)
+      val h = clamped / 3_600_000L
+      val m = (clamped % 3_600_000L) / 60_000L
+      val s = (clamped % 60_000L) / 1000L
+      val ms = clamped % 1000L
+      return String.format(Locale.US, "%02d:%02d:%02d%s%03d", h, m, s, sep, ms)
+    }
+    return regex.replace(rawText) { m ->
+      val g = m.groupValues
+      val start = toMs(g[1], g[2], g[3], g[5]) + offsetMs
+      val end = (toMs(g[6], g[7], g[8], g[10]) + offsetMs).coerceAtLeast(start.coerceAtLeast(0L) + 100L)
+      "${formatMs(start, g[4])} --> ${formatMs(end, g[9])}"
+    }
+  }
+
+  private fun maybeAutoAttachOnlineSubtitles() {
+    if (autoOnlineSubChecked || !imdbId.startsWith("tt")) return
+    val src = sources.getOrNull(currentSourceIndex) ?: return
+    if (src.subtitles.isNotEmpty()) return
+    autoOnlineSubChecked = true
+    val targetEpKey = episodeKey
+    Thread {
+      val fetched = runCatching { fetchOpenSubtitlesSync() }.getOrDefault(emptyList())
+      if (fetched.isEmpty()) return@Thread
+      val first = fetched.first()
+      val cachedFile = cacheAndShiftSubtitleFile(first.url, subtitleOffsetMs)
+      handler.post {
+        if (isFinishing || isDestroyed || episodeKey != targetEpKey) return@post
+        onlineSubtitles.clear()
+        onlineSubtitles.addAll(fetched)
+        if (cachedFile != null) {
+          localSubtitleFiles[first.url] = cachedFile
+        }
+        if (audioPreference.equals("sub", ignoreCase = true)) {
+          selectedOnlineSubUrl = first.url
+          snapshotProgress()
+          loadSource(
+            currentSourceIndex,
+            resumeOverrideSecs = lastKnownPosSecs,
+            clearFailures = false,
+            minResumeSecs = 1.0,
+          )
+          showOsd("Loaded ${first.label}")
+        }
+      }
+    }.apply {
+      isDaemon = true
+      start()
+    }
+  }
+
+  private fun fetchAndShowOnlineSubtitlesDialog() {
+    if (!imdbId.startsWith("tt")) {
+      showOsd("No IMDb ID linked for online subtitle lookup")
+      return
+    }
+    if (onlineSubtitles.isNotEmpty()) {
+      presentOnlineSubtitleChoices(onlineSubtitles)
+      return
+    }
+    showOsd("Searching OpenSubtitles...")
+    val targetEpKey = episodeKey
+    Thread {
+      val fetched = runCatching { fetchOpenSubtitlesSync() }.getOrDefault(emptyList())
+      handler.post {
+        if (isFinishing || isDestroyed || episodeKey != targetEpKey) return@post
+        if (fetched.isEmpty()) {
+          showOsd("No online subtitles found for this title")
+          return@post
+        }
+        onlineSubtitles.clear()
+        onlineSubtitles.addAll(fetched)
+        presentOnlineSubtitleChoices(fetched)
+      }
+    }.apply {
+      isDaemon = true
+      start()
+    }
+  }
+
+  private fun presentOnlineSubtitleChoices(tracks: List<NativeSubtitle>) {
+    val labels = tracks.map { sub ->
+      if (sub.url == selectedOnlineSubUrl) "● ${sub.label}" else sub.label
+    }.toTypedArray()
+    val checked = tracks.indexOfFirst { it.url == selectedOnlineSubUrl }
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Online Subtitles (OpenSubtitles)")
+        .setSingleChoiceItems(labels, checked) { dialog, which ->
+          dialog.dismiss()
+          val chosen = tracks.getOrNull(which) ?: return@setSingleChoiceItems
+          showOsd("Downloading ${chosen.label}...")
+          val targetEpKey = episodeKey
+          Thread {
+            val file = cacheAndShiftSubtitleFile(chosen.url, subtitleOffsetMs)
+            handler.post {
+              if (isFinishing || isDestroyed || episodeKey != targetEpKey) return@post
+              if (file != null) {
+                localSubtitleFiles[chosen.url] = file
+              }
+              selectedOnlineSubUrl = chosen.url
+              trackSelector?.let { sel ->
+                sel.setParameters(sel.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false))
+              }
+              snapshotProgress()
+              loadSource(
+                currentSourceIndex,
+                resumeOverrideSecs = lastKnownPosSecs,
+                clearFailures = false,
+                minResumeSecs = 1.0,
+              )
+              showOsd("Subtitle: ${chosen.label}")
+            }
+          }.start()
+        }
+        .setNegativeButton("Close", null)
+    )
+  }
+
+  private fun showSubtitleTimingDialog() {
+    val src = sources.getOrNull(currentSourceIndex)
+    val allExternalSubs = buildList {
+      if (src != null) addAll(src.subtitles)
+      for (s in onlineSubtitles) {
+        if (none { it.url == s.url }) add(s)
+      }
+    }
+    if (allExternalSubs.isEmpty()) {
+      showOsd("Timing offset requires external or online subtitles — search OpenSubtitles first")
+      return
+    }
+    val offsetSec = subtitleOffsetMs / 1000.0
+    val currentLabel = String.format(Locale.US, "%+.1fs", offsetSec)
+    val options = arrayOf(
+      "Earlier (-0.5s)",
+      "Earlier (-2.0s)",
+      "Reset to 0.0s",
+      "Later (+0.5s)",
+      "Later (+2.0s)",
+    )
+    showDialogWithHudHold(
+      AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+        .setTitle("Subtitle Timing ($currentLabel)")
+        .setItems(options) { _, which ->
+          val nextOffset = when (which) {
+            0 -> subtitleOffsetMs - 500L
+            1 -> subtitleOffsetMs - 2000L
+            2 -> 0L
+            3 -> subtitleOffsetMs + 500L
+            else -> subtitleOffsetMs + 2000L
+          }.coerceIn(-60_000L, 60_000L)
+          subtitleOffsetMs = nextOffset
+          val label = String.format(Locale.US, "%+.1fs", nextOffset / 1000.0)
+          showOsd("Applying subtitle sync $label...")
+          val targetEpKey = episodeKey
+          Thread {
+            val updatedFiles = mutableMapOf<String, File>()
+            val activeSubs = if (selectedOnlineSubUrl != null) {
+              allExternalSubs.filter { it.url == selectedOnlineSubUrl }
+            } else {
+              allExternalSubs.take(4)
+            }
+            for (sub in activeSubs) {
+              val f = cacheAndShiftSubtitleFile(sub.url, nextOffset)
+              if (f != null) updatedFiles[sub.url] = f
+            }
+            handler.post {
+              if (isFinishing || isDestroyed || episodeKey != targetEpKey) return@post
+              localSubtitleFiles.putAll(updatedFiles)
+              snapshotProgress()
+              loadSource(
+                currentSourceIndex,
+                resumeOverrideSecs = lastKnownPosSecs,
+                clearFailures = false,
+                minResumeSecs = 1.0,
+              )
+              showOsd("Subtitle Sync: $label")
+            }
+          }.start()
+        }
+        .setNegativeButton("Close", null)
+    )
+  }
+
   private fun openCurrentInExternalPlayer() {
     val src = sources.getOrNull(currentSourceIndex) ?: return
     val mime = inferMimeType(src) ?: "video/*"
@@ -1607,6 +2386,9 @@ class PlayerActivity : AppCompatActivity() {
       putExtra(RESULT_POSITION_SECS, lastKnownPosSecs)
       putExtra(RESULT_DURATION_SECS, lastKnownDurSecs)
       putExtra(RESULT_COMPLETED, completed)
+      if (switchedEpisodeInPlace && episodeKey.isNotBlank() && episodeKey != initialEpisodeKeyFromIntent) {
+        putExtra(RESULT_FINAL_EPISODE_KEY, episodeKey)
+      }
       if (!requestedNextEpisodeKey.isNullOrBlank()) {
         putExtra(RESULT_NEXT_EPISODE_KEY, requestedNextEpisodeKey)
       }

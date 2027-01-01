@@ -11,6 +11,7 @@ import {
   Languages,
   Loader2,
   RefreshCw,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
@@ -24,7 +25,7 @@ import { isCloudStreamExtension } from "../lib/cloudstreamAndroid";
 import { isNsfwContent, normalizeDedupTitleKey } from "../lib/contentFilter";
 import {
   buildGenreRails,
-  compareGenreNames,
+  buildUnifiedGenreSummary,
   resolveItemGenres,
   resolveProviderItemGenres,
 } from "../lib/genres";
@@ -37,6 +38,7 @@ import {
   getCollapsedHomeSections,
   getHideNsfw,
   getHomeSourceFilter,
+  getPinnedHomeExtIds,
   isExtHomeFeedCacheStale,
   isHomeFeedCacheStale,
   setCachedExtHomeFeeds,
@@ -408,6 +410,9 @@ export function BrowseView() {
   const [activeGenre, setActiveGenre] = useState<string | null>(null);
   const [activeApiRailKey, setActiveApiRailKey] = useState<string | null>(null);
   const [activeExtRailKey, setActiveExtRailKey] = useState<string | null>(null);
+  const [drilldownSort, setDrilldownSort] = useState<"default" | "rating" | "year" | "az">(
+    "default"
+  );
   const [refreshingRows, setRefreshingRows] = useState(false);
   const [visibleRailCount, setVisibleRailCount] = useState(4);
   const [visibleApiRailCount, setVisibleApiRailCount] = useState(4);
@@ -450,6 +455,27 @@ export function BrowseView() {
     window.addEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
     return () => window.removeEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
   }, []);
+
+  useEffect(() => {
+    const onAndroidBack = (e: Event) => {
+      if (activeExtRailKey) {
+        e.preventDefault();
+        setActiveExtRailKey(null);
+        return;
+      }
+      if (activeApiRailKey) {
+        e.preventDefault();
+        setActiveApiRailKey(null);
+        return;
+      }
+      if (activeGenre) {
+        e.preventDefault();
+        setActiveGenre(null);
+      }
+    };
+    window.addEventListener("winstream:android-back", onAndroidBack);
+    return () => window.removeEventListener("winstream:android-back", onAndroidBack);
+  }, [activeApiRailKey, activeExtRailKey, activeGenre]);
 
   const loadApiFeeds = useCallback(async (force = false) => {
     const cached = getCachedHomeFeeds();
@@ -564,9 +590,26 @@ export function BrowseView() {
     try {
       const installed = await extListInstalled();
       if (seq !== extFeedLoadSeqRef.current) return;
+      const hideNsfwPref = getHideNsfw();
+      const pinnedIds = getPinnedHomeExtIds();
+      const pinnedIndex = new Map(pinnedIds.map((id, idx) => [id, idx]));
       const cs3Plugins = installed
-        .filter((e) => e.enabled !== false && isCloudStreamExtension(e))
-        .slice(0, 6);
+        .filter(
+          (e) =>
+            e.enabled !== false &&
+            isCloudStreamExtension(e) &&
+            (!hideNsfwPref || !e.isNsfw)
+        )
+        .sort((a, b) => {
+          const aPin = pinnedIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+          const bPin = pinnedIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+          if (aPin !== bPin) return aPin - bPin;
+          const aHasTypes = (a.supportedTypes?.length ?? 0) > 0 ? 0 : 1;
+          const bHasTypes = (b.supportedTypes?.length ?? 0) > 0 ? 0 : 1;
+          if (aHasTypes !== bHasTypes) return aHasTypes - bHasTypes;
+          return a.name.localeCompare(b.name);
+        })
+        .slice(0, 10);
       setHasExtFeeds(cs3Plugins.length > 0);
       if (cs3Plugins.length === 0) {
         setExtFeedBundles([]);
@@ -578,19 +621,30 @@ export function BrowseView() {
         return;
       }
 
-      const settled = await Promise.allSettled(
-        cs3Plugins.map(async (ext): Promise<ExtHomeFeedBundle> => ({
-          ext,
-          sections: await extGetHomeSections(ext.id),
-        }))
+      const slots: Array<ExtHomeFeedBundle | null> = cs3Plugins.map(() => null);
+      const CONCURRENCY = 4;
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (seq === extFeedLoadSeqRef.current && cursor < cs3Plugins.length) {
+          const idx = cursor;
+          cursor += 1;
+          const ext = cs3Plugins[idx];
+          if (!ext) continue;
+          try {
+            const sections = await extGetHomeSections(ext.id);
+            if (sections.length > 0) {
+              slots[idx] = { ext, sections };
+            }
+          } catch {
+            // Skip failing plugin without blocking other home feeds
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, cs3Plugins.length) }, () => worker())
       );
       if (seq !== extFeedLoadSeqRef.current) return;
-      const nextBundles: ExtHomeFeedBundle[] = [];
-      for (const res of settled) {
-        if (res.status === "fulfilled" && res.value.sections.length > 0) {
-          nextBundles.push(res.value);
-        }
-      }
+      const nextBundles = slots.filter((b): b is ExtHomeFeedBundle => b !== null);
       setExtFeedBundles(nextBundles);
       setCachedExtHomeFeeds({
         bundles: nextBundles,
@@ -619,12 +673,15 @@ export function BrowseView() {
   const sanitizedExtFeedBundles = useMemo<ExtHomeFeedBundle[]>(() => {
     if (!hideNsfw) return extFeedBundles;
     return extFeedBundles
+      .filter((bundle) => !bundle.ext.isNsfw)
       .map((bundle) => ({
         ext: bundle.ext,
         sections: bundle.sections
           .map((sec) => ({
             name: sec.name,
-            items: sec.items.filter((item) => !isNsfwContent({ title: item.name })),
+            items: sec.items.filter(
+              (item) => !item.isNsfw && !isNsfwContent({ title: item.name })
+            ),
           }))
           .filter((sec) => sec.items.length > 0),
       }))
@@ -810,7 +867,7 @@ export function BrowseView() {
         title: item.title,
         category: isSeries ? "series" : "movies",
         posterUrl: item.poster,
-        backdropUrl: item.poster,
+        backdropUrl: undefined,
         aspectRatio: "2:3",
         quality: "HLS",
         streamType: "hls",
@@ -861,7 +918,7 @@ export function BrowseView() {
         title: item.name,
         category: cat,
         posterUrl: item.posterUrl,
-        backdropUrl: item.posterUrl,
+        backdropUrl: undefined,
         aspectRatio: "2:3",
         quality: "HLS",
         streamType: "hls",
@@ -1102,6 +1159,7 @@ export function BrowseView() {
       if (bundle.series.length > 0) {
         const remaining: ProviderMediaItem[] = [];
         for (const item of bundle.series) {
+          if (isLiveMediaItem(item)) continue;
           const key = normalizeDedupTitleKey(item.title, item.year, true);
           if (shownTitles.has(key)) continue;
           shownTitles.add(key);
@@ -1172,9 +1230,18 @@ export function BrowseView() {
   );
 
   const filteredExtCategoryGroups = useMemo(() => {
-    if (categoryFilter === "all") return [];
+    const trimmedQuery = debouncedQuery.trim().toLowerCase();
+    if (categoryFilter === "all" && languageFilter === "all" && !trimmedQuery) {
+      return [];
+    }
     const groups: Array<{ ext: ExtInstalledEntry; items: ExtHomeItem[] }> = [];
     for (const bundle of visibleExtFeedBundles) {
+      const extLang =
+        bundle.ext.lang &&
+        bundle.ext.lang.toLowerCase() !== "all" &&
+        bundle.ext.lang.toLowerCase() !== "multi"
+          ? bundle.ext.lang
+          : undefined;
       const seen = new Set<string>();
       const matched: ExtHomeItem[] = [];
       for (const sec of bundle.sections) {
@@ -1185,6 +1252,27 @@ export function BrowseView() {
           if (categoryFilter === "series" && mType !== "series") continue;
           if (categoryFilter === "anime" && mType !== "anime") continue;
           if (categoryFilter === "live" && mType !== "live") continue;
+          if (
+            trimmedQuery &&
+            !item.name.toLowerCase().includes(trimmedQuery) &&
+            !sec.name.toLowerCase().includes(trimmedQuery)
+          ) {
+            continue;
+          }
+          if (
+            languageFilter !== "all" &&
+            !providerItemMatchesLanguage(
+              {
+                title: item.name,
+                language: extLang,
+                section: sec.name,
+              },
+              languageFilter,
+              includeUntaggedInLanguageFilter
+            )
+          ) {
+            continue;
+          }
           seen.add(item.url);
           matched.push(item);
         }
@@ -1192,43 +1280,62 @@ export function BrowseView() {
       if (matched.length > 0) groups.push({ ext: bundle.ext, items: matched });
     }
     return groups;
-  }, [categoryFilter, visibleExtFeedBundles]);
+  }, [
+    categoryFilter,
+    debouncedQuery,
+    includeUntaggedInLanguageFilter,
+    languageFilter,
+    visibleExtFeedBundles,
+  ]);
 
   const filteredExtTotal = useMemo(
     () => filteredExtCategoryGroups.reduce((sum, g) => sum + g.items.length, 0),
     [filteredExtCategoryGroups]
   );
 
-  // Build unified Genre pill counts across both visible API feeds and visible local catalog
-  const unifiedGenres = useMemo(() => {
-    const counts = new Map<string, number>();
-    const bump = (genre: string) => {
-      counts.set(genre, (counts.get(genre) ?? 0) + 1);
-    };
+  // Build unified Genre pill counts across local catalog, API feeds, and CS3 home feeds
+  const unifiedGenreSummary = useMemo(
+    () =>
+      buildUnifiedGenreSummary(
+        visibleCatalog,
+        visibleFeedBundles,
+        visibleExtFeedBundles
+      ),
+    [visibleCatalog, visibleExtFeedBundles, visibleFeedBundles]
+  );
+  const unifiedGenres = unifiedGenreSummary.genres;
+  const totalUnifiedGenreItems = unifiedGenreSummary.totalItems;
 
-    for (const item of visibleCatalog) {
-      if (item.category === "live") continue;
-      for (const genre of resolveItemGenres(item).slice(0, 6)) {
-        bump(genre);
-      }
-    }
-
-    for (const bundle of visibleFeedBundles) {
-      const seenIds = new Set<string>();
-      for (const item of [...bundle.home, ...bundle.movies, ...bundle.series]) {
-        if (seenIds.has(item.id)) continue;
-        seenIds.add(item.id);
-        if (isLiveMediaItem(item)) continue;
-        for (const genre of resolveProviderItemGenres(item).slice(0, 6)) {
-          bump(genre);
+  const activeGenreExtGroups = useMemo(() => {
+    if (!activeGenre) return [];
+    const groups: Array<{ ext: ExtInstalledEntry; items: ExtHomeItem[] }> = [];
+    for (const bundle of visibleExtFeedBundles) {
+      const seen = new Set<string>();
+      const matched: ExtHomeItem[] = [];
+      for (const sec of bundle.sections) {
+        for (const item of sec.items) {
+          if ((item.mediaType ?? "movie").toLowerCase() === "live") continue;
+          if (seen.has(item.url)) continue;
+          seen.add(item.url);
+          const genres = unifiedGenreSummary.extItemGenres.get(
+            `${bundle.ext.id}:${item.url}`
+          );
+          if (genres?.includes(activeGenre)) {
+            matched.push(item);
+          }
         }
       }
+      if (matched.length > 0) {
+        groups.push({ ext: bundle.ext, items: matched });
+      }
     }
+    return groups;
+  }, [activeGenre, unifiedGenreSummary.extItemGenres, visibleExtFeedBundles]);
 
-    return Array.from(counts.keys())
-      .sort((a, b) => compareGenreNames(a, b, counts))
-      .map((genre) => ({ genre, count: counts.get(genre) ?? 0 }));
-  }, [visibleCatalog, visibleFeedBundles]);
+  const activeGenreExtTotal = useMemo(
+    () => activeGenreExtGroups.reduce((sum, g) => sum + g.items.length, 0),
+    [activeGenreExtGroups]
+  );
 
   const activeGenreCatalogItems = useMemo(() => {
     if (!activeGenre) return [];
@@ -1431,7 +1538,12 @@ export function BrowseView() {
     }
   };
 
-  if (bootstrapping || catalogLoading || (catalog.length === 0 && apiFeedsLoading && extFeedBundles.length === 0)) {
+  if (
+    bootstrapping ||
+    catalogLoading ||
+    (catalog.length === 0 && apiFeedsLoading && totalExtFeedItems === 0) ||
+    (catalog.length === 0 && totalApiFeedItems === 0 && extFeedsLoading && totalExtFeedItems === 0)
+  ) {
     return (
       <div className="space-y-6">
         <div className="h-[300px] w-full animate-pulse rounded-2xl border border-[#27272a] bg-[#18181b]" />
@@ -1568,6 +1680,9 @@ export function BrowseView() {
                       onClick={() => {
                         setSourceFilterState(src.id);
                         setHomeSourceFilter(src.id);
+                        setActiveGenre(null);
+                        setActiveApiRailKey(null);
+                        setActiveExtRailKey(null);
                       }}
                       className={`inline-flex h-9 shrink-0 items-center rounded-lg px-3 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:h-8 ${
                         active
@@ -1656,8 +1771,14 @@ export function BrowseView() {
             aria-label="Browse genres"
             className="scrollbar-none flex min-w-0 items-center gap-2 overflow-x-auto py-0.5"
           >
-            <span className="inline-flex h-9 shrink-0 items-center rounded-lg bg-[#6366f1] px-3 text-[12px] font-semibold text-white sm:h-8">
-              All Genres ({unifiedGenres.length})
+            <span
+              title={`${unifiedGenres.length} genres`}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3 text-[12px] font-semibold text-white sm:h-8"
+            >
+              <span>All</span>
+              <span className="text-[11px] text-indigo-100/85 tabular-nums">
+                {totalUnifiedGenreItems}
+              </span>
             </span>
             {unifiedGenres.map(({ genre, count }) => (
               <button
@@ -1673,14 +1794,21 @@ export function BrowseView() {
           </div>
         )}
 
-        {hasFeedProviders && totalApiFeedItems === 0 && apiFeedsLoading && (
+        {hasFeedProviders &&
+          totalApiFeedItems === 0 &&
+          apiFeedsLoading &&
+          (effectiveSourceFilter === "all" || effectiveSourceFilter.startsWith("provider:")) && (
           <div className="inline-flex items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] text-[#a1a1aa]">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
             <span>Loading API catalog feeds...</span>
           </div>
         )}
 
-        {hasFeedProviders && totalApiFeedItems === 0 && !apiFeedsLoading && apiFeedError && (
+        {hasFeedProviders &&
+          totalApiFeedItems === 0 &&
+          !apiFeedsLoading &&
+          apiFeedError &&
+          (effectiveSourceFilter === "all" || effectiveSourceFilter.startsWith("provider:")) && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-[#18181b] px-4 py-3">
             <div className="min-w-0">
               <p className="text-[13px] font-medium text-[#fafafa]">
@@ -1730,7 +1858,10 @@ export function BrowseView() {
           </div>
         )}
 
-        {hasExtFeeds && totalExtFeedItems === 0 && extFeedsLoading && (
+        {hasExtFeeds &&
+          totalExtFeedItems === 0 &&
+          extFeedsLoading &&
+          (effectiveSourceFilter === "all" || effectiveSourceFilter.startsWith("ext:")) && (
           <div className="inline-flex items-center gap-2 rounded-lg border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] text-[#a1a1aa]">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
             <span>Loading CloudStream plugin feeds...</span>
@@ -1926,11 +2057,51 @@ export function BrowseView() {
     );
   }
 
-  const gridItems = activeGenre ? activeGenreCatalogItems : visibleCatalog;
-  const apiGroups = activeGenre ? activeGenreApiGroups : filteredApiCategoryGroups;
+  const rawGridItems = activeGenre ? activeGenreCatalogItems : visibleCatalog;
+  const rawApiGroups = activeGenre ? activeGenreApiGroups : filteredApiCategoryGroups;
   const apiTotal = activeGenre ? activeGenreApiTotal : filteredApiTotal;
-  const extGroups = activeGenre ? [] : filteredExtCategoryGroups;
-  const extTotal = activeGenre ? 0 : filteredExtTotal;
+  const rawExtGroups = activeGenre ? activeGenreExtGroups : filteredExtCategoryGroups;
+  const extTotal = activeGenre ? activeGenreExtTotal : filteredExtTotal;
+
+  const gridItems =
+    drilldownSort === "default"
+      ? rawGridItems
+      : [...rawGridItems].sort((a, b) => {
+          if (drilldownSort === "az") return a.title.localeCompare(b.title);
+          if (drilldownSort === "year") {
+            return (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title);
+          }
+          return (
+            (parseFloat(b.rating ?? "0") || 0) - (parseFloat(a.rating ?? "0") || 0) ||
+            a.title.localeCompare(b.title)
+          );
+        });
+
+  const apiGroups =
+    drilldownSort === "default"
+      ? rawApiGroups
+      : rawApiGroups.map((grp) => ({
+          ...grp,
+          items: [...grp.items].sort((a, b) => {
+            if (drilldownSort === "az") return a.title.localeCompare(b.title);
+            return (
+              (parseProviderYear(b.year) ?? 0) - (parseProviderYear(a.year) ?? 0) ||
+              a.title.localeCompare(b.title)
+            );
+          }),
+        }));
+
+  const extGroups =
+    drilldownSort !== "az"
+      ? rawExtGroups
+      : rawExtGroups.map((grp) => ({
+          ...grp,
+          items: [...grp.items].sort((a, b) => a.name.localeCompare(b.name)),
+        }));
+  const activeSourceLabel =
+    effectiveSourceFilter !== "all"
+      ? availableSources.find((s) => s.id === effectiveSourceFilter)?.label ?? null
+      : null;
 
   const categoryTitle =
     categoryFilter === "movies"
@@ -1977,18 +2148,65 @@ export function BrowseView() {
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">
             {gridItems.length + apiTotal + extTotal}
           </span>
+          {activeSourceLabel && (
+            <button
+              type="button"
+              onClick={() => {
+                setSourceFilterState("all");
+                setHomeSourceFilter("all");
+              }}
+              aria-label={`Clear source filter ${activeSourceLabel}`}
+              title="Show all sources"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/15 px-2 text-[11px] font-medium text-indigo-200 transition-colors hover:bg-indigo-500/25"
+            >
+              <span>{activeSourceLabel}</span>
+              <X className="h-3 w-3" />
+            </button>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveGenre(null);
-            resetFilters();
-          }}
-          className="text-[12px] font-medium text-indigo-400 hover:text-indigo-300"
-        >
-          Back to Home
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {gridItems.length + apiTotal + extTotal > 1 && (
+            <div
+              role="group"
+              aria-label="Sort items"
+              className="inline-flex items-center rounded-lg border border-[#27272a] bg-[#111114] p-0.5"
+            >
+              {(
+                [
+                  { id: "default", label: "Default" },
+                  { id: "rating", label: "Rating" },
+                  { id: "year", label: "Year" },
+                  { id: "az", label: "A–Z" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDrilldownSort(opt.id)}
+                  className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors ${
+                    drilldownSort === opt.id
+                      ? "bg-[#6366f1] text-white"
+                      : "text-[#a1a1aa] hover:text-[#fafafa]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveGenre(null);
+              resetFilters();
+            }}
+            className="text-[12px] font-medium text-indigo-400 hover:text-indigo-300"
+          >
+            Back to Home
+          </button>
+        </div>
       </div>
 
       {!activeGenre && <LanguageFilterBanner />}
@@ -2042,7 +2260,7 @@ export function BrowseView() {
         </div>
       ))}
 
-      {apiTotal > 0 && gridItems.length > 0 && (
+      {(apiTotal > 0 || extTotal > 0) && gridItems.length > 0 && (
         <div className="flex items-center gap-2 pt-2">
           <h2 className="text-[14px] font-semibold text-[#fafafa]">Local Catalog</h2>
           <span className="rounded-md border border-[#27272a] bg-[#18181b] px-2 py-0.5 text-[11px] font-semibold text-[#a1a1aa] tabular-nums">

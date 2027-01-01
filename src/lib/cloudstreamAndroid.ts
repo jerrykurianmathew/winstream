@@ -186,6 +186,7 @@ interface MinimalCs3Detail {
 interface MinimalCs3Video {
   url: string;
   quality: string;
+  streamType?: string;
   headers: Record<string, string>;
   subtitles: Array<{ url: string; label: string; lang: string }>;
 }
@@ -290,17 +291,48 @@ export function pickCs3EpisodeForTarget<T extends MinimalCs3Episode>(
   return null;
 }
 
-function inferCs3StreamType(url: string): StreamType {
+function inferCs3StreamType(url: string, explicitType?: string): StreamType {
+  if (explicitType?.toLowerCase() === "hls") return "hls";
   return url.toLowerCase().includes(".m3u8") ? "hls" : "mp4";
 }
 
 function inferCs3QualityBadge(quality: string): QualityBadge {
   const lower = quality.toLowerCase();
-  if (lower.includes("2160") || lower.includes("4k")) return "4K";
-  if (lower.includes("1080")) return "1080p";
-  if (lower.includes("720")) return "720p";
-  if (lower.includes("480") || lower.includes("360") || lower.includes("sd")) return "SD";
+  if (lower.includes("2160") || lower.includes("4k") || lower.includes("uhd") || lower.includes("8k")) {
+    return "4K";
+  }
+  if (
+    lower.includes("1440") ||
+    lower.includes("2k") ||
+    lower.includes("qhd") ||
+    lower.includes("1080") ||
+    lower.includes("fhd")
+  ) {
+    return "1080p";
+  }
+  if (lower.includes("720") || /\bhd\b/.test(lower)) return "720p";
+  if (
+    lower.includes("480") ||
+    lower.includes("360") ||
+    lower.includes("240") ||
+    lower.includes("sd")
+  ) {
+    return "SD";
+  }
   return "HLS";
+}
+
+function cs3QualityRank(label: string): number {
+  const lower = label.toLowerCase();
+  if (lower.includes("2160") || lower.includes("4k") || lower.includes("uhd") || lower.includes("8k")) {
+    return 2160;
+  }
+  if (lower.includes("1440") || lower.includes("2k") || lower.includes("qhd")) return 1440;
+  if (lower.includes("1080") || lower.includes("fhd")) return 1080;
+  if (lower.includes("720") || /\bhd\b/.test(lower)) return 720;
+  if (lower.includes("480")) return 480;
+  if (lower.includes("360")) return 360;
+  return 500;
 }
 
 export async function resolveCs3StreamsForTitle(opts: {
@@ -362,7 +394,7 @@ export async function resolveCs3StreamsForTitle(opts: {
       return (videos ?? []).map((v) => ({
         label: v.quality ? `${ext.name} · ${v.quality}` : ext.name,
         url: v.url,
-        streamType: inferCs3StreamType(v.url),
+        streamType: inferCs3StreamType(v.url, v.streamType),
         quality: inferCs3QualityBadge(v.quality),
         headers: Object.keys(v.headers ?? {}).length > 0 ? v.headers : undefined,
         subtitles: (v.subtitles ?? []).map((s) => ({
@@ -384,7 +416,7 @@ export async function resolveCs3StreamsForTitle(opts: {
       out.push(src);
     }
   }
-  return out;
+  return out.sort((a, b) => cs3QualityRank(b.label) - cs3QualityRank(a.label));
 }
 
 export function cs3Invoke<T>(

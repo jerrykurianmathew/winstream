@@ -1,7 +1,9 @@
 import {
   Download,
+  FolderGit2,
   Globe,
   Loader2,
+  Pin,
   Plus,
   Power,
   Puzzle,
@@ -30,10 +32,15 @@ import {
 } from "../lib/cloudstreamAndroid";
 import {
   HOME_PREFS_UPDATED_EVENT,
+  clearCachedExtHomeFeeds,
   getHideNsfw,
+  getPinnedHomeExtIds,
+  setExtensionUpdateCount,
   setHideNsfw as persistHideNsfw,
+  togglePinnedHomeExtId,
 } from "../lib/homePreferences";
 import { useAppStore } from "../store/useAppStore";
+import { useSyncStore } from "../store/useSyncStore";
 import {
   EXTENSIONS_UPDATED_EVENT,
   extAddRepo,
@@ -56,6 +63,7 @@ import {
   extTestNuvioPlugins,
   extTestRepo,
   extToggleEnabled,
+  extToggleRepo,
   extUninstall,
   isNuvioExtension,
   notifyExtensionsUpdated,
@@ -90,6 +98,7 @@ const SAMPLE_REPO_URL =
 
 export function ExtensionsView() {
   const { setActiveView, pushToast } = useAppStore();
+  const { syncedExtensionEntries } = useSyncStore();
 
   const [tab, setTab] = useState<"installed" | "available">("installed");
   const [repos, setRepos] = useState<ExtRepo[]>([]);
@@ -97,8 +106,12 @@ export function ExtensionsView() {
   const [catalog, setCatalog] = useState<ExtCatalogEntry[]>([]);
   const [repoInput, setRepoInput] = useState("");
   const [hideNsfw, setHideNsfw] = useState<boolean>(() => getHideNsfw());
+  const [pinnedHomeExtIds, setPinnedHomeExtIds] = useState<string[]>(() => getPinnedHomeExtIds());
   useEffect(() => {
-    const syncPrefs = () => setHideNsfw(getHideNsfw());
+    const syncPrefs = () => {
+      setHideNsfw(getHideNsfw());
+      setPinnedHomeExtIds(getPinnedHomeExtIds());
+    };
     window.addEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
     return () => window.removeEventListener(HOME_PREFS_UPDATED_EVENT, syncPrefs);
   }, []);
@@ -130,6 +143,7 @@ export function ExtensionsView() {
   const [netUserAgent, setNetUserAgent] = useState("");
   const [savingNet, setSavingNet] = useState(false);
   const [testingRepoUrl, setTestingRepoUrl] = useState<string | null>(null);
+  const [busyRepoUrl, setBusyRepoUrl] = useState<string | null>(null);
   const [repoTestBadge, setRepoTestBadge] = useState<Record<string, { ok: boolean; label: string }>>({});
   const [nuvioHealthMap, setNuvioHealthMap] = useState<Record<string, NuvioPluginHealthEntry>>({});
   const [testingNuvio, setTestingNuvio] = useState(false);
@@ -217,6 +231,19 @@ export function ExtensionsView() {
     () => catalog.filter((entry) => entry.installed && entry.updateAvailable),
     [catalog]
   );
+
+  useEffect(() => {
+    setExtensionUpdateCount(updatableEntries.length);
+  }, [updatableEntries.length]);
+
+  const missingSyncedPlugins = useMemo(() => {
+    if (syncedExtensionEntries.length === 0) return [];
+    const installedIds = new Set(installed.map((e) => e.id));
+    const catalogIds = new Set(catalog.map((c) => c.id));
+    return syncedExtensionEntries.filter(
+      (s) => !installedIds.has(s.id) && (catalog.length === 0 || catalogIds.has(s.id))
+    );
+  }, [catalog, installed, syncedExtensionEntries]);
 
   const hasMultipleCatalogKinds = useMemo(() => {
     let hasNuvio = false;
@@ -790,12 +817,44 @@ export function ExtensionsView() {
     }
   };
 
+  const handleToggleRepo = async (repo: ExtRepo) => {
+    const nextEnabled = repo.enabled === false;
+    setBusyRepoUrl(repo.url);
+    setErrorMsg(null);
+    try {
+      await extToggleRepo(repo.url, nextEnabled);
+      await loadLocal();
+      clearCachedExtHomeFeeds();
+      if (nextEnabled) {
+        await refreshCatalog();
+      } else {
+        setCatalog((prev) =>
+          prev.filter((item) => item.repoUrl.trim().toLowerCase() !== repo.url.trim().toLowerCase())
+        );
+      }
+      notifyExtensionsUpdated();
+      pushToast(
+        "info",
+        nextEnabled ? `Enabled repo ${repo.name}` : `Disabled repo ${repo.name}`
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+      pushToast("error", "Repo toggle failed", msg);
+    } finally {
+      setBusyRepoUrl(null);
+    }
+  };
+
   const handleRemoveRepo = async (url: string) => {
     setErrorMsg(null);
     try {
       await extRemoveRepo(url);
       await loadLocal();
-      setCatalog((prev) => prev.filter((item) => item.repoUrl !== url));
+      clearCachedExtHomeFeeds();
+      setCatalog((prev) =>
+        prev.filter((item) => item.repoUrl.trim().toLowerCase() !== url.trim().toLowerCase())
+      );
       notifyExtensionsUpdated();
       pushToast("info", "Removed extension repository");
     } catch (err: unknown) {
@@ -990,14 +1049,48 @@ export function ExtensionsView() {
   };
 
   return (
-    <section aria-labelledby="extensions-heading" className="space-y-6">
+    <section aria-labelledby="extensions-heading" className="space-y-5">
+      {/* Unified Sources Switcher */}
+      <div
+        role="tablist"
+        aria-label="Source management views"
+        className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-[#27272a] bg-[#111114] p-1"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={true}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3 text-[12px] font-semibold text-white"
+        >
+          <Puzzle className="h-3.5 w-3.5" />
+          <span>{hasNativeCloudStreamHost() ? "Extensions (CS3 & JS)" : "JS Extensions"}</span>
+          {updatableEntries.length > 0 && (
+            <span className="rounded-full bg-white/20 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+              {updatableEntries.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={false}
+          onClick={() => setActiveView("plugins")}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#fafafa]"
+        >
+          <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />
+          <span>Addons &amp; API Providers</span>
+        </button>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 id="extensions-heading" className="text-[20px] font-semibold text-[#fafafa]">
             Extensions
           </h1>
           <p className="mt-0.5 text-[12px] text-[#a1a1aa]">
-            Mangayomi &amp; Nuvio JavaScript repositories executed locally in a QuickJS sandbox
+            {hasNativeCloudStreamHost()
+              ? "Mangayomi, Nuvio JS & CloudStream (.cs3) extension repositories"
+              : "Mangayomi & Nuvio JavaScript repositories executed locally in a QuickJS sandbox"}
           </p>
         </div>
 
@@ -1035,7 +1128,7 @@ export function ExtensionsView() {
           </button>
           <button
             type="button"
-            disabled={loadingCatalog || repos.length === 0}
+            disabled={loadingCatalog || repos.every((r) => r.enabled === false)}
             onClick={() => void refreshCatalog()}
             className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23] disabled:opacity-50"
           >
@@ -1047,6 +1140,41 @@ export function ExtensionsView() {
         </div>
       </div>
 
+      {/* Synced Plugins from Other Devices Banner */}
+      {missingSyncedPlugins.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-[13px] font-semibold text-[#fafafa]">
+              {missingSyncedPlugins.length} synced plugin
+              {missingSyncedPlugins.length === 1 ? "" : "s"} available from your profile
+            </p>
+            <p className="truncate text-[11px] text-indigo-200/80">
+              {missingSyncedPlugins
+                .slice(0, 4)
+                .map((p) => p.name)
+                .join(", ")}
+              {missingSyncedPlugins.length > 4
+                ? ` +${missingSyncedPlugins.length - 4} more`
+                : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isBulkBusy}
+            onClick={() =>
+              void handleBulkInstall(
+                missingSyncedPlugins.map((p) => ({ id: p.id, name: p.name })),
+                "Installing"
+              )
+            }
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5] disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Install All ({missingSyncedPlugins.length})</span>
+          </button>
+        </div>
+      )}
+
       {/* Repositories section */}
       <div className="space-y-3 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
         <h2 className="text-[13px] font-semibold text-[#fafafa]">Repositories</h2>
@@ -1055,7 +1183,11 @@ export function ExtensionsView() {
             type="url"
             value={repoInput}
             onChange={(e) => setRepoInput(e.target.value)}
-            placeholder="Mangayomi (anime_index.json) or Nuvio (manifest.json) repository URL"
+            placeholder={
+              hasNativeCloudStreamHost()
+                ? "Mangayomi (anime_index.json), Nuvio (manifest.json), or CloudStream (repo.json) URL"
+                : "Mangayomi (anime_index.json) or Nuvio (manifest.json) repository URL"
+            }
             aria-label="Mangayomi anime_index.json or Nuvio manifest.json repository URL"
             className="h-9 min-w-[240px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 text-[12px] text-[#fafafa] placeholder:text-[#52525b] focus:border-indigo-500 focus:outline-none"
           />
@@ -1086,20 +1218,29 @@ export function ExtensionsView() {
           <div className="space-y-1.5 pt-1">
             {repos.map((repo) => {
               const badge = repoTestBadge[repo.url];
+              const isEnabled = repo.enabled !== false;
+              const isRepoBusy = busyRepoUrl === repo.url;
               return (
                 <div
                   key={repo.url}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2"
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] px-3 py-2 transition-opacity ${
+                    isEnabled ? "" : "opacity-70"
+                  }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="truncate text-[12px] font-semibold text-[#fafafa]">{repo.name}</p>
+                      {!isEnabled && (
+                        <span className="rounded border border-[#3f3f46] bg-[#18181b] px-1.5 py-0.5 text-[10px] font-medium text-[#a1a1aa]">
+                          Disabled
+                        </span>
+                      )}
                       {typeof repo.extensionCount === "number" && repo.extensionCount > 0 && (
                         <span className="rounded border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 text-[10px] text-[#a1a1aa] tabular-nums">
                           {repo.extensionCount} entries
                         </span>
                       )}
-                      {repo.lastError && (
+                      {repo.lastError && isEnabled && (
                         <span
                           title={repo.lastError}
                           className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-300"
@@ -1124,11 +1265,31 @@ export function ExtensionsView() {
                   <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
+                      disabled={isRepoBusy}
+                      aria-pressed={isEnabled}
+                      onClick={() => void handleToggleRepo(repo)}
+                      aria-label={isEnabled ? `Disable ${repo.name}` : `Enable ${repo.name}`}
+                      title={isEnabled ? "Disable repository" : "Enable repository"}
+                      className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 sm:h-7 ${
+                        isEnabled
+                          ? "border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:border-amber-500/40 hover:text-amber-300"
+                          : "border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                      }`}
+                    >
+                      {isRepoBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Power className="h-3 w-3" />
+                      )}
+                      <span>{isEnabled ? "Disable" : "Enable"}</span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={testingRepoUrl === repo.url}
                       onClick={() => void handleTestRepo(repo.url)}
                       aria-label={`Test ${repo.name}`}
                       title="Test connection"
-                      className="inline-flex h-7 items-center gap-1 rounded border border-[#27272a] bg-[#18181b] px-2 text-[11px] text-[#a1a1aa] hover:text-[#fafafa] disabled:opacity-50"
+                      className="inline-flex h-8 items-center gap-1 rounded border border-[#27272a] bg-[#18181b] px-2 text-[11px] text-[#a1a1aa] hover:text-[#fafafa] disabled:opacity-50 sm:h-7"
                     >
                       {testingRepoUrl === repo.url ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -1141,7 +1302,7 @@ export function ExtensionsView() {
                       type="button"
                       onClick={() => void handleRemoveRepo(repo.url)}
                       aria-label={`Remove ${repo.name}`}
-                      className="flex h-7 w-7 items-center justify-center rounded text-[#71717a] hover:bg-rose-500/15 hover:text-rose-400"
+                      className="flex h-8 w-8 items-center justify-center rounded text-[#71717a] hover:bg-rose-500/15 hover:text-rose-400 sm:h-7 sm:w-7"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -1740,6 +1901,36 @@ export function ExtensionsView() {
                         className="flex h-8 w-8 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {isCs3 && (ext.supportedTypes?.length ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nowPinned = togglePinnedHomeExtId(ext.id);
+                          setPinnedHomeExtIds(getPinnedHomeExtIds());
+                          pushToast(
+                            "info",
+                            nowPinned ? `Pinned ${ext.name} to Home` : `Unpinned ${ext.name} from Home`
+                          );
+                        }}
+                        aria-label={
+                          pinnedHomeExtIds.includes(ext.id)
+                            ? `Unpin ${ext.name} from Home`
+                            : `Pin ${ext.name} to Home`
+                        }
+                        title={
+                          pinnedHomeExtIds.includes(ext.id)
+                            ? "Pinned to top of Home feeds — click to unpin"
+                            : "Pin this plugin's feeds to top of Home"
+                        }
+                        className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+                          pinnedHomeExtIds.includes(ext.id)
+                            ? "border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                            : "border-[#27272a] bg-[#111114] text-[#71717a] hover:border-[#3f3f46] hover:text-[#fafafa]"
+                        }`}
+                      >
+                        <Pin className="h-3.5 w-3.5" />
                       </button>
                     )}
                     <button

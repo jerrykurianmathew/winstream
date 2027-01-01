@@ -56,6 +56,7 @@ impl Database {
         };
         db.init_schema()?;
         let _ = db.remove_repo("winstream-demo");
+        let _ = db.prune_search_cache(200);
         Ok(db)
     }
 
@@ -1998,6 +1999,9 @@ impl Database {
         if let Some(skip) = patch.auto_skip_intro {
             current.auto_skip_intro = skip;
         }
+        if let Some(secs) = patch.manual_skip_secs {
+            current.manual_skip_secs = secs.clamp(15, 300);
+        }
         if let Some(dns) = patch.dns_mode {
             current.dns_mode = dns;
         }
@@ -2168,6 +2172,48 @@ impl Database {
         let conn = self.lock()?;
         conn.execute("DELETE FROM nuvio_plugin_health", [])?;
         Ok(())
+    }
+
+    /// Prune unreferenced `__search_cache__` items (keeping up to `keep_limit` newest rows,
+    /// while never deleting items present in `favorites` or active `watch_history`).
+    pub fn prune_search_cache(&self, keep_limit: usize) -> Result<usize, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM media_items
+             WHERE rowid IN (
+                 SELECT m.rowid
+                 FROM media_items m
+                 WHERE COALESCE(m.section, '') = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM favorites f
+                       WHERE f.plugin_id = m.plugin_id AND f.item_id = m.item_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM watch_history h
+                       WHERE h.plugin_id = m.plugin_id
+                         AND h.item_id = m.item_id
+                         AND h.deleted_at IS NULL
+                   )
+                 ORDER BY m.rowid DESC
+                 LIMIT -1 OFFSET ?2
+             )",
+            params![SEARCH_CACHE_SECTION, keep_limit as i64],
+        )?;
+        if deleted > 0 {
+            rebuild_fts(&tx)?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Clear all unreferenced transient search/enrichment cache rows without touching
+    /// favorites, watch history, playlists, or enabled repository catalogs.
+    pub fn clear_transient_caches(&self) -> Result<usize, AppError> {
+        let pruned_items = self.prune_search_cache(0)?;
+        let conn = self.lock()?;
+        let cleared_ext = conn.execute("DELETE FROM external_id_cache", [])?;
+        Ok(pruned_items + cleared_ext)
     }
 
 }

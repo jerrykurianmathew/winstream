@@ -259,6 +259,7 @@ impl EmbeddedMpvManager {
             subtitle_delay: 0.0,
             subtitle_scale: 1.0,
             auto_skip_intro: settings.auto_skip_intro,
+            manual_skip_secs: settings.manual_skip_secs,
             audio_preference: settings.audio_preference,
             preferred_audio_lang: settings.preferred_audio_lang.clone(),
             preferred_subtitle_lang: settings.preferred_subtitle_lang.clone(),

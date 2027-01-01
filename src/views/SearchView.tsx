@@ -1,4 +1,4 @@
-import { Loader2, Puzzle, Search, Tv } from "lucide-react";
+import { Clock, Loader2, Puzzle, Search, Tv, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { LanguageFilterBanner } from "../components/LanguageFilterBanner";
@@ -14,9 +14,17 @@ import {
   isCloudStreamExtension,
 } from "../lib/cloudstreamAndroid";
 import { isNsfwContent } from "../lib/contentFilter";
-import { HOME_PREFS_UPDATED_EVENT, getHideNsfw } from "../lib/homePreferences";
+import {
+  HOME_PREFS_UPDATED_EVENT,
+  addRecentSearchQuery,
+  clearRecentSearchQueries,
+  getHideNsfw,
+  getRecentSearchQueries,
+  removeRecentSearchQuery,
+} from "../lib/homePreferences";
 import {
   UNTAGGED_LANGUAGE_FILTER,
+  filterItemsByLanguage,
   providerItemMatchesLanguage,
 } from "../lib/languages";
 import {
@@ -164,9 +172,14 @@ export function SearchView() {
   const [liveCatalogItems, setLiveCatalogItems] = useState<CatalogItem[]>([]);
   const [liveCatalogLoading, setLiveCatalogLoading] = useState(false);
   const [showFailedSources, setShowFailedSources] = useState(false);
+  const [recentQueries, setRecentQueries] = useState<string[]>(() => getRecentSearchQueries());
 
   useEffect(() => {
     setShowFailedSources(false);
+    const trimmed = debouncedQuery.trim();
+    if (trimmed.length >= 2) {
+      setRecentQueries(addRecentSearchQuery(trimmed));
+    }
   }, [debouncedQuery]);
 
   const lastGlobalQueryRef = useRef(debouncedQuery.trim());
@@ -305,7 +318,8 @@ export function SearchView() {
       setExtError(null);
       const trimmed = debouncedQuery.trim();
       const req =
-        trimmed === "" && extBrowseMode === "latest"
+        trimmed === "" &&
+        (isCloudStreamExtension(activeExtension) || extBrowseMode === "latest")
           ? extLatest(activeExtension.id, extPage)
           : extSearch(activeExtension.id, trimmed, extPage);
       void req
@@ -508,27 +522,58 @@ export function SearchView() {
 
   const globalExtResults = useMemo(
     () =>
-      rawGlobalExtResults.map((row) => ({
-        ...row,
-        items: hideNsfw
-          ? row.items.filter((entry) => !isNsfwContent({ title: entry.name }))
-          : row.items,
-      })),
+      rawGlobalExtResults.map((row) => {
+        const seen = new Set<string>();
+        const items = row.items.filter((entry) => {
+          if (seen.has(entry.url)) return false;
+          if (hideNsfw && isNsfwContent({ title: entry.name })) return false;
+          seen.add(entry.url);
+          return true;
+        });
+        return { ...row, items };
+      }),
     [hideNsfw, rawGlobalExtResults]
   );
 
-  const visibleExtItems = useMemo(
-    () =>
-      hideNsfw
-        ? extItems.filter((entry) => !isNsfwContent({ title: entry.name }))
-        : extItems,
-    [extItems, hideNsfw]
-  );
+  const visibleExtItems = useMemo(() => {
+    const seen = new Set<string>();
+    return extItems.filter((entry) => {
+      if (seen.has(entry.url)) return false;
+      if (hideNsfw && isNsfwContent({ title: entry.name })) return false;
+      seen.add(entry.url);
+      return true;
+    });
+  }, [extItems, hideNsfw]);
 
-  const visibleProviderItems = useMemo(
-    () => (hideNsfw ? providerItems.filter((item) => !isNsfwContent(item)) : providerItems),
-    [hideNsfw, providerItems]
-  );
+  const visibleProviderItems = useMemo(() => {
+    const seen = new Set<string>();
+    return providerItems.filter((item) => {
+      if (seen.has(item.id)) return false;
+      if (hideNsfw && isNsfwContent(item)) return false;
+      const lower = item.mediaType.toLowerCase();
+      if (categoryFilter === "movies" && lower !== "movie") return false;
+      if (categoryFilter === "series" && lower !== "tv" && lower !== "series") return false;
+      if (categoryFilter === "anime" && !isAnimeMediaItem(item)) return false;
+      if (categoryFilter === "live" && !isLiveMediaItem(item)) return false;
+      if (
+        !providerItemMatchesLanguage(
+          item,
+          languageFilter,
+          includeUntaggedInLanguageFilter
+        )
+      ) {
+        return false;
+      }
+      seen.add(item.id);
+      return true;
+    });
+  }, [
+    categoryFilter,
+    hideNsfw,
+    includeUntaggedInLanguageFilter,
+    languageFilter,
+    providerItems,
+  ]);
 
   const globalExtTotal = useMemo(
     () => globalExtResults.reduce((sum, row) => sum + row.items.length, 0),
@@ -579,22 +624,30 @@ export function SearchView() {
 
   const globalProviderResults = useMemo(
     () =>
-      rawGlobalProviderResults.map((entry) => ({
-        ...entry,
-        items: entry.items.filter((item) => {
+      rawGlobalProviderResults.map((entry) => {
+        const seen = new Set<string>();
+        const items = entry.items.filter((item) => {
+          if (seen.has(item.id)) return false;
           if (hideNsfw && isNsfwContent(item)) return false;
           const lower = item.mediaType.toLowerCase();
           if (categoryFilter === "movies" && lower !== "movie") return false;
           if (categoryFilter === "series" && lower !== "tv" && lower !== "series") return false;
           if (categoryFilter === "anime" && !isAnimeMediaItem(item)) return false;
           if (categoryFilter === "live" && !isLiveMediaItem(item)) return false;
-          return providerItemMatchesLanguage(
-            item,
-            languageFilter,
-            includeUntaggedInLanguageFilter
-          );
-        }),
-      })),
+          if (
+            !providerItemMatchesLanguage(
+              item,
+              languageFilter,
+              includeUntaggedInLanguageFilter
+            )
+          ) {
+            return false;
+          }
+          seen.add(item.id);
+          return true;
+        });
+        return { ...entry, items };
+      }),
     [
       rawGlobalProviderResults,
       hideNsfw,
@@ -637,7 +690,12 @@ export function SearchView() {
   const mergedCatalog = useMemo(() => {
     const filterNsfw = (list: CatalogItem[]) =>
       hideNsfw ? list.filter((item) => !isNsfwContent(item)) : list;
-    if (!debouncedQuery.trim() || liveCatalogItems.length === 0) {
+    const filteredLive = filterItemsByLanguage(
+      filterNsfw(liveCatalogItems),
+      languageFilter,
+      includeUntaggedInLanguageFilter
+    );
+    if (!debouncedQuery.trim() || filteredLive.length === 0) {
       return filterNsfw(catalog);
     }
     const seen = new Set<string>();
@@ -649,7 +707,7 @@ export function SearchView() {
         out.push(item);
       }
     }
-    for (const item of filterNsfw(liveCatalogItems)) {
+    for (const item of filteredLive) {
       const key = `${item.pluginId}:${item.itemId}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -657,7 +715,14 @@ export function SearchView() {
       }
     }
     return out;
-  }, [catalog, liveCatalogItems, debouncedQuery, hideNsfw]);
+  }, [
+    catalog,
+    liveCatalogItems,
+    debouncedQuery,
+    hideNsfw,
+    languageFilter,
+    includeUntaggedInLanguageFilter,
+  ]);
 
   const failedGlobalSources = useMemo(() => {
     const out: Array<{
@@ -720,6 +785,47 @@ export function SearchView() {
       </div>
 
       {/* Provider & Extension Selector */}
+      {!debouncedQuery.trim() && recentQueries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[#27272a] bg-[#111114] px-3 py-2">
+          <span className="inline-flex items-center gap-1 pr-1 text-[11px] font-semibold text-[#71717a]">
+            <Clock className="h-3.5 w-3.5" />
+            <span>Recent:</span>
+          </span>
+          {recentQueries.map((q) => (
+            <span
+              key={q}
+              className="inline-flex items-center rounded-lg border border-[#27272a] bg-[#18181b] text-[12px] text-[#d4d4d8]"
+            >
+              <button
+                type="button"
+                onClick={() => setSearchInput(q)}
+                className="px-2.5 py-1 hover:text-[#fafafa]"
+              >
+                {q}
+              </button>
+              <button
+                type="button"
+                aria-label={`Remove ${q} from recent searches`}
+                onClick={() => setRecentQueries(removeRecentSearchQuery(q))}
+                className="pr-2 text-[#71717a] hover:text-rose-400"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              clearRecentSearchQueries();
+              setRecentQueries([]);
+            }}
+            className="ml-auto text-[11px] font-medium text-[#71717a] hover:text-[#fafafa]"
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
       {(providers.length > 0 || extensions.length > 0) && (
         <div className="scrollbar-none flex items-center gap-2 overflow-x-auto pb-0.5">
           <button
@@ -797,36 +903,44 @@ export function SearchView() {
       {activeExtension ? (
         <div className="space-y-4">
           {debouncedQuery.trim() === "" ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setExtBrowseMode("popular");
-                  setExtPage(1);
-                }}
-                className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
-                  extBrowseMode === "popular"
-                    ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
-                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
-                }`}
-              >
-                Popular
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setExtBrowseMode("latest");
-                  setExtPage(1);
-                }}
-                className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
-                  extBrowseMode === "latest"
-                    ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
-                    : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
-                }`}
-              >
-                Latest
-              </button>
-            </div>
+            isCloudStreamExtension(activeExtension) ? (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex h-7 items-center rounded-md border border-amber-500/35 bg-amber-500/15 px-2.5 text-[11px] font-semibold text-amber-200">
+                  Home Feed
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtBrowseMode("popular");
+                    setExtPage(1);
+                  }}
+                  className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
+                    extBrowseMode === "popular"
+                      ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                      : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                  }`}
+                >
+                  Popular
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtBrowseMode("latest");
+                    setExtPage(1);
+                  }}
+                  className={`h-9 rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-8 ${
+                    extBrowseMode === "latest"
+                      ? "border border-indigo-400/50 bg-indigo-600/90 text-white"
+                      : "border border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:bg-[#1f1f23] hover:text-[#fafafa]"
+                  }`}
+                >
+                  Latest
+                </button>
+              </div>
+            )
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#a1a1aa]">
               <span className="min-w-0 truncate">
@@ -1217,6 +1331,8 @@ export function SearchView() {
               </button>
             </div>
           )}
+
+          <LanguageFilterBanner />
 
           {providerLoading ? (
             <MediaGridSkeleton aspectRatio="2:3" />

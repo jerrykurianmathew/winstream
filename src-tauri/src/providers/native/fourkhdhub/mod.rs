@@ -59,6 +59,43 @@ fn enrich_fourkhdhub_dns_error(err: String) -> String {
     }
 }
 
+fn select_quality_diverse<T, F>(items: Vec<T>, res_of: F, max_items: usize) -> Vec<T>
+where
+    F: Fn(&T) -> u32,
+{
+    if items.len() <= max_items || max_items == 0 {
+        return items;
+    }
+    let mut buckets: std::collections::BTreeMap<
+        std::cmp::Reverse<u32>,
+        std::collections::VecDeque<T>,
+    > = std::collections::BTreeMap::new();
+    for item in items {
+        let bucket = res_of(&item);
+        buckets
+            .entry(std::cmp::Reverse(bucket))
+            .or_default()
+            .push_back(item);
+    }
+    let mut selected = Vec::with_capacity(max_items);
+    while selected.len() < max_items {
+        let mut progressed = false;
+        for queue in buckets.values_mut() {
+            if let Some(item) = queue.pop_front() {
+                selected.push(item);
+                progressed = true;
+                if selected.len() >= max_items {
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    selected
+}
+
 impl FourKHdHubProvider {
     pub fn from_env() -> Self {
         let (base_url, source) = match env_base_url() {
@@ -316,13 +353,26 @@ impl MediaProvider for FourKHdHubProvider {
         }
 
         let referer = base_url.as_str().trim_end_matches('/').to_string();
+        let selected_releases = select_quality_diverse(releases, |r| r.resolution_u32, 10);
+        let max_mirrors = selected_releases
+            .iter()
+            .map(|r| r.mirrors.len())
+            .max()
+            .unwrap_or(0)
+            .min(4);
         let mut tasks = JoinSet::new();
         let mut launched = 0usize;
-        for rel in releases.into_iter().take(6) {
-            for mirror in rel.mirrors.iter().take(4) {
-                if launched >= 12 {
+        for mirror_idx in 0..max_mirrors {
+            if launched >= 18 {
+                break;
+            }
+            for rel in &selected_releases {
+                if launched >= 18 {
                     break;
                 }
+                let Some(mirror) = rel.mirrors.get(mirror_idx) else {
+                    continue;
+                };
                 launched += 1;
                 let client = self.client.clone();
                 let m_url = mirror.url.clone();
@@ -378,9 +428,11 @@ impl MediaProvider for FourKHdHubProvider {
 
         raw_candidates.sort_by_key(|(score, res, size, _, _, _)| (*score, std::cmp::Reverse(*res), std::cmp::Reverse(*size)));
 
-        // Preflight top candidates concurrently (keep up to 6 working mirrors for user selection)
+        // Preflight quality-diverse candidates concurrently so all resolution tiers stay represented
         let mut probes = JoinSet::new();
-        for (score, res, size, url, quality_label, _) in raw_candidates.into_iter().take(8) {
+        let preflight_targets =
+            select_quality_diverse(raw_candidates, |(_, res, _, _, _, _)| *res, 14);
+        for (score, res, size, url, quality_label, _) in preflight_targets {
             let client = self.client.clone();
             let ref_clone = referer.clone();
             let allow_private = self.allow_private;
@@ -649,5 +701,27 @@ mod tests {
             .expect("switch to server B");
         let feed_b = provider.get_feed("home").await.expect("feed B");
         assert_eq!(feed_b[0].title, "Title B");
+    }
+
+    #[test]
+    fn select_quality_diverse_retains_all_resolution_tiers() {
+        let items = vec![
+            (2160u32, "4k-1"),
+            (2160, "4k-2"),
+            (2160, "4k-3"),
+            (2160, "4k-4"),
+            (1080, "1080-1"),
+            (1080, "1080-2"),
+            (720, "720-1"),
+            (480, "480-1"),
+        ];
+        let picked = select_quality_diverse(items, |(res, _)| *res, 5);
+        let resolutions: std::collections::HashSet<u32> =
+            picked.iter().map(|(res, _)| *res).collect();
+        assert_eq!(picked.len(), 5);
+        assert!(resolutions.contains(&2160));
+        assert!(resolutions.contains(&1080));
+        assert!(resolutions.contains(&720));
+        assert!(resolutions.contains(&480));
     }
 }

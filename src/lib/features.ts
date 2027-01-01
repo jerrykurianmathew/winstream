@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { QualityBadge, StreamSource } from "../types/media";
+import type { MediaCategory, StreamSource, SubtitleTrack } from "../types/media";
 
 export interface EnrichedMetadata {
   imdbId?: string | null;
@@ -153,6 +153,55 @@ export function fetchSkipTimes(
   });
 }
 
+export interface ResolveSkipIntervalsInput {
+  malId?: number;
+  imdbId?: string;
+  tmdbId?: number;
+  title?: string;
+  category?: MediaCategory;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  durationSecs?: number;
+}
+
+export function resolveSkipIntervals(
+  input: ResolveSkipIntervalsInput
+): Promise<SkipInterval[]> {
+  return invoke<SkipInterval[]>("resolve_skip_intervals", { input });
+}
+
+export interface FetchOnlineSubtitlesInput {
+  imdbId?: string;
+  title?: string;
+  year?: number;
+  category?: MediaCategory;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  preferredLang?: string;
+}
+
+export function fetchOnlineSubtitles(
+  input: FetchOnlineSubtitlesInput
+): Promise<SubtitleTrack[]> {
+  return invoke<SubtitleTrack[]>("fetch_online_subtitles", {
+    imdbId: input.imdbId ?? null,
+    title: input.title ?? null,
+    year: input.year ?? null,
+    category: input.category ?? null,
+    seasonNumber: input.seasonNumber ?? null,
+    episodeNumber: input.episodeNumber ?? null,
+    preferredLang: input.preferredLang ?? null,
+  });
+}
+
+export interface ClearCacheSummary {
+  removedDbRows: number;
+}
+
+export function clearMetadataCache(): Promise<ClearCacheSummary> {
+  return invoke<ClearCacheSummary>("clear_metadata_cache");
+}
+
 export function probeStreamHealth(
   items: StreamHealthProbeInput[]
 ): Promise<StreamHealthProbeResult[]> {
@@ -270,16 +319,47 @@ export function qualityMatchesPreference(
   const lower = qualityLabel.toLowerCase();
   switch (pref) {
     case "4k":
-      return lower.includes("2160") || lower.includes("4k");
+      return lower.includes("2160") || lower.includes("4k") || lower.includes("uhd");
     case "1080p":
-      return lower.includes("1080") || lower.includes("1440");
+      return (
+        lower.includes("1080") ||
+        lower.includes("1440") ||
+        lower.includes("2k") ||
+        lower.includes("qhd") ||
+        lower.includes("fhd")
+      );
     case "720p":
-      return lower.includes("720");
+      return lower.includes("720") || /\bhd\b/.test(lower);
     case "sd":
       return lower.includes("480") || lower.includes("360") || lower.includes("sd");
     default:
       return false;
   }
+}
+
+export function streamSourceQualityRank(
+  src: Pick<StreamSource, "quality" | "label">
+): number {
+  const hay = `${src.label ?? ""} ${src.quality ?? ""}`.toLowerCase();
+  if (hay.includes("2160") || hay.includes("4k") || hay.includes("uhd") || hay.includes("8k")) {
+    return 2160;
+  }
+  if (hay.includes("1440") || hay.includes("2k") || hay.includes("qhd")) {
+    return 1440;
+  }
+  if (hay.includes("1080") || hay.includes("fhd")) {
+    return 1080;
+  }
+  if (hay.includes("720") || /\bhd\b/.test(hay)) {
+    return 720;
+  }
+  if (hay.includes("480")) {
+    return 480;
+  }
+  if (hay.includes("360")) {
+    return 360;
+  }
+  return 500;
 }
 
 export function pickPreferredQualityUrl<T extends { url: string; quality: string }>(
@@ -298,9 +378,23 @@ export function sortStreamSourcesByPreferredQuality(
   sources: StreamSource[],
   preferredQuality: string
 ): StreamSource[] {
-  if (!preferredQuality || preferredQuality === "auto" || sources.length <= 1) {
+  if (sources.length <= 1) {
     return sources;
   }
-  const rank = (badge: QualityBadge) => (qualityMatchesPreference(badge, preferredQuality) ? 0 : 1);
-  return [...sources].sort((a, b) => rank(a.quality) - rank(b.quality));
+  const hasPref = Boolean(preferredQuality && preferredQuality !== "auto");
+  return sources
+    .map((src, idx) => {
+      const matchesPref =
+        hasPref &&
+        (qualityMatchesPreference(src.quality, preferredQuality) ||
+          qualityMatchesPreference(src.label ?? "", preferredQuality));
+      return {
+        src,
+        idx,
+        prefRank: hasPref ? (matchesPref ? 0 : 1) : 0,
+        qualRank: streamSourceQualityRank(src),
+      };
+    })
+    .sort((a, b) => a.prefRank - b.prefRank || b.qualRank - a.qualRank || a.idx - b.idx)
+    .map((entry) => entry.src);
 }

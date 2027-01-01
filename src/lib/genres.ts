@@ -1,6 +1,7 @@
+import type { ExtHomeItem, ExtHomeSection, ExtInstalledEntry } from "../types/extensions";
 import type { ProviderMediaItem } from "./tauriApi";
 import type { AspectRatio, CatalogItem } from "../types/media";
-import { isAnimeMediaItem, isSeriesMediaItem } from "./providerHelpers";
+import { isAnimeMediaItem, isLiveMediaItem, isSeriesMediaItem } from "./providerHelpers";
 
 export interface GenreRailGroup {
   key: string;
@@ -257,6 +258,157 @@ export function compareGenreNames(
   const countDiff = (counts.get(b) ?? 0) - (counts.get(a) ?? 0);
   if (countDiff !== 0) return countDiff;
   return a.localeCompare(b);
+}
+
+export function resolveExtItemGenres(
+  item: Pick<ExtHomeItem, "name" | "mediaType">,
+  sectionName?: string
+): string[] {
+  const resolved: string[] = [];
+  const pushUnique = (genre: string) => {
+    if (genre && !resolved.includes(genre)) {
+      resolved.push(genre);
+    }
+  };
+
+  const mediaType = (item.mediaType ?? "").toLowerCase();
+  if (mediaType === "anime") {
+    pushUnique("Anime");
+  }
+
+  if (sectionName) {
+    for (const token of normalizeGenreTokens(sectionName)) {
+      if (CANONICAL_GENRES.has(token)) {
+        pushUnique(token);
+        continue;
+      }
+      const stripped = token
+        .replace(
+          /\b(movies?|films?|series|shows?|tv|cinema|latest|popular|trending|top|best|new|featured|recent|hot|hits?|dubbed|dual|audio|hd|4k|uhd|web|dl)\b/gi,
+          " "
+        )
+        .replace(/\s+/g, " ")
+        .trim();
+      if (stripped && stripped !== token) {
+        for (const subToken of normalizeGenreTokens(stripped)) {
+          if (CANONICAL_GENRES.has(subToken)) {
+            pushUnique(subToken);
+          }
+        }
+      }
+    }
+  }
+
+  if (resolved.length === 0) {
+    const textBlob = `${item.name} ${sectionName ?? ""}`;
+    for (const rule of KEYWORD_GENRE_RULES) {
+      if (rule.pattern.test(textBlob)) {
+        pushUnique(rule.genre);
+      }
+    }
+  }
+
+  if (resolved.length === 0) {
+    pushUnique(mediaType === "series" ? "Series" : "Featured Movies");
+  }
+
+  return resolved;
+}
+
+export interface UnifiedGenreSummary {
+  totalItems: number;
+  genres: Array<{ genre: string; count: number }>;
+  extItemGenres: Map<string, string[]>;
+}
+
+export function buildUnifiedGenreSummary(
+  catalog: CatalogItem[],
+  apiBundles: Array<{
+    provider: { id: string };
+    home: ProviderMediaItem[];
+    movies: ProviderMediaItem[];
+    series: ProviderMediaItem[];
+  }>,
+  extBundles: Array<{
+    ext: Pick<ExtInstalledEntry, "id">;
+    sections: ExtHomeSection[];
+  }>
+): UnifiedGenreSummary {
+  const counts = new Map<string, number>();
+  const extItemGenres = new Map<string, string[]>();
+  let totalItems = 0;
+
+  const bump = (genre: string) => {
+    counts.set(genre, (counts.get(genre) ?? 0) + 1);
+  };
+
+  const seenCatalog = new Set<string>();
+  for (const item of catalog) {
+    if (item.category === "live") continue;
+    const key = `${item.pluginId}:${item.itemId}`;
+    if (seenCatalog.has(key)) continue;
+    seenCatalog.add(key);
+    totalItems += 1;
+    for (const genre of resolveItemGenres(item).slice(0, 6)) {
+      bump(genre);
+    }
+  }
+
+  for (const bundle of apiBundles) {
+    const seenIds = new Set<string>();
+    for (const item of [...bundle.home, ...bundle.movies, ...bundle.series]) {
+      const key = `${bundle.provider.id}:${item.id}`;
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      if (isLiveMediaItem(item)) continue;
+      totalItems += 1;
+      for (const genre of resolveProviderItemGenres(item).slice(0, 6)) {
+        bump(genre);
+      }
+    }
+  }
+
+  for (const bundle of extBundles) {
+    const perItem = new Map<string, { genres: Set<string>; fallback: string }>();
+    for (const sec of bundle.sections) {
+      for (const item of sec.items) {
+        const mediaType = (item.mediaType ?? "movie").toLowerCase();
+        if (mediaType === "live") continue;
+        const key = `${bundle.ext.id}:${item.url}`;
+        let entry = perItem.get(key);
+        if (!entry) {
+          entry = {
+            genres: new Set<string>(),
+            fallback: mediaType === "series" ? "Series" : "Featured Movies",
+          };
+          perItem.set(key, entry);
+        } else if (mediaType === "series") {
+          entry.fallback = "Series";
+        }
+        for (const genre of resolveExtItemGenres(item, sec.name)) {
+          if (!CATCHALL_RAILS.has(genre)) {
+            entry.genres.add(genre);
+          }
+        }
+      }
+    }
+
+    for (const [key, entry] of perItem.entries()) {
+      const finalGenres =
+        entry.genres.size > 0 ? Array.from(entry.genres).slice(0, 6) : [entry.fallback];
+      extItemGenres.set(key, finalGenres);
+      totalItems += 1;
+      for (const genre of finalGenres) {
+        bump(genre);
+      }
+    }
+  }
+
+  const genres = Array.from(counts.keys())
+    .sort((a, b) => compareGenreNames(a, b, counts))
+    .map((genre) => ({ genre, count: counts.get(genre) ?? 0 }));
+
+  return { totalItems, genres, extItemGenres };
 }
 
 export function buildGenreRails(items: CatalogItem[]): GenreRailGroup[] {

@@ -8,6 +8,7 @@ import {
   Loader2,
   Maximize,
   Minimize,
+  Moon,
   Pause,
   Pin,
   Play,
@@ -26,7 +27,12 @@ import {
   formatEpisodeBadge,
   resolveEpisodeStreamSources,
 } from "../lib/episodeStreams";
-import { fetchSkipTimes, saveTempSubtitleFile, type SkipInterval } from "../lib/features";
+import {
+  fetchOnlineSubtitles,
+  resolveSkipIntervals,
+  saveTempSubtitleFile,
+  type SkipInterval,
+} from "../lib/features";
 import { formatSeconds } from "../lib/format";
 import {
   buildTrackDisplayLabels,
@@ -53,6 +59,7 @@ import {
   type SubtitleStylePrefs,
 } from "../lib/subtitleStyle";
 import {
+  createStreamProxy,
   getEmbeddedMpvState,
   handoffEmbeddedMpvExternal,
   onEmbeddedMpvState,
@@ -68,6 +75,7 @@ import type {
   EmbeddedMpvSnapshot,
   EpisodeDetail,
   StreamSource,
+  SubtitleTrack,
 } from "../types/media";
 import { PlayerCenterControls, PlayerSkipButton } from "./player/PlayerCenterControls";
 import { PlayerEpisodesMenu } from "./PlayerEpisodesMenu";
@@ -75,7 +83,7 @@ import { PlayerPlaybackIssueCard } from "./player/PlayerPlaybackIssueCard";
 import { PlayerSpeedMenu } from "./player/PlayerSpeedMenu";
 import { PlayerSubtitleStyleControls } from "./player/PlayerSubtitleStyleControls";
 
-type ActiveMenu = "sources" | "audio" | "subtitles" | "speed" | "episodes" | null;
+type ActiveMenu = "sources" | "audio" | "subtitles" | "speed" | "sleep" | "episodes" | null;
 
 export function EmbeddedMpvHud() {
   const [snapshot, setSnapshot] = useState<EmbeddedMpvSnapshot | null>(null);
@@ -91,6 +99,14 @@ export function EmbeddedMpvHud() {
   const [audioModeOverride, setAudioModeOverride] = useState<AudioPreference | null>(null);
   const [isPinned, setIsPinned] = useState(false);
   const [aniskipIntervals, setAniskipIntervals] = useState<SkipInterval[]>([]);
+  const [manualSkipUsed, setManualSkipUsed] = useState(false);
+  const [onlineSubs, setOnlineSubs] = useState<SubtitleTrack[]>([]);
+  const [onlineSubsLoading, setOnlineSubsLoading] = useState(false);
+  const [attachingOnlineUrl, setAttachingOnlineUrl] = useState<string | null>(null);
+  const [sleepTimerSecs, setSleepTimerSecs] = useState<number | null>(null);
+  const [sleepEndOfEpisode, setSleepEndOfEpisode] = useState(false);
+  const preResolvedNextRef = useRef<Map<string, StreamSource[]>>(new Map());
+  const preResolvingKeysRef = useRef<Set<string>>(new Set());
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
   const [failedSourceUrls, setFailedSourceUrls] = useState<Set<string>>(() => new Set());
   const [autoFailoverStatus, setAutoFailoverStatus] = useState<string | null>(null);
@@ -391,8 +407,13 @@ export function EmbeddedMpvHud() {
     [sendCmd, showOsd]
   );
 
-  // Fetch AniSkip intervals when MAL ID + episode number are available
+  // Fetch universal skip intervals (TheIntroDB v2 + AniSkip)
   const malId = snapshot?.request.externalIds?.malId;
+  const imdbId = snapshot?.request.externalIds?.imdbId;
+  const tmdbId = snapshot?.request.externalIds?.tmdbId;
+  const reqTitle = snapshot?.request.title;
+  const reqCategory = snapshot?.request.category;
+  const seasonNum = snapshot?.request.seasonNumber;
   const epNum = snapshot?.request.episodeNumber;
   const sessionDuration = snapshot?.duration ?? 0;
   const sessionDurationRef = useRef(sessionDuration);
@@ -400,10 +421,21 @@ export function EmbeddedMpvHud() {
   useEffect(() => {
     autoSkippedRef.current.clear();
     setAniskipIntervals([]);
-    if (!malId || !epNum) return;
+    setManualSkipUsed(false);
+    setOnlineSubs([]);
+    if (!snapshot?.sessionId || reqCategory === "live") return;
     let cancelled = false;
     const dur = sessionDurationRef.current;
-    void fetchSkipTimes(malId, epNum, dur > 10 ? dur : undefined)
+    void resolveSkipIntervals({
+      malId,
+      imdbId,
+      tmdbId,
+      title: reqTitle,
+      category: reqCategory,
+      seasonNumber: seasonNum,
+      episodeNumber: epNum,
+      durationSecs: dur > 10 ? dur : undefined,
+    })
       .then((res) => {
         if (!cancelled) setAniskipIntervals(res);
       })
@@ -411,7 +443,103 @@ export function EmbeddedMpvHud() {
     return () => {
       cancelled = true;
     };
-  }, [malId, epNum, snapshot?.sessionId]);
+  }, [epNum, imdbId, malId, reqCategory, reqTitle, seasonNum, snapshot?.sessionId, tmdbId]);
+
+  useEffect(() => {
+    if (sleepTimerSecs === null) return;
+    if (sleepTimerSecs <= 0) {
+      setSleepTimerSecs(null);
+      if (snapshot?.playing) {
+        sendCmd({ type: "togglePause" });
+      }
+      showOsd("Sleep timer paused playback");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSleepTimerSecs((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [sendCmd, showOsd, sleepTimerSecs, snapshot?.playing]);
+
+  // Pre-resolve next episode at 85% progress
+  useEffect(() => {
+    if (!snapshot || !nextEpisode || snapshot.duration <= 30) return;
+    if (snapshot.currentTime / snapshot.duration < 0.85) return;
+    const epKey = nextEpisode.episodeKey;
+    if (
+      preResolvedNextRef.current.has(epKey) ||
+      preResolvingKeysRef.current.has(epKey)
+    ) {
+      return;
+    }
+    preResolvingKeysRef.current.add(epKey);
+    void resolveEpisodeStreamSources({
+      pluginId: snapshot.request.pluginId,
+      pluginName: snapshot.request.pluginName,
+      itemId: snapshot.request.itemId,
+      category: snapshot.request.category,
+      episode: nextEpisode,
+      stremioType: snapshot.stremioType,
+    })
+      .then((list) => {
+        if (list.length > 0) {
+          preResolvedNextRef.current.set(epKey, list);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        preResolvingKeysRef.current.delete(epKey);
+      });
+  }, [nextEpisode, snapshot]);
+
+  const handleFetchOnlineSubs = useCallback(async () => {
+    if (!snapshot || onlineSubsLoading) return;
+    setOnlineSubsLoading(true);
+    showOsd("Searching OpenSubtitles...");
+    try {
+      const list = await fetchOnlineSubtitles({
+        imdbId: snapshot.request.externalIds?.imdbId,
+        title: snapshot.request.title,
+        category: snapshot.request.category,
+        seasonNumber: snapshot.request.seasonNumber,
+        episodeNumber: snapshot.request.episodeNumber,
+        preferredLang: snapshot.preferredSubtitleLang,
+      });
+      setOnlineSubs(list);
+      showOsd(
+        list.length > 0
+          ? `Found ${list.length} online subtitle(s)`
+          : "No online subtitles found"
+      );
+    } catch {
+      showOsd("Online subtitle search failed");
+    } finally {
+      setOnlineSubsLoading(false);
+    }
+  }, [onlineSubsLoading, showOsd, snapshot]);
+
+  const handleAttachOnlineSubtitle = useCallback(
+    async (sub: SubtitleTrack) => {
+      if (attachingOnlineUrl) return;
+      setAttachingOnlineUrl(sub.url);
+      try {
+        const proxied = await createStreamProxy(sub.url, undefined, false);
+        const resp = await fetch(proxied);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const text = await resp.text();
+        const safeName = `${(sub.lang ?? "sub").replace(/[^a-z0-9_-]/gi, "")}_online.srt`;
+        const savedPath = await saveTempSubtitleFile(safeName, text);
+        sendCmd({ type: "addSubtitleFile", path: savedPath });
+        setActiveMenu(null);
+        showOsd(`Loaded ${sub.label}`);
+      } catch {
+        showOsd("Failed to download subtitle track");
+      } finally {
+        setAttachingOnlineUrl(null);
+      }
+    },
+    [attachingOnlineUrl, sendCmd, showOsd]
+  );
 
   const skipIntervals = useMemo(() => {
     if (aniskipIntervals.length > 0) return aniskipIntervals;
@@ -597,14 +725,18 @@ export function EmbeddedMpvHud() {
       setLoadingEpisodeKey(ep.episodeKey);
       showOsd(`Loading ${epBadge}...`);
       try {
-        let epSources = await resolveEpisodeStreamSources({
-          pluginId: snapshot.request.pluginId,
-          pluginName: snapshot.request.pluginName,
-          itemId: snapshot.request.itemId,
-          category: snapshot.request.category,
-          episode: ep,
-          stremioType: snapshot.stremioType,
-        });
+        const cachedNext = preResolvedNextRef.current.get(ep.episodeKey);
+        if (cachedNext) preResolvedNextRef.current.delete(ep.episodeKey);
+        let epSources =
+          cachedNext ??
+          (await resolveEpisodeStreamSources({
+            pluginId: snapshot.request.pluginId,
+            pluginName: snapshot.request.pluginName,
+            itemId: snapshot.request.itemId,
+            category: snapshot.request.category,
+            episode: ep,
+            stremioType: snapshot.stremioType,
+          }));
         epSources = sortSourcesByAudioPreference(
           epSources,
           effectiveAudioMode,
@@ -699,12 +831,19 @@ export function EmbeddedMpvHud() {
       !snapshot.errorMsg &&
       snapshot.currentTime >= snapshot.duration - 0.8;
 
-    if (atEof && nextEpisode && autoAdvancedSessionRef.current !== snapshot.sessionId) {
+    if (atEof && autoAdvancedSessionRef.current !== snapshot.sessionId) {
       autoAdvancedSessionRef.current = snapshot.sessionId;
       hadPlaybackProgressRef.current = false;
-      void handlePlayNextEpisode();
+      if (sleepEndOfEpisode) {
+        setSleepEndOfEpisode(false);
+        showOsd("Sleep timer: Episode finished");
+        return;
+      }
+      if (nextEpisode) {
+        void handlePlayNextEpisode();
+      }
     }
-  }, [handlePlayNextEpisode, nextEpisode, snapshot]);
+  }, [handlePlayNextEpisode, nextEpisode, showOsd, sleepEndOfEpisode, snapshot]);
 
   useEffect(() => {
     hadPlaybackProgressRef.current = false;
@@ -1340,6 +1479,44 @@ export function EmbeddedMpvHud() {
                   );
                 })}
 
+                <div className="my-1.5 space-y-1 border-t border-[#27272a] pt-1.5">
+                  <button
+                    type="button"
+                    disabled={onlineSubsLoading}
+                    onClick={() => void handleFetchOnlineSubs()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                  >
+                    {onlineSubsLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {onlineSubsLoading
+                        ? "Searching OpenSubtitles..."
+                        : "Search Online Subtitles"}
+                    </span>
+                  </button>
+                  {onlineSubs.length > 0 && (
+                    <div className="max-h-36 space-y-0.5 overflow-y-auto pt-1">
+                      {onlineSubs.slice(0, 18).map((sub) => (
+                        <button
+                          key={sub.url}
+                          type="button"
+                          disabled={attachingOnlineUrl !== null}
+                          onClick={() => void handleAttachOnlineSubtitle(sub)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-left text-[11px] text-indigo-200 hover:bg-[#27272a] disabled:opacity-50"
+                        >
+                          <span className="truncate">{sub.label}</span>
+                          {attachingOnlineUrl === sub.url && (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-400" />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <PlayerSubtitleStyleControls
                   delaySecs={snapshot.subtitleDelay ?? 0}
                   subStyle={subStyle}
@@ -1371,6 +1548,76 @@ export function EmbeddedMpvHud() {
             }}
             buttonClassName="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-3 text-[12px] font-medium text-white tabular-nums hover:bg-white/15"
           />
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setActiveMenu((prev) => (prev === "sleep" ? null : "sleep"))}
+              title="Sleep timer"
+              aria-label="Sleep timer"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium tabular-nums ${
+                sleepTimerSecs !== null || sleepEndOfEpisode
+                  ? "border-indigo-400/50 bg-indigo-500/30 text-white"
+                  : "border-white/15 bg-black/60 text-white hover:bg-white/15"
+              }`}
+            >
+              <Moon className="h-3.5 w-3.5" />
+              {sleepEndOfEpisode ? (
+                <span>End</span>
+              ) : sleepTimerSecs !== null ? (
+                <span>{Math.ceil(sleepTimerSecs / 60)}m</span>
+              ) : null}
+            </button>
+
+            {activeMenu === "sleep" && (
+              <div className="absolute top-11 right-0 z-30 w-44 rounded-xl border border-[#27272a] bg-[#18181b] p-2 shadow-2xl">
+                <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#71717a]">
+                  Sleep Timer
+                </p>
+                {[
+                  { label: "Off", mins: 0, end: false },
+                  { label: "15 Minutes", mins: 15, end: false },
+                  { label: "30 Minutes", mins: 30, end: false },
+                  { label: "45 Minutes", mins: 45, end: false },
+                  { label: "60 Minutes", mins: 60, end: false },
+                  ...(nextEpisode ? [{ label: "End of Episode", mins: 0, end: true }] : []),
+                ].map((opt) => {
+                  const isActive = opt.end
+                    ? sleepEndOfEpisode
+                    : opt.mins === 0
+                      ? sleepTimerSecs === null && !sleepEndOfEpisode
+                      : sleepTimerSecs !== null &&
+                        Math.ceil(sleepTimerSecs / 60) === opt.mins;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => {
+                        if (opt.end) {
+                          setSleepTimerSecs(null);
+                          setSleepEndOfEpisode(true);
+                          showOsd("Sleep Timer: End of Episode");
+                        } else if (opt.mins === 0) {
+                          setSleepTimerSecs(null);
+                          setSleepEndOfEpisode(false);
+                          showOsd("Sleep Timer: Off");
+                        } else {
+                          setSleepEndOfEpisode(false);
+                          setSleepTimerSecs(opt.mins * 60);
+                          showOsd(`Sleep Timer: ${opt.mins}m`);
+                        }
+                        setActiveMenu(null);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[#fafafa] hover:bg-[#27272a]"
+                    >
+                      <span>{opt.label}</span>
+                      {isActive && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -1486,7 +1733,7 @@ export function EmbeddedMpvHud() {
           </div>
         )}
 
-        {activeSkipInterval && !snapshot.errorMsg && (
+        {activeSkipInterval && !snapshot.errorMsg ? (
           <PlayerSkipButton
             interval={activeSkipInterval}
             onSkip={() => {
@@ -1495,7 +1742,32 @@ export function EmbeddedMpvHud() {
               showOsd(activeSkipInterval.label);
             }}
           />
-        )}
+        ) : !manualSkipUsed &&
+          hudVisible &&
+          !snapshot.errorMsg &&
+          (Boolean(snapshot.request.episodeKey) ||
+            snapshot.request.category === "series" ||
+            snapshot.request.category === "anime") &&
+          displayTime >= 3 &&
+          displayTime <= 360 &&
+          (duration <= 0 ||
+            displayTime + (snapshot.manualSkipSecs || 85) + 15 < duration) ? (
+          <PlayerSkipButton
+            interval={{
+              kind: "manual",
+              label: `Skip +${snapshot.manualSkipSecs || 85}s`,
+              startSecs: displayTime,
+              endSecs: displayTime + (snapshot.manualSkipSecs || 85),
+            }}
+            onSkip={() => {
+              const step = snapshot.manualSkipSecs || 85;
+              setManualSkipUsed(true);
+              sendCmd({ type: "seekRelative", deltaSecs: step });
+              applyOptimisticSeek(displayTime + step);
+              showOsd(`Skipped +${step}s`);
+            }}
+          />
+        ) : null}
       </div>
 
       {/* Bottom HUD: interactive seek bar + transport + Next Episode */}

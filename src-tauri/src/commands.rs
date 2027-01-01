@@ -1,12 +1,12 @@
 use crate::error::AppError;
 use crate::m3u::{is_m3u_content, parse_m3u_to_repository};
 use crate::models::{
-    AppSettings, AppSettingsPatch, BootstrapState, CatalogItem, CatalogPage, EmbeddedMpvCommand,
-    EmbeddedMpvSnapshot, EmbeddedMpvStartPayload, ExternalIds, LanguageScanProgressEvent,
-    LanguageScanSummary, LaunchResult, LibrarySnapshot, MediaCategory, MediaDetail, MpvStatus,
-    PlayRequest, PlaybackProgressReport, PluginRepository, RepositorySummary, ResolvedStreamsResult,
-    SimklAuthPollResult, SimklPinChallenge, SimklStatus, SimklSyncSummary, StreamSource,
-    WatchHistoryEntry,
+    AppSettings, AppSettingsPatch, BootstrapState, CatalogItem, CatalogPage, ClearCacheSummary,
+    EmbeddedMpvCommand, EmbeddedMpvSnapshot, EmbeddedMpvStartPayload, ExternalIds,
+    LanguageScanProgressEvent, LanguageScanSummary, LaunchResult, LibrarySnapshot, MediaCategory,
+    MediaDetail, MpvStatus, PlayRequest, PlaybackProgressReport, PluginRepository,
+    RepositorySummary, ResolvedStreamsResult, SimklAuthPollResult, SimklPinChallenge, SimklStatus,
+    SimklSyncSummary, StreamSource, WatchHistoryEntry,
 };
 use crate::player::embedded::EmbeddedMpvManager;
 use crate::player::stream_dispatch::dispatch_play_stream;
@@ -2070,6 +2070,14 @@ pub fn import_full_backup(
         providers_restored,
         extension_repos_restored,
     })
+}
+
+#[tauri::command]
+pub fn clear_metadata_cache(state: State<'_, AppState>) -> Result<ClearCacheSummary, AppError> {
+    state.clear_media_caches();
+    state.extensions.clear_all_runtime_caches();
+    let removed_db_rows = state.db.clear_transient_caches()?;
+    Ok(ClearCacheSummary { removed_db_rows })
 }
 
 #[tauri::command]

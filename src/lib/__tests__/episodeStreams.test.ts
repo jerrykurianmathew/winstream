@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { EpisodeDetail } from "../../types/media";
+import { sortStreamSourcesByPreferredQuality } from "../features";
 import {
   findNextEpisode,
   formatEpisodeBadge,
+  inferExtQualityBadge,
+  inferExtStreamType,
   mapExtVideoToStreamSource,
   normalizeEpisodeOrder,
   parseExtEpisodeNumber,
+  parseExtSeasonEpisode,
 } from "../episodeStreams";
 
 function makeEp(season: number, ep: number, key: string, title = `E${ep}`): EpisodeDetail {
@@ -90,6 +94,42 @@ describe("episodeStreams", () => {
     expect(mapped.headers).toEqual({ Referer: "https://site.example.com/" });
     expect(mapped.subtitles).toEqual([
       { label: "English", lang: "en", url: "https://cdn.example.com/en.vtt" },
+    ]);
+  });
+
+  it("parses season/episode pairs, honors explicit streamType, and detects UHD/1440p badges", () => {
+    expect(parseExtSeasonEpisode("S02E07 - Life Support", 0)).toEqual({ season: 2, episode: 7 });
+    expect(parseExtSeasonEpisode("Season 3 Episode 4", 0)).toEqual({ season: 3, episode: 4 });
+    expect(parseExtSeasonEpisode("Episode 9", 0)).toEqual({ episode: 9 });
+
+    expect(inferExtStreamType("https://cdn.example.com/play?id=123", "hls")).toBe("hls");
+    expect(inferExtStreamType("https://cdn.example.com/file.mp4")).toBe("mp4");
+
+    expect(inferExtQualityBadge("2160p UHD")).toBe("4K");
+    expect(inferExtQualityBadge("1440p QHD")).toBe("1080p");
+    expect(inferExtQualityBadge("FHD")).toBe("1080p");
+    expect(inferExtQualityBadge("720p HD")).toBe("720p");
+    expect(inferExtQualityBadge("480p")).toBe("SD");
+  });
+
+  it("sorts stream sources by quality descending in auto mode and honors explicit preference", () => {
+    const sources = [
+      { label: "Server A 480p", url: "https://a.example/480.mp4", streamType: "mp4" as const, quality: "SD" as const },
+      { label: "Server B 1080p", url: "https://b.example/1080.mp4", streamType: "mp4" as const, quality: "1080p" as const },
+      { label: "Server C 4K UHD", url: "https://c.example/4k.mp4", streamType: "mp4" as const, quality: "4K" as const },
+      { label: "Server D 720p", url: "https://d.example/720.mp4", streamType: "mp4" as const, quality: "720p" as const },
+    ];
+    expect(sortStreamSourcesByPreferredQuality(sources, "auto").map((s) => s.quality)).toEqual([
+      "4K",
+      "1080p",
+      "720p",
+      "SD",
+    ]);
+    expect(sortStreamSourcesByPreferredQuality(sources, "720p").map((s) => s.quality)).toEqual([
+      "720p",
+      "4K",
+      "1080p",
+      "SD",
     ]);
   });
 });

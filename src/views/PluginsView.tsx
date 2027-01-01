@@ -51,6 +51,8 @@ import {
   type MovieBoxConfigStatus,
   type NativeProviderStatus,
 } from "../lib/tauriApi";
+import { hasNativeCloudStreamHost } from "../lib/cloudstreamAndroid";
+import { EXT_UPDATE_COUNT_EVENT, getExtensionUpdateCount } from "../lib/homePreferences";
 import { useAppStore } from "../store/useAppStore";
 
 export function PluginsView() {
@@ -111,6 +113,13 @@ export function PluginsView() {
   const [endpointError, setEndpointError] = useState<string | null>(null);
   const [endpointSaving, setEndpointSaving] = useState(false);
   const [endpointClearing, setEndpointClearing] = useState(false);
+  const [extUpdateCount, setExtUpdateCount] = useState<number>(() => getExtensionUpdateCount());
+
+  useEffect(() => {
+    const syncCount = () => setExtUpdateCount(getExtensionUpdateCount());
+    window.addEventListener(EXT_UPDATE_COUNT_EVENT, syncCount);
+    return () => window.removeEventListener(EXT_UPDATE_COUNT_EVENT, syncCount);
+  }, []);
 
   const handleTestProvider = async (providerId: string) => {
     setTestingProviderId(providerId);
@@ -557,25 +566,49 @@ export function PluginsView() {
 
   return (
     <section aria-labelledby="plugins-heading" className="space-y-5">
+      {/* Unified Sources Switcher */}
+      <div
+        role="tablist"
+        aria-label="Source management views"
+        className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-[#27272a] bg-[#111114] p-1"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={false}
+          onClick={() => setActiveView("extensions")}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#fafafa]"
+        >
+          <Puzzle className="h-3.5 w-3.5 text-indigo-400" />
+          <span>{hasNativeCloudStreamHost() ? "Extensions (CS3 & JS)" : "JS Extensions"}</span>
+          {extUpdateCount > 0 && (
+            <span className="rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+              {extUpdateCount}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={true}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3 text-[12px] font-semibold text-white"
+        >
+          <FolderGit2 className="h-3.5 w-3.5" />
+          <span>Addons &amp; API Providers</span>
+        </button>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 id="plugins-heading" className="text-[20px] font-semibold text-[#fafafa]">
-            Plugins & Repositories
+            Addons &amp; API Providers
           </h1>
           <p className="mt-0.5 text-[12px] text-[#a1a1aa]">
-            Manage JSON catalog sources (remote HTTPS manifests or local imports)
+            Manage Stremio addons, JSON catalog manifests, and built-in API providers
           </p>
         </div>
 
         <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setActiveView("extensions")}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#27272a] bg-[#18181b] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#1f1f23]"
-          >
-            <Puzzle className="h-4 w-4 text-indigo-400" />
-            <span>JS Extensions</span>
-          </button>
           <button
             type="button"
             onClick={() => setAddRepoModalOpen(true)}

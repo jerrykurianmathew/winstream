@@ -34,6 +34,17 @@ pub fn ext_remove_repo(state: State<'_, AppState>, url: String) -> Result<(), St
 }
 
 #[tauri::command]
+pub fn ext_toggle_repo(
+    state: State<'_, AppState>,
+    url: String,
+    enabled: bool,
+) -> Result<ExtRepo, String> {
+    let updated = state.extensions.toggle_repo(url, enabled)?;
+    state.clear_media_caches();
+    Ok(updated)
+}
+
+#[tauri::command]
 pub fn ext_list_installed(state: State<'_, AppState>) -> Result<Vec<ExtInstalledEntry>, String> {
     Ok(state.extensions.list_installed())
 }

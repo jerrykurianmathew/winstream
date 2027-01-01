@@ -2,7 +2,7 @@ use crate::commands::AppState;
 use crate::diagnostics::{log_warn, redact_secrets};
 use crate::models::{
     AspectRatio, EpisodeDetail, ExternalIds, MediaCategory, MediaItem, QualityBadge, SeasonDetail,
-    StreamType,
+    StreamType, SubtitleTrack,
 };
 use crate::repo::{sanitize_headers, validate_http_url};
 use crate::secrets::{SecretStore, TMDB_API_KEY_SECRET};
@@ -21,6 +21,9 @@ const TMDB_IMG_POSTER: &str = "https://image.tmdb.org/t/p/w500";
 const TMDB_IMG_BACKDROP: &str = "https://image.tmdb.org/t/p/w1280";
 const TMDB_ENV_VAR: &str = "WINSTREAM_TMDB_API_KEY";
 const ANISKIP_BASE: &str = "https://api.aniskip.com/v2/skip-times";
+const THEINTRODB_V2_MEDIA: &str = "https://api.theintrodb.org/v2/media";
+const JIKAN_ANIME_SEARCH: &str = "https://api.jikan.moe/v4/anime";
+const OPENSUBTITLES_V3_BASE: &str = "https://opensubtitles-v3.strem.io/subtitles";
 const METADATA_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const TMDB_CACHE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -341,6 +344,206 @@ pub fn parse_aniskip_response(body: &Value) -> Vec<SkipInterval> {
     }
     intervals.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     intervals
+}
+
+fn value_ms_to_secs(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    let ms = v
+        .as_f64()
+        .or_else(|| v.as_u64().map(|n| n as f64))
+        .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as f64))?;
+    if ms.is_finite() && ms >= 0.0 {
+        Some(ms / 1000.0)
+    } else {
+        None
+    }
+}
+
+pub fn parse_theintrodb_response(body: &Value, duration_secs: Option<f64>) -> Vec<SkipInterval> {
+    let mut out = Vec::new();
+    let sections = [
+        ("recap", "recap", "Skip Recap", false),
+        ("intro", "op", "Skip Intro", false),
+        ("credits", "ed", "Skip Credits", true),
+        ("outro", "ed", "Skip Outro", true),
+    ];
+
+    let valid_dur = duration_secs.filter(|d| d.is_finite() && *d > 15.0);
+
+    for (json_key, kind, label, allow_open_end) in sections {
+        let Some(arr) = body.get(json_key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let start_opt = value_ms_to_secs(item.get("start_ms"))
+                .or_else(|| (!allow_open_end).then_some(0.0));
+            let Some(start) = start_opt else {
+                continue;
+            };
+            let end_opt = value_ms_to_secs(item.get("end_ms")).or_else(|| {
+                if allow_open_end {
+                    Some(valid_dur.filter(|&d| d > start + 3.0).unwrap_or(start + 180.0))
+                } else {
+                    None
+                }
+            });
+            let Some(end) = end_opt else {
+                continue;
+            };
+            if !(start.is_finite() && end.is_finite() && end > start + 2.5) {
+                continue;
+            }
+            out.push(SkipInterval {
+                kind: kind.to_string(),
+                label: label.to_string(),
+                start_secs: (start * 10.0).round() / 10.0,
+                end_secs: (end * 10.0).round() / 10.0,
+            });
+        }
+    }
+
+    merge_skip_intervals(out)
+}
+
+pub fn merge_skip_intervals(mut intervals: Vec<SkipInterval>) -> Vec<SkipInterval> {
+    intervals.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    let mut deduped: Vec<SkipInterval> = Vec::with_capacity(intervals.len());
+    for candidate in intervals {
+        let overlaps_existing = deduped.iter().any(|existing| {
+            let overlap_start = existing.start_secs.max(candidate.start_secs);
+            let overlap_end = existing.end_secs.min(candidate.end_secs);
+            overlap_end > overlap_start + 2.0
+        });
+        if !overlaps_existing {
+            deduped.push(candidate);
+        }
+    }
+    deduped
+}
+
+fn map_opensubtitles_lang(raw: &str) -> (&'static str, String) {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "eng" | "en" => ("en", "English".to_string()),
+        "hin" | "hi" => ("hi", "Hindi".to_string()),
+        "tam" | "ta" => ("ta", "Tamil".to_string()),
+        "tel" | "te" => ("te", "Telugu".to_string()),
+        "mal" | "ml" => ("ml", "Malayalam".to_string()),
+        "kan" | "kn" => ("kn", "Kannada".to_string()),
+        "ben" | "bn" => ("bn", "Bengali".to_string()),
+        "mar" | "mr" => ("mr", "Marathi".to_string()),
+        "spa" | "spn" | "es" => ("es", "Spanish".to_string()),
+        "fre" | "fra" | "fr" => ("fr", "French".to_string()),
+        "ger" | "deu" | "de" => ("de", "German".to_string()),
+        "ita" | "it" => ("it", "Italian".to_string()),
+        "por" | "pob" | "pt" | "pt-br" => ("pt", "Portuguese".to_string()),
+        "rus" | "ru" => ("ru", "Russian".to_string()),
+        "jpn" | "ja" => ("ja", "Japanese".to_string()),
+        "kor" | "ko" => ("ko", "Korean".to_string()),
+        "chi" | "zho" | "zht" | "zh" => ("zh", "Chinese".to_string()),
+        "ara" | "ar" => ("ar", "Arabic".to_string()),
+        "tur" | "tr" => ("tr", "Turkish".to_string()),
+        "ind" | "id" => ("id", "Indonesian".to_string()),
+        "may" | "msa" | "ms" => ("ms", "Malay".to_string()),
+        "vie" | "vi" => ("vi", "Vietnamese".to_string()),
+        "tha" | "th" => ("th", "Thai".to_string()),
+        "dut" | "nld" | "nl" => ("nl", "Dutch".to_string()),
+        "pol" | "pl" => ("pl", "Polish".to_string()),
+        _ => ("", raw.trim().to_uppercase()),
+    }
+}
+
+pub fn parse_opensubtitles_response(
+    body: &Value,
+    preferred_lang: Option<&str>,
+) -> Vec<SubtitleTrack> {
+    let Some(arr) = body.get("subtitles").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let pref = preferred_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (iso, _) = map_opensubtitles_lang(s);
+            if iso.is_empty() {
+                s.to_ascii_lowercase()
+            } else {
+                iso.to_string()
+            }
+        })
+        .unwrap_or_else(|| "en".to_string());
+
+    let mut per_lang_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut candidates: Vec<(i32, String, usize, SubtitleTrack)> = Vec::new();
+
+    for entry in arr {
+        let Some(raw_url) = entry.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(clean_url) = validate_http_url(raw_url, "subtitleUrl") else {
+            continue;
+        };
+        if !seen_urls.insert(clean_url.clone()) {
+            continue;
+        }
+        let raw_lang = entry
+            .get("lang")
+            .and_then(Value::as_str)
+            .unwrap_or("eng")
+            .trim();
+        if raw_lang.is_empty() {
+            continue;
+        }
+        let (iso, display_name) = map_opensubtitles_lang(raw_lang);
+        let lang_code = if iso.is_empty() {
+            raw_lang.to_ascii_lowercase()
+        } else {
+            iso.to_string()
+        };
+        let count = per_lang_counts.entry(lang_code.clone()).or_insert(0);
+        if *count >= 3 {
+            continue;
+        }
+        *count += 1;
+        let variant_num = *count;
+        let label = if variant_num == 1 {
+            format!("{display_name} (Online)")
+        } else {
+            format!("{display_name} #{variant_num} (Online)")
+        };
+        let priority = if lang_code == pref {
+            0
+        } else if lang_code == "en" {
+            1
+        } else {
+            2
+        };
+        candidates.push((
+            priority,
+            display_name,
+            variant_num,
+            SubtitleTrack {
+                label,
+                lang: Some(lang_code),
+                url: clean_url,
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates
+        .into_iter()
+        .take(36)
+        .map(|(_, _, _, track)| track)
+        .collect()
 }
 
 pub async fn resolve_metadata_for_title(
@@ -1336,6 +1539,179 @@ pub async fn enrich_title_metadata(
     )
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveSkipIntervalsInput {
+    pub mal_id: Option<u64>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub title: Option<String>,
+    pub category: Option<MediaCategory>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub duration_secs: Option<f64>,
+}
+
+fn clean_tt_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let head = trimmed.split(':').next()?.trim();
+    if head.starts_with("tt") && head.len() >= 7 && head[2..].chars().all(|c| c.is_ascii_digit()) {
+        Some(head.to_string())
+    } else {
+        None
+    }
+}
+
+async fn resolve_mal_id_for_title(db: &crate::storage::Database, title: &str) -> Option<u64> {
+    let norm = normalize_title_for_match(title);
+    if norm.len() < 2 {
+        return None;
+    }
+    let cache_key = format!("jikan_mal:{norm}");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Ok(Some((cached, updated_at))) = db.get_external_cache(&cache_key) {
+        if now_ms - updated_at < TMDB_CACHE_TTL_MS {
+            if cached == "null" {
+                return None;
+            }
+            if let Ok(id) = cached.trim().parse::<u64>() {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+    }
+
+    let client = shared_client().ok()?;
+    let resp = client
+        .get(JIKAN_ANIME_SEARCH)
+        .query(&[("q", norm.as_str()), ("limit", "5")])
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let arr = body.get("data").and_then(Value::as_array)?;
+
+    let mut best_id: Option<u64> = None;
+    for entry in arr {
+        let mal_id = entry.get("mal_id").and_then(Value::as_u64).filter(|&n| n > 0);
+        let Some(id) = mal_id else {
+            continue;
+        };
+        if best_id.is_none() {
+            best_id = Some(id);
+        }
+        let candidates = [
+            entry.get("title").and_then(Value::as_str),
+            entry.get("title_english").and_then(Value::as_str),
+        ];
+        if candidates
+            .into_iter()
+            .flatten()
+            .any(|t| normalize_title_for_match(t) == norm)
+        {
+            best_id = Some(id);
+            break;
+        }
+    }
+
+    match best_id {
+        Some(id) => {
+            let _ = db.set_external_cache(&cache_key, &id.to_string(), now_ms);
+            Some(id)
+        }
+        None => {
+            let _ = db.set_external_cache(&cache_key, "null", now_ms);
+            None
+        }
+    }
+}
+
+async fn fetch_theintrodb_intervals(
+    db: &crate::storage::Database,
+    imdb_id: Option<&str>,
+    tmdb_id: Option<u64>,
+    is_episodic: bool,
+    season: Option<u32>,
+    episode: Option<u32>,
+    duration_secs: Option<f64>,
+) -> Vec<SkipInterval> {
+    let tt = clean_tt_id(imdb_id);
+    let tid = tmdb_id.filter(|&n| n > 0);
+    if tt.is_none() && tid.is_none() {
+        return Vec::new();
+    }
+    if is_episodic && episode.unwrap_or(0) == 0 {
+        return Vec::new();
+    }
+    let s = season.unwrap_or(1).max(1);
+    let e = episode.unwrap_or(0);
+    let id_tag = tt
+        .as_deref()
+        .map(|v| format!("imdb:{v}"))
+        .unwrap_or_else(|| format!("tmdb:{}", tid.unwrap_or(0)));
+    let cache_key = if is_episodic {
+        format!("introdb:v2:{id_tag}:s{s}:e{e}")
+    } else {
+        format!("introdb:v2:{id_tag}:movie")
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if let Ok(Some((cached, updated_at))) = db.get_external_cache(&cache_key) {
+        if now_ms - updated_at < METADATA_CACHE_TTL_MS {
+            if cached == "null" {
+                return Vec::new();
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&cached) {
+                return parse_theintrodb_response(&val, duration_secs);
+            }
+        }
+    }
+
+    let Ok(client) = shared_client() else {
+        return Vec::new();
+    };
+    let mut query_params: Vec<(String, String)> = Vec::new();
+    if let Some(ref imdb) = tt {
+        query_params.push(("imdb_id".to_string(), imdb.clone()));
+    } else if let Some(t) = tid {
+        query_params.push(("tmdb_id".to_string(), t.to_string()));
+    }
+    if is_episodic {
+        query_params.push(("season".to_string(), s.to_string()));
+        query_params.push(("episode".to_string(), e.to_string()));
+    }
+
+    let Ok(resp) = client
+        .get(THEINTRODB_V2_MEDIA)
+        .query(&query_params)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+
+    if resp.status().as_u16() == 404 {
+        let _ = db.set_external_cache(&cache_key, "null", now_ms);
+        return Vec::new();
+    }
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    if let Ok(serialized) = serde_json::to_string(&body) {
+        let _ = db.set_external_cache(&cache_key, &serialized, now_ms);
+    }
+    parse_theintrodb_response(&body, duration_secs)
+}
+
 #[tauri::command]
 pub async fn fetch_skip_times(
     mal_id: u64,
@@ -1364,6 +1740,150 @@ pub async fn fetch_skip_times(
         Err(_) => return Ok(Vec::new()),
     };
     Ok(parse_aniskip_response(&body))
+}
+
+#[tauri::command]
+pub async fn resolve_skip_intervals(
+    state: State<'_, AppState>,
+    input: ResolveSkipIntervalsInput,
+) -> Result<Vec<SkipInterval>, String> {
+    let category = input.category.unwrap_or(MediaCategory::Movies);
+    if category == MediaCategory::Live {
+        return Ok(Vec::new());
+    }
+    let is_episodic = input.episode_number.unwrap_or(0) > 0
+        || matches!(category, MediaCategory::Series | MediaCategory::Anime);
+
+    let mut imdb_id = clean_tt_id(input.imdb_id.as_deref());
+    let mut tmdb_id = input.tmdb_id.filter(|&n| n > 0);
+    let title_trimmed = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if imdb_id.is_none() && tmdb_id.is_none() {
+        if let Some(title) = title_trimmed {
+            let stremio_type = if is_episodic { "series" } else { "movie" };
+            if let Some(meta) = resolve_metadata_for_title_with_tmdb(
+                &state.db,
+                &state.secrets,
+                title,
+                None,
+                stremio_type,
+            )
+            .await
+            {
+                imdb_id = clean_tt_id(meta.imdb_id.as_deref());
+                tmdb_id = meta.tmdb_id.filter(|&n| n > 0);
+            }
+        }
+    }
+
+    let mut effective_mal = input.mal_id.filter(|&n| n > 0);
+    if effective_mal.is_none() && category == MediaCategory::Anime {
+        if let Some(title) = title_trimmed {
+            effective_mal = resolve_mal_id_for_title(&state.db, title).await;
+        }
+    }
+
+    let ep_num = input.episode_number.unwrap_or(0);
+    let (introdb_intervals, aniskip_intervals) = tokio::join!(
+        fetch_theintrodb_intervals(
+            &state.db,
+            imdb_id.as_deref(),
+            tmdb_id,
+            is_episodic,
+            input.season_number,
+            input.episode_number,
+            input.duration_secs,
+        ),
+        async {
+            if let Some(mal) = effective_mal {
+                if ep_num > 0 {
+                    return fetch_skip_times(mal, ep_num, input.duration_secs)
+                        .await
+                        .unwrap_or_default();
+                }
+            }
+            Vec::new()
+        }
+    );
+
+    let mut combined = Vec::with_capacity(aniskip_intervals.len() + introdb_intervals.len());
+    // Prefer AniSkip first when both exist for anime (higher anime precision), then fill from TheIntroDB
+    combined.extend(aniskip_intervals);
+    combined.extend(introdb_intervals);
+    Ok(merge_skip_intervals(combined))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn fetch_online_subtitles(
+    state: State<'_, AppState>,
+    imdb_id: Option<String>,
+    title: Option<String>,
+    year: Option<i32>,
+    category: Option<MediaCategory>,
+    season_number: Option<u32>,
+    episode_number: Option<u32>,
+    preferred_lang: Option<String>,
+) -> Result<Vec<SubtitleTrack>, String> {
+    let cat = category.unwrap_or(MediaCategory::Movies);
+    if cat == MediaCategory::Live {
+        return Ok(Vec::new());
+    }
+    let is_episodic = episode_number.unwrap_or(0) > 0
+        || matches!(cat, MediaCategory::Series | MediaCategory::Anime);
+
+    let mut tt = clean_tt_id(imdb_id.as_deref());
+    if tt.is_none() {
+        if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let stremio_type = if is_episodic { "series" } else { "movie" };
+            if let Some(meta) = resolve_metadata_for_title_with_tmdb(
+                &state.db,
+                &state.secrets,
+                t,
+                year,
+                stremio_type,
+            )
+            .await
+            {
+                tt = clean_tt_id(meta.imdb_id.as_deref());
+            }
+        }
+    }
+
+    let Some(tt_id) = tt else {
+        return Ok(Vec::new());
+    };
+
+    let url = if is_episodic && episode_number.unwrap_or(0) > 0 {
+        let s = season_number.unwrap_or(1).max(1);
+        let e = episode_number.unwrap_or(1).max(1);
+        format!("{OPENSUBTITLES_V3_BASE}/series/{tt_id}:{s}:{e}.json")
+    } else {
+        format!("{OPENSUBTITLES_V3_BASE}/movie/{tt_id}.json")
+    };
+
+    let client = shared_client()?;
+    let resp = match client
+        .get(&url)
+        .timeout(Duration::from_secs(7))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(parse_opensubtitles_response(&body, preferred_lang.as_deref()))
 }
 
 #[tauri::command]
@@ -1624,5 +2144,55 @@ mod tests {
         assert_eq!(cred.as_deref(), Some("abcdef1234567890abcdef1234567890"));
         store.delete_secret(TMDB_API_KEY_SECRET).expect("delete");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_theintrodb_v2_intervals_and_open_ended_credits() {
+        let json = serde_json::json!({
+            "tmdb_id": 1396,
+            "type": "tv",
+            "season": 1,
+            "episode": 1,
+            "recap": [{ "start_ms": 0, "end_ms": 42000 }],
+            "intro": [{ "start_ms": 228643, "end_ms": 246648 }],
+            "credits": [{ "start_ms": 3433060, "end_ms": null }]
+        });
+        let parsed = parse_theintrodb_response(&json, Some(3485.0));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].kind, "recap");
+        assert_eq!(parsed[0].label, "Skip Recap");
+        assert_eq!(parsed[0].start_secs, 0.0);
+        assert_eq!(parsed[0].end_secs, 42.0);
+        assert_eq!(parsed[1].kind, "op");
+        assert_eq!(parsed[1].label, "Skip Intro");
+        assert_eq!(parsed[1].start_secs, 228.6);
+        assert_eq!(parsed[1].end_secs, 246.6);
+        assert_eq!(parsed[2].kind, "ed");
+        assert_eq!(parsed[2].label, "Skip Credits");
+        assert_eq!(parsed[2].start_secs, 3433.1);
+        assert_eq!(parsed[2].end_secs, 3485.0);
+    }
+
+    #[test]
+    fn parses_and_ranks_opensubtitles_v3_tracks_by_preferred_language() {
+        let json = serde_json::json!({
+            "subtitles": [
+                { "id": "1", "url": "https://subs5.strem.io/en/download/file/1.srt", "lang": "eng" },
+                { "id": "2", "url": "https://subs5.strem.io/en/download/file/2.srt", "lang": "eng" },
+                { "id": "3", "url": "https://subs5.strem.io/en/download/file/3.srt", "lang": "eng" },
+                { "id": "4", "url": "https://subs5.strem.io/en/download/file/4.srt", "lang": "eng" },
+                { "id": "5", "url": "https://subs5.strem.io/hi/download/file/5.srt", "lang": "hin" },
+                { "id": "6", "url": "file:///etc/passwd", "lang": "hin" }
+            ]
+        });
+        let tracks = parse_opensubtitles_response(&json, Some("hi"));
+        // 1 Hindi + max 3 English variants; file:// URL rejected
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(tracks[0].lang.as_deref(), Some("hi"));
+        assert_eq!(tracks[0].label, "Hindi (Online)");
+        assert_eq!(tracks[1].lang.as_deref(), Some("en"));
+        assert_eq!(tracks[1].label, "English (Online)");
+        assert_eq!(tracks[2].label, "English #2 (Online)");
+        assert_eq!(tracks[3].label, "English #3 (Online)");
     }
 }

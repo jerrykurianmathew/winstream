@@ -30,6 +30,10 @@ class CloudStreamBridge(
                     "tryAddRepo" -> host.tryAddRepo(args.optString("url", ""))
                     "testRepo" -> host.testRepo(args.optString("url", ""))
                     "listRepos" -> host.listRepos()
+                    "toggleRepo" -> host.toggleRepo(
+                        args.optString("url", ""),
+                        args.optBoolean("enabled", true),
+                    )
                     "removeRepo" -> host.removeRepo(args.optString("url", ""))
                     "fetchCatalog" -> host.fetchCatalog()
                     "listInstalled" -> host.listInstalled()
@@ -58,6 +62,13 @@ class CloudStreamBridge(
                     "getVideoList" -> host.getVideoList(
                         args.optString("extensionId", ""),
                         args.optString("episodeUrl", ""),
+                    )
+                    "setDomainOverrides" -> host.setDomainOverrides(
+                        args.optString("domainsJson", "{}"),
+                    )
+                    "exportBackup" -> host.exportBackup()
+                    "importBackup" -> host.importBackup(
+                        args.optString("backupJson", "{}"),
                     )
                     else -> throw IllegalArgumentException("Unknown CS3 bridge method: $method")
                 }
