@@ -721,7 +721,7 @@ export function SettingsView() {
               value={mpvPath}
               onChange={(e) => setMpvPath(e.target.value)}
               placeholder={mpvStatus.executablePath ?? "C:\\Tools\\mpv\\mpv.exe"}
-              className="h-9 min-w-[260px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[12px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35"
+              className="h-9 w-full min-w-0 rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[12px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/35 sm:min-w-[240px] sm:flex-1"
             />
             <button
               type="submit"
@@ -739,7 +739,7 @@ export function SettingsView() {
             </button>
           </div>
           {mpvStatus.executablePath && (
-            <p className="mt-1.5 font-mono text-[11px] text-[#71717a]">
+            <p className="mt-1.5 break-all font-mono text-[11px] text-[#71717a]">
               Detected: {mpvStatus.executablePath}
             </p>
           )}
@@ -1009,7 +1009,7 @@ export function SettingsView() {
                   ? `Saved (${tmdbStatus.maskedKey}) — enter new key to replace`
                   : "Paste TMDB v3 API key or v4 Read Access Token..."
               }
-              className="h-9 min-w-[240px] flex-1 rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[12px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none"
+              className="h-9 w-full min-w-0 rounded-lg border border-[#27272a] bg-[#09090b] px-3 font-mono text-[12px] text-[#fafafa] placeholder:text-[#71717a] focus:border-indigo-500 focus:outline-none sm:min-w-[240px] sm:flex-1"
             />
             <button
               type="submit"
@@ -1108,20 +1108,25 @@ export function SettingsView() {
           </div>
         </div>
 
-        <div className="grid gap-2 rounded-lg border border-[#27272a] bg-[#09090b] p-3 text-[12px] text-[#a1a1aa] tabular-nums">
-          <div className="flex justify-between gap-4">
-            <span>Database Path</span>
-            <span className="truncate font-mono text-[#fafafa]">{diagnostics.dbPath || "—"}</span>
+        <div className="space-y-2.5 overflow-hidden rounded-lg border border-[#27272a] bg-[#09090b] p-3 text-[12px] text-[#a1a1aa] tabular-nums">
+          <div className="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <span className="shrink-0">Database Path</span>
+            <span
+              title={diagnostics.dbPath || undefined}
+              className="min-w-0 break-all font-mono text-[11px] text-[#fafafa] sm:truncate sm:text-right sm:text-[12px]"
+            >
+              {diagnostics.dbPath || "—"}
+            </span>
           </div>
-          <div className="flex justify-between gap-4">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-0.5">
             <span>Storage Mode</span>
-            <span className="text-[#fafafa]">
+            <span className="shrink-0 text-[#fafafa]">
               {diagnostics.portableMode ? "Portable (data/)" : "Standard AppData"}
             </span>
           </div>
-          <div className="flex justify-between gap-4">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-0.5">
             <span>Indexed Items / Repositories / History</span>
-            <span className="text-[#fafafa]">
+            <span className="shrink-0 text-[#fafafa]">
               {diagnostics.catalogCount} / {diagnostics.repoCount} / {diagnostics.historyCount}
             </span>
           </div>

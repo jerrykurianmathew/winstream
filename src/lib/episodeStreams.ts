@@ -159,6 +159,80 @@ export function findNextEpisode(
   return null;
 }
 
+function isOpaqueEpisodeKey(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  return (
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    lower.startsWith("[") ||
+    lower.startsWith("{") ||
+    lower.startsWith("/") ||
+    raw.includes("://") ||
+    raw.includes("?") ||
+    raw.includes("&") ||
+    raw.includes("=")
+  );
+}
+
+function padTwo(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+export function formatHistoryEpisodeBadge(input: {
+  episodeKey?: string | null;
+  episodeTitle?: string | null;
+  category?: MediaCategory | string | null;
+}): string | null {
+  const cat = (input.category ?? "").trim().toLowerCase();
+  if (cat === "movies" || cat === "movie" || cat === "live") {
+    return null;
+  }
+
+  const key = (input.episodeKey ?? "").trim();
+  const title = (input.episodeTitle ?? "").trim();
+
+  if (/^S\d+E\d+$/i.test(key) || /^E\d+$/i.test(key)) {
+    return key.toUpperCase();
+  }
+  const colonMatch = /^(\d+):(\d+)$/.exec(key);
+  if (colonMatch?.[1] && colonMatch[2]) {
+    const season = Number.parseInt(colonMatch[1], 10);
+    const ep = Number.parseInt(colonMatch[2], 10);
+    if (season === 0 && ep === 0) return null;
+    if (season > 0 && ep > 0) return `S${padTwo(season)}E${padTwo(ep)}`;
+    if (ep > 0) return `E${padTwo(ep)}`;
+  }
+
+  if (title && !/^(movie|live)$/i.test(title) && !isOpaqueEpisodeKey(title)) {
+    const seMatch = /\bS0*(\d+)\s*E0*(\d+)\b/i.exec(title);
+    if (seMatch?.[1] && seMatch[2]) {
+      return `S${padTwo(Number.parseInt(seMatch[1], 10))}E${padTwo(Number.parseInt(seMatch[2], 10))}`;
+    }
+    const epOnlyMatch = /\b(?:ep(?:isode)?\.?\s*)0*(\d+)\b/i.exec(title);
+    if (epOnlyMatch?.[1]) {
+      return `E${padTwo(Number.parseInt(epOnlyMatch[1], 10))}`;
+    }
+    return title.length > 18 ? `${title.slice(0, 15)}...` : title;
+  }
+
+  if (key) {
+    const seQuery =
+      /(?:^|[?&])(?:se|season)=(\d+).*?(?:[?&])(?:ep|episode)=(\d+)/i.exec(key) ??
+      /(?:^|[?&])(?:ep|episode)=(\d+).*?(?:[?&])(?:se|season)=(\d+)/i.exec(key);
+    if (seQuery?.[1] && seQuery[2]) {
+      const firstIsEp = /(?:^|[?&])(?:ep|episode)=/i.test(seQuery[0].split("&")[0] ?? "");
+      const season = Number.parseInt(firstIsEp ? seQuery[2] : seQuery[1], 10);
+      const ep = Number.parseInt(firstIsEp ? seQuery[1] : seQuery[2], 10);
+      if (season > 0 && ep > 0) return `S${padTwo(season)}E${padTwo(ep)}`;
+    }
+    if (!isOpaqueEpisodeKey(key) && key.length <= 16) {
+      return key;
+    }
+  }
+
+  return null;
+}
+
 export function formatEpisodeBadge(input: {
   episodeKey?: string | null;
   seasonNumber?: number | null;
@@ -182,7 +256,7 @@ export function formatEpisodeBadge(input: {
   if (title.length > 0 && title.length <= 24) {
     return title;
   }
-  if (key.length > 0 && key.length <= 16) {
+  if (key.length > 0 && key.length <= 16 && !isOpaqueEpisodeKey(key)) {
     return key;
   }
   if (title.length > 24) {

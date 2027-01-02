@@ -5229,7 +5229,7 @@ dependencies = [
 
 [[package]]
 name = "winstream"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes",
  "async-trait",

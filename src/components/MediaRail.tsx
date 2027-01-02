@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useRef, useState } from "react";
+import { formatHistoryEpisodeBadge } from "../lib/episodeStreams";
 import { formatProgressPct, formatSeconds, getTitleInitials } from "../lib/format";
 import { formatCompactAudioBadge, resolveItemAudioLanguages } from "../lib/languages";
 import type { AspectRatio, CatalogItem, WatchHistoryEntry } from "../types/media";
@@ -433,6 +434,7 @@ function ContinueWatchingCard({
   const [imgFailed, setImgFailed] = useState(false);
   const pct = formatProgressPct(entry.positionSecs, entry.durationSecs);
   const showImage = Boolean(entry.posterUrl) && !imgFailed;
+  const episodeBadge = formatHistoryEpisodeBadge(entry);
 
   return (
     <article className="group flex w-[144px] shrink-0 flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#18181b] text-left transition-colors duration-150 hover:border-[#3f3f46] sm:w-[158px]">
@@ -446,7 +448,7 @@ function ContinueWatchingCard({
             onOpenDetail(entry);
           }
         }}
-        aria-label={`Inspect ${entry.title}${entry.episodeKey ? ` ${entry.episodeKey}` : ""}`}
+        aria-label={`Inspect ${entry.title}${episodeBadge ? ` ${episodeBadge}` : ""}`}
         className="flex flex-1 cursor-pointer flex-col focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500"
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#111114]">
@@ -467,9 +469,9 @@ function ContinueWatchingCard({
             </div>
           )}
 
-          {entry.episodeKey && (
-            <span className="absolute top-2 left-2 rounded-md border border-indigo-400/35 bg-[#09090b]/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
-              {entry.episodeKey}
+          {episodeBadge && (
+            <span className="absolute top-2 left-2 max-w-[calc(100%-4.5rem)] truncate rounded-md border border-indigo-400/35 bg-[#09090b]/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
+              {episodeBadge}
             </span>
           )}
 

@@ -826,12 +826,12 @@ export function ExtensionDetailPanel({
 
       {selectedEpisode && (
         <div className="space-y-2.5 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[13px] font-semibold text-[#fafafa]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="min-w-0 text-[13px] font-semibold text-[#fafafa]">
               Streams · {selectedEpisode.name}
             </h3>
             {loadingVideos && (
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-indigo-300">
+              <div className="flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-indigo-300">
                 <span>
                   {videos.length > 0 ? "Finding more mirrors..." : "Loading streams..."}
                 </span>
@@ -858,14 +858,16 @@ export function ExtensionDetailPanel({
                 return (
                   <div
                     key={`${src.url}-${idx}`}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] p-3"
+                    className="flex flex-col gap-3 rounded-lg border border-[#27272a] bg-[#111114] p-3 sm:flex-row sm:items-center sm:justify-between"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Film className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                        <span className="text-[13px] font-medium text-[#fafafa]">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-start gap-2">
+                        <Film className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                        <span className="min-w-0 break-words text-[13px] leading-snug font-medium text-[#fafafa]">
                           {src.quality}
                         </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="rounded border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#a1a1aa]">
                           {inferExtStreamType(src.url, src.streamType)}
                         </span>
@@ -888,15 +890,15 @@ export function ExtensionDetailPanel({
                           </span>
                         )}
                       </div>
-                      <p className="mt-1 truncate font-mono text-[11px] text-[#71717a]">
+                      <p className="truncate font-mono text-[11px] text-[#71717a]">
                         {src.url}
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex items-center gap-2 sm:shrink-0">
                       <button
                         type="button"
                         onClick={() => void handlePlay(src, false)}
-                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5] sm:h-8"
+                        className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white hover:bg-[#4f46e5] sm:h-8 sm:flex-none"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
                         <span>Play</span>

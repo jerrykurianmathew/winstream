@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { HistoryListSkeleton } from "../components/Skeletons";
 import { computeUpNextEpisode } from "../lib/contentFilter";
+import { formatHistoryEpisodeBadge } from "../lib/episodeStreams";
 import {
   formatExactDate,
   formatProgressPct,
@@ -191,6 +192,7 @@ export function HistoryView() {
             const pct = formatProgressPct(entry.positionSecs, entry.durationSecs);
             const canResume = !entry.completed && entry.positionSecs >= 10;
             const busy = playingItemId === entry.itemId;
+            const episodeBadge = formatHistoryEpisodeBadge(entry);
             const upNext =
               entry.completed && (entry.category === "series" || entry.category === "anime")
                 ? computeUpNextEpisode(entry.episodeKey)
@@ -205,7 +207,7 @@ export function HistoryView() {
                   <button
                     type="button"
                     onClick={() => void openHistoryDetail(entry, "Back to History")}
-                    aria-label={`Open details for ${entry.title}${entry.episodeKey ? ` ${entry.episodeKey}` : ""}`}
+                    aria-label={`Open details for ${entry.title}${episodeBadge ? ` ${episodeBadge}` : ""}`}
                     className="group relative aspect-video w-24 shrink-0 overflow-hidden rounded-md border border-[#27272a] bg-[#111114] transition-colors hover:border-indigo-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:w-28"
                   >
                     {entry.posterUrl ? (
@@ -240,9 +242,9 @@ export function HistoryView() {
                       >
                         {entry.title}
                       </button>
-                      {entry.episodeKey && (
-                        <span className="shrink-0 rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[11px] text-[#a1a1aa]">
-                          {entry.episodeKey}
+                      {episodeBadge && (
+                        <span className="max-w-[140px] shrink-0 truncate rounded border border-[#27272a] bg-[#111114] px-1.5 py-0.5 font-mono text-[11px] text-[#a1a1aa]">
+                          {episodeBadge}
                         </span>
                       )}
                       {upNext && (

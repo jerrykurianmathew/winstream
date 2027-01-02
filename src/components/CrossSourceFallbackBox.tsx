@@ -134,7 +134,7 @@ export function CrossSourceFallbackBox({
           : "border-[#27272a] bg-[#18181b]/70"
       }`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex items-center gap-2">
             <Sparkles
@@ -210,14 +210,16 @@ export function CrossSourceFallbackBox({
             return (
               <div
                 key={`${src.url}-${idx}`}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#27272a] bg-[#111114] p-3"
+                className="flex flex-col gap-3 rounded-lg border border-[#27272a] bg-[#111114] p-3 sm:flex-row sm:items-center sm:justify-between"
               >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Film className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                    <span className="truncate text-[13px] font-medium text-[#fafafa]">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-start gap-2">
+                    <Film className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                    <span className="min-w-0 break-words text-[13px] leading-snug font-medium text-[#fafafa]">
                       {src.label}
                     </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="shrink-0 rounded border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
                       {src.quality}
                     </span>
@@ -227,12 +229,12 @@ export function CrossSourceFallbackBox({
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex items-center gap-2 sm:shrink-0">
                   <button
                     type="button"
                     disabled={isLaunching}
                     onClick={() => void handlePlay(src, false)}
-                    className="inline-flex h-9 min-h-[38px] items-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#4f46e5] disabled:opacity-60"
+                    className="inline-flex h-9 min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#6366f1] px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#4f46e5] disabled:opacity-60 sm:flex-none"
                   >
                     {isLaunching ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />

@@ -11,6 +11,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { MediaGrid } from "../components/MediaGrid";
+import { formatHistoryEpisodeBadge } from "../lib/episodeStreams";
 import {
   deleteDownload,
   formatBytes,
@@ -557,6 +558,11 @@ export function LibraryView() {
               )}
             </div>
             {downloads.map((dl) => {
+              const dlBadge = formatHistoryEpisodeBadge({
+                episodeKey: dl.episodeKey,
+                episodeTitle: dl.episodeTitle,
+                category: dl.category,
+              });
               const pct =
                 dl.totalBytes > 0
                   ? Math.min(100, (dl.downloadedBytes / dl.totalBytes) * 100)
@@ -585,9 +591,9 @@ export function LibraryView() {
                       <h3 className="truncate text-[14px] font-semibold text-[#fafafa]">
                         {dl.title}
                       </h3>
-                      {dl.episodeKey && (
-                        <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300">
-                          {dl.episodeKey}
+                      {dlBadge && (
+                        <span className="max-w-[140px] truncate rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300">
+                          {dlBadge}
                         </span>
                       )}
                       <span

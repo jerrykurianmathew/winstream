@@ -1181,7 +1181,7 @@ export function MediaDetailDrawer() {
               ((hasEpisodes || item.category === "series") &&
                 detail.noStreamAddonsInstalled &&
                 !hasKnownStream)) && (
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#27272a] bg-[#18181b] p-4">
+              <div className="flex flex-col gap-3 rounded-xl border border-[#27272a] bg-[#18181b] p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-[13px] font-medium text-[#fafafa]">
                     {(detail.skippedP2pCount ?? 0) > 0

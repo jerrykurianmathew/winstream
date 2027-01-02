@@ -4,6 +4,7 @@ import { sortStreamSourcesByPreferredQuality } from "../features";
 import {
   findNextEpisode,
   formatEpisodeBadge,
+  formatHistoryEpisodeBadge,
   inferExtQualityBadge,
   inferExtStreamType,
   mapExtVideoToStreamSource,
@@ -80,6 +81,69 @@ describe("episodeStreams", () => {
     expect(
       formatEpisodeBadge({ episodeKey: "ext-id-99", seasonNumber: 2, episodeNumber: 10 })
     ).toBe("S2E10");
+    expect(
+      formatEpisodeBadge({
+        episodeKey: '["https://greenmotors.example/?id=abc123"]',
+        title: "Movie",
+      })
+    ).toBe("Movie");
+    expect(
+      formatEpisodeBadge({
+        episodeKey: '["https://greenmotors.example/?id=abc123"]',
+      })
+    ).toBe("EP");
+  });
+
+  it("formats history and continue-watching badges without leaking URLs or JSON arrays", () => {
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: '["https://greenmotors.example/?id=cUk4cEpVbFU1NW8yUV"]',
+        category: "movies",
+      })
+    ).toBeNull();
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "https://apig.inmoviebox.com/subject-api/play-info?subjectId=123",
+        episodeTitle: "S02E07 - Life Support",
+        category: "series",
+      })
+    ).toBe("S02E07");
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "https://apig.inmoviebox.com/subject-api/play-info?subjectId=123&se=1&ep=4",
+        category: "series",
+      })
+    ).toBe("S01E04");
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "https://apig.inmoviebox.com/subject-api/play-info?subjectId=123",
+        category: "series",
+      })
+    ).toBeNull();
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "S02E04",
+        category: "series",
+      })
+    ).toBe("S02E04");
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "2:4",
+        category: "series",
+      })
+    ).toBe("S02E04");
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "E12",
+        category: "anime",
+      })
+    ).toBe("E12");
+    expect(
+      formatHistoryEpisodeBadge({
+        episodeKey: "0:0",
+        category: "series",
+      })
+    ).toBeNull();
   });
 
   it("maps extension video sources with headers, subtitles, stream type, and quality badge", () => {
